@@ -11,8 +11,9 @@
 // entry is found, and clears what it read, so an entry two loops share
 // shows both in turn.
 //
-// host.rs's `Host::shared_buffer` is not ported yet. `Hooks::shared_buffer`
-// is the narrow seam for it: unset, no buffer is made and `show` and
+// host.rs's `Host::shared_buffer` exists on main (`host_shared.cpp`), but
+// no installer fills this seam yet. `Hooks::shared_buffer` is the narrow
+// seam for it: unset, no buffer is made and `show` and
 // `report` do nothing (the Rust's `host()?` being None). A wiring returns
 // the buffer in the PC's memory and its mapping, or an empty `Made` when
 // there is no host or the buffer cannot be made. Nothing here fakes the

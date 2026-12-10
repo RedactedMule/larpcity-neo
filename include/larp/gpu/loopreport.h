@@ -17,6 +17,16 @@
 // the buffer in the PC's memory and its mapping, or an empty `Made` when
 // there is no host or the buffer cannot be made. Nothing here fakes the
 // host: the buffer is never made without that seam.
+//
+// Not wired: the Rust calls `show` from `descriptor/host.rs:585`
+// (`HostHeap::create`) and `report` from `copystat.rs:1385`; neither C++
+// call site exists, so this module is reached by tests only. The C++
+// `HostHeap::create` also reserves one fixed dynamic slot where the Rust
+// reserves two when `loop_report()` is on, so the shader's slot can name an
+// ordinary view until `descriptor_host_win.cpp` (open PR #76) is updated.
+// `Made` does not own the resource: the hook must keep the buffer alive for
+// the process, as the Rust's `Made` does. `detail::made()` pointers are
+// valid until `detail::reset()` (tests).
 #pragma once
 
 #include <string>

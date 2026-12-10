@@ -259,3 +259,10 @@ TEST(gpu_loopreport_report_does_nothing_before_the_buffer_is_made) {
   CHECK(g_made_calls == 0);
   CHECK(g_log.empty());
 }
+
+TEST(gpu_loopreport_report_with_no_buffer_is_quiet) {
+  Saved saved;
+  begin(false);
+  lr::report();
+  CHECK(g_log.empty());
+}

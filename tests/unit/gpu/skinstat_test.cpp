@@ -46,6 +46,11 @@ TEST(gpu_skinstat_recognises_the_sun_tan_textures) {
   d = texture;
   d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
   CHECK(!skin::is(d));
+  // The 10:10:10:2 range is 23..=25; 22 and 26 are other formats.
+  d.Format = static_cast<DXGI_FORMAT>(22);
+  CHECK(!skin::is(d));
+  d.Format = static_cast<DXGI_FORMAT>(26);
+  CHECK(!skin::is(d));
   d = texture;
   d.Flags = D3D12_RESOURCE_FLAG_NONE;
   CHECK(!skin::is(d));
@@ -75,4 +80,31 @@ TEST(gpu_skinstat_counts_reads_before_and_after_writes) {
   REQUIRE(again.size() == 1);
   CHECK(again[0].find("read by 0.0 draws, written by 0.00 commands") != std::string::npos);
   CHECK(again[0].find("3 reads and 1 writes, 2 reads before any write") != std::string::npos);
+}
+
+TEST(gpu_skinstat_read_only_written_first_and_zero_frames) {
+  const D3D12_RESOURCE_DESC texture = sun_tan();
+
+  // Read, never written.
+  skin::detail::reset();
+  skin::detail::read_at(0x2000, texture, 3);
+  const auto read_only = skin::detail::lines(1.0);
+  REQUIRE(read_only.size() == 1);
+  CHECK(read_only[0].find("written by 0.00 commands") != std::string::npos);
+  CHECK(read_only[0].find("first write at frame None") != std::string::npos);
+
+  // Written before any read: none of its reads are before a write.
+  skin::detail::reset();
+  skin::detail::written_at(0x3000, texture, 1);
+  skin::detail::read_at(0x3000, texture, 2);
+  const auto written_first = skin::detail::lines(1.0);
+  REQUIRE(written_first.size() == 1);
+  CHECK(written_first[0].find("0 reads before any write") != std::string::npos);
+
+  // Zero frames: Rust prints inf/NaN, not the C library's inf/nan.
+  skin::detail::reset();
+  skin::detail::read_at(0x4000, texture, 0);
+  const auto zero = skin::detail::lines(0.0);
+  REQUIRE(zero.size() == 1);
+  CHECK(zero[0].find("read by inf draws, written by NaN commands") != std::string::npos);
 }

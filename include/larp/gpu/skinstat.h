@@ -9,6 +9,10 @@
 // Counted here per such texture: draws that read it and commands that write it
 // through unordered access, per frame; when each began (by frame, to set
 // beside saved frames); reads before any write.
+//
+// Not wired yet: the Rust's draw calls `read`/`written` and host.rs's
+// per-frame report calls `line`; the C++ draw and report do not call them
+// yet, so the module counts nothing when the title runs.
 #pragma once
 
 #include <string>

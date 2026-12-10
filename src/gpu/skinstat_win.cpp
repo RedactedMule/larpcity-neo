@@ -5,9 +5,11 @@
 #include <d3d12.h>
 
 #include <algorithm>
+#include <cmath>
 #include <format>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -43,6 +45,15 @@ std::unordered_map<usize, Seen> g_seen;
 
 std::string some(const std::optional<u64>& value) {
   return value ? std::format("Some({})", *value) : std::string("None");
+}
+
+// A count per frame as Rust's `{:.1}`/`{:.2}` prints it: `NaN` and `inf`, not
+// the C library's `nan`/`inf`, when `frames` is zero.
+std::string per_frame(u64 n, double frames, int decimals) {
+  const double value = static_cast<double>(n) / frames;
+  if (std::isnan(value)) return "NaN";
+  if (std::isinf(value)) return value > 0 ? "inf" : "-inf";
+  return std::format("{:.{}f}", value, decimals);
 }
 
 template <class F>
@@ -109,10 +120,10 @@ std::vector<std::string> lines(double frames) {
     const u64 reads = std::exchange(seen->reads, 0);
     const u64 writes = std::exchange(seen->writes, 0);
     out.push_back(std::format(
-        "  sun-tan texture {:#x} per frame: read by {:.1f} draws, written by {:.2f} commands; since it was first "
+        "  sun-tan texture {:#x} per frame: read by {} draws, written by {} commands; since it was first "
         "seen {} reads and {} writes, {} reads before any write; first read at frame {}, first write at frame {}, "
         "last write at frame {}",
-        resource, static_cast<double>(reads) / frames, static_cast<double>(writes) / frames, seen->all_reads,
+        resource, per_frame(reads, frames, 1), per_frame(writes, frames, 2), seen->all_reads,
         seen->all_writes, seen->unwritten_reads, some(seen->first_read), some(seen->first_write), seen->last_write));
   }
   return out;

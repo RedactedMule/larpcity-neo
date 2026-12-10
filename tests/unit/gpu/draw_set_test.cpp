@@ -124,6 +124,8 @@ TEST(gpu_draw_replay_sets_again) {
 }
 
 TEST(gpu_draw_helpers) {
+  const dr::DrawHooks saved = dr::draw_hooks();
+  hooks();
   const auto p = pipe(1, 1, false);
   const std::array<u32, 3> g = dr::groups_of(*p, {17, 8, 3});
   CK(g[0] == 3 && g[1] == 1 && g[2] == 3);
@@ -146,4 +148,5 @@ TEST(gpu_draw_helpers) {
   const std::array<u32, 6> own = {0, 3, 1, 0, 0, 0};
   CK(dr::depth_state(nullptr, &own) == dr::kDepthRead);
   CK(dr::depth_state(nullptr, nullptr) == dr::kDepthWrite);
+  dr::set_draw_hooks(saved);
 }

@@ -1,4 +1,7 @@
 // larp_gpu shows.rs: descriptors of destroyed objects (see shows.h).
+#include <windows.h>
+#include <d3d12.h>
+
 #include <array>
 #include <string>
 #include <vector>
@@ -73,6 +76,48 @@ TEST(gpu_shows_heap_reuse_drops_what_was_there) {
   CHECK(shows::stale_any());
   shows::heap(kHeap, kStep, kEnds);
   CHECK(!shows::stale_any());
+}
+
+TEST(gpu_shows_wrote_reads_a_real_textures_desc) {
+  ID3D12Device* device = nullptr;
+  const HMODULE d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  using Create = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+  const auto create =
+      d3d12 != nullptr ? reinterpret_cast<Create>(reinterpret_cast<void*>(GetProcAddress(d3d12, "D3D12CreateDevice")))
+                       : nullptr;
+  if (create == nullptr ||
+      FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) ||
+      device == nullptr)
+    return;
+
+  D3D12_HEAP_PROPERTIES heap{};
+  heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+  D3D12_RESOURCE_DESC desc{};
+  desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  desc.Width = 4;
+  desc.Height = 4;
+  desc.DepthOrArraySize = 1;
+  desc.MipLevels = 1;
+  desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  desc.SampleDesc = {1, 0};
+  desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+  ID3D12Resource* texture = nullptr;
+  if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                             IID_PPV_ARGS(&texture))) ||
+      texture == nullptr) {
+    device->Release();
+    return;
+  }
+
+  shows::detail::reset();
+  shows::heap(kHeap, kStep, kEnds);
+  shows::wrote(slot(5), texture, "unit test");
+  CHECK(!shows::stale_any());
+  shows::gone(reinterpret_cast<usize>(texture), "4x4");
+  CHECK(shows::stale_any());
+  CHECK(shows::detail::line_text().find("written unit test") != std::string::npos);
+  texture->Release();
+  device->Release();
 }
 
 TEST(gpu_shows_install_fills_the_wrote_hook) {

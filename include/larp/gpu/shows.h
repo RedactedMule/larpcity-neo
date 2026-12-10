@@ -63,8 +63,9 @@ void listed(std::span<const u32> words, const std::function<usize(u32)>& cpu_at,
 // been destroyed while a descriptor showed it.
 void line();
 
-// Fills PresentHooks::shows_wrote and GoneHooks::watch_shown; the host's
-// destruction path still calls `gone` itself when it lands.
+// Fills PresentHooks::shows_wrote only. GoneHooks::watch_shown is the
+// host's to fill (it carries the shape), and the host's destruction path
+// still calls `gone` itself when it lands.
 void install();
 
 namespace detail {

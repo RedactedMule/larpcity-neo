@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "check.h"
+#include "larp/gpu/host_retire.h"
 #include "larp/gpu/present_hooks.h"
 #include "larp/gpu/shows.h"
 
@@ -20,6 +21,9 @@ constexpr u32 kStep = 64;
 constexpr std::array<u32, 3> kEnds = {10, 20, 30};
 constexpr usize kObject = 0xABC;
 constexpr std::string_view kShape = "256x256x1 levels=1 format=10 flags=0x4 dimension=3, object 0xabc";
+
+std::string g_watched;
+void watch_shown(ID3D12Resource*, std::string shape) { g_watched = std::move(shape); }
 
 usize slot(u32 index) { return kHeap + usize{index} * kStep; }
 
@@ -111,7 +115,15 @@ TEST(gpu_shows_wrote_reads_a_real_textures_desc) {
 
   shows::detail::reset();
   shows::heap(kHeap, kStep, kEnds);
+  auto& hooks = gpu::host::gone_hooks();
+  const auto old_watch = hooks.watch_shown;
+  hooks.watch_shown = watch_shown;
+  g_watched.clear();
   shows::wrote(slot(5), texture, "unit test");
+  hooks.watch_shown = old_watch;
+  // The object's first descriptor asks the host to watch its end, with the
+  // shape built from the real GetDesc (R8G8B8A8_UNORM is 28).
+  CHECK(g_watched.find("4x4x1 levels=1 format=28 flags=0x0 dimension=3") != std::string::npos);
   CHECK(!shows::stale_any());
   shows::gone(reinterpret_cast<usize>(texture), "4x4");
   CHECK(shows::stale_any());

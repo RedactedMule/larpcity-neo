@@ -32,13 +32,15 @@ constexpr u64 kSaidMost = 600;
 
 struct Shown {
   usize object = 0;
-  const char* by = "";
+  // The Rust's `&'static str`; stored by value here so a caller's text need
+  // not outlive the call.
+  std::string by;
   u64 frame = 0;
 };
 
 struct Stale {
   std::string shape;
-  const char* by = "";
+  std::string by;
   std::array<u64, 2> frames{};
   bool said = false;
 };
@@ -60,6 +62,10 @@ std::mutex g_mutex;
 Record g_record;
 std::atomic<usize> g_stale{0};
 std::atomic<u64> g_n[4]{};
+// The lines said at most (per kind); reset with the record so a long test
+// process can assert later lines.
+std::atomic<u64> g_known_gone{0};
+std::atomic<u64> g_known_listed{0};
 
 constexpr usize kNObjects = 0, kNSlots = 1, kNRewritten = 2, kNListed = 3;
 
@@ -85,7 +91,7 @@ std::string shape_of(ID3D12Resource* object, usize raw) {
 // The record of a write; `shape` is built only for an object's first
 // descriptor, by `make_shape`.
 template <class MakeShape>
-void wrote_at(usize cpu, usize object, const char* what, u64 frame, MakeShape&& make_shape) {
+void wrote_at(usize cpu, usize object, std::string_view what, u64 frame, MakeShape&& make_shape) {
   bool first = false;
   {
     const std::lock_guard lock(g_mutex);
@@ -105,9 +111,9 @@ void wrote_at(usize cpu, usize object, const char* what, u64 frame, MakeShape&& 
       const auto at = r.shown.find(cpu);
       if (at != r.shown.end()) {
         old = at->second;
-        at->second = Shown{object, what, frame};
+        at->second = Shown{object, std::string(what), frame};
       } else {
-        r.shown.emplace(cpu, Shown{object, what, frame});
+        r.shown.emplace(cpu, Shown{object, std::string(what), frame});
       }
     }
     if (old && old->object == object) return;
@@ -157,8 +163,7 @@ void gone_at(usize object, std::string_view shape, u64 frame) {
     }
     g_stale.store(r.stale.size(), std::memory_order_relaxed);
   }
-  static std::atomic<u64> known{0};
-  if (known.fetch_add(1, std::memory_order_relaxed) >= kSaidMost) return;
+  if (g_known_gone.fetch_add(1, std::memory_order_relaxed) >= kSaidMost) return;
   std::string joined;
   for (usize i = 0; i < said.size() && i < 12; ++i) {
     if (i != 0) joined += "; ";
@@ -179,6 +184,8 @@ void reset() {
   g_record = Record{};
   g_stale.store(0, std::memory_order_relaxed);
   for (auto& n : g_n) n.store(0, std::memory_order_relaxed);
+  g_known_gone.store(0, std::memory_order_relaxed);
+  g_known_listed.store(0, std::memory_order_relaxed);
 }
 
 void wrote_at(usize cpu, usize object, std::string_view shape, const char* what, u64 frame) {
@@ -276,8 +283,7 @@ void listed(std::span<const u32> words, const std::function<usize(u32)>& cpu_at,
   }
   if (named == 0) return;
   g_n[kNListed].fetch_add(1, std::memory_order_relaxed);
-  static std::atomic<u64> known{0};
-  if (said.empty() || known.fetch_add(1, std::memory_order_relaxed) >= kSaidMost) return;
+  if (said.empty() || g_known_listed.fetch_add(1, std::memory_order_relaxed) >= kSaidMost) return;
   std::string joined;
   for (usize i = 0; i < said.size(); ++i) {
     if (i != 0) joined += "; ";

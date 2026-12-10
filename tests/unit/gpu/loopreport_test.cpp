@@ -266,3 +266,35 @@ TEST(gpu_loopreport_report_with_no_buffer_is_quiet) {
   lr::report();
   CHECK(g_log.empty());
 }
+
+TEST(gpu_loopreport_from_mapped_converts_and_empties) {
+  std::array<u8, 16> bytes{};
+  ID3D12Resource* const buffer = reinterpret_cast<ID3D12Resource*>(uptr{0x1000});
+  const lr::Made made = lr::detail::from_mapped(buffer, bytes.data());
+  CHECK(made.buffer == buffer);
+  CHECK(made.data == reinterpret_cast<u32*>(bytes.data()));
+  // Either pointer null: an empty Made (no host, or no buffer made).
+  CHECK(lr::detail::from_mapped(nullptr, bytes.data()).buffer == nullptr);
+  CHECK(lr::detail::from_mapped(nullptr, bytes.data()).data == nullptr);
+  CHECK(lr::detail::from_mapped(buffer, nullptr).buffer == nullptr);
+  CHECK(lr::detail::from_mapped(buffer, nullptr).data == nullptr);
+  CHECK(lr::detail::from_mapped(nullptr, nullptr).buffer == nullptr);
+}
+
+TEST(gpu_loopreport_install_preserves_the_log_hook_and_is_idempotent) {
+  Saved saved;
+  begin(true);
+  // install() itself asks no host and makes no buffer: the adapter it sets
+  // is not invoked here (invoking it would make the real host).
+  lr::install();
+  const auto installed = lr::hooks().shared_buffer;
+  REQUIRE(installed != nullptr);
+  CHECK(installed != &make_shared);
+  CHECK(lr::hooks().log == &capture);
+  CHECK(g_made_calls == 0);
+  // Idempotent: a second install leaves the adapter (and, in the adapter,
+  // its retained buffer) as it is, and still keeps the log hook.
+  lr::install();
+  CHECK(lr::hooks().shared_buffer == installed);
+  CHECK(lr::hooks().log == &capture);
+}

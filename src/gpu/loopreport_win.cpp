@@ -11,6 +11,7 @@
 
 #include "larp/core/log.h"
 #include "larp/gpu/descriptor_host.h"
+#include "larp/gpu/host.h"
 #include "larp/gpu/host_buffers.h"
 #include "larp/gpu/hostmem.h"
 #include "larp/shader/emit/emit.h"
@@ -73,6 +74,29 @@ void say(Level level, std::string text) {
   log_text(level, kModule, text);
 }
 
+// The installed `Hooks::shared_buffer`: the process host's shared buffer
+// (`made_once` asks with Pool::Diagnostics and kBytes), or an empty Made
+// when there is no host or no buffer. `Host::shared_buffer` returns the
+// caller's reference and the Host keeps no copy, so the first buffer made
+// is retained here for the process and never released, as the Rust's MADE
+// holds its Made (loopreport.rs); later calls give the same buffer back
+// without asking the host again. Runs under g_state.lock (made_once holds
+// it while calling the hook): it must not call back into this module.
+// host()'s creation callbacks do not (no call site reaches this module
+// from host creation today).
+Made host_shared_buffer(hostmem::Pool pool, u64 bytes) {
+  static std::mutex lock;
+  static std::optional<host::MappedBuffer> retained;
+  const std::lock_guard guard(lock);
+  if (retained) return detail::from_mapped(retained->buffer, retained->data);
+  host::Host* h = host::host();
+  if (h == nullptr) return {};
+  const std::optional<host::MappedBuffer> made = h->shared_buffer(pool, bytes);
+  if (!made) return {};
+  retained = made;
+  return detail::from_mapped(retained->buffer, retained->data);
+}
+
 // The buffer if it was made (the Rust's MADE.get()); no making here.
 const Made* existing_made() {
   const std::lock_guard lock(g_state.lock);
@@ -101,6 +125,13 @@ const Made* made_once() {
 const Hooks& hooks() noexcept { return g_hooks; }
 void set_hooks(const Hooks& hooks) noexcept { g_hooks = hooks; }
 
+void install() {
+  Hooks current = hooks();
+  if (current.shared_buffer == &host_shared_buffer) return;
+  current.shared_buffer = &host_shared_buffer;
+  set_hooks(current);
+}
+
 void show(descriptor::host::HostHeap& heap, u32 first_dynamic) {
   if (!::larp::shader::emit::loop_report()) return;
   detail::show_in(
@@ -114,6 +145,11 @@ void show(descriptor::host::HostHeap& heap, u32 first_dynamic) {
 namespace detail {
 
 const Made* made() { return made_once(); }
+
+Made from_mapped(ID3D12Resource* buffer, u8* data) {
+  if (buffer == nullptr || data == nullptr) return {};
+  return {buffer, reinterpret_cast<u32*>(data)};
+}
 
 void show_in(u32 first_dynamic, ShowPut put, void* context) {
   const u32 slot = ::larp::shader::emit::shader::loop_report_slot();

@@ -11,23 +11,34 @@
 // entry is found, and clears what it read, so an entry two loops share
 // shows both in turn.
 //
-// host.rs's `Host::shared_buffer` exists on main (`host_shared.cpp`), but
-// no installer fills this seam yet. `Hooks::shared_buffer` is the narrow
-// seam for it: unset, no buffer is made and `show` and
-// `report` do nothing (the Rust's `host()?` being None). A wiring returns
-// the buffer in the PC's memory and its mapping, or an empty `Made` when
-// there is no host or the buffer cannot be made. Nothing here fakes the
-// host: the buffer is never made without that seam.
+// host.rs's `Host::shared_buffer` exists on main (`host_shared.cpp`), and
+// `install()` fills `Hooks::shared_buffer` from it: the adapter calls
+// `host()->shared_buffer(Pool::Diagnostics, kBytes)` (the pool and size
+// `made_once` asks with), or returns an empty `Made` when there is no host
+// or the buffer cannot be made, as the Rust's `host()?` being None. Until
+// `install()` is called `Hooks::shared_buffer` is unset, no buffer is made
+// and `show` and `report` do nothing. Nothing here fakes the host: the
+// buffer is never made without that seam.
+//
+// Retention: `Host::shared_buffer` returns the caller's reference (a plain
+// `MappedBuffer` of pointers; the `Host` keeps no copy), so the installed
+// adapter retains the `MappedBuffer` it was given in static storage for the
+// process and never releases it, as the Rust's `Made` in `MADE`
+// (`loopreport.rs`) holds its `ID3D12Resource` for the process. `Made`
+// itself still does not own the resource: the hook must keep the buffer
+// alive for the process. `detail::made()` pointers are valid until
+// `detail::reset()` (tests; that forgets only the made-once decision, the
+// retained buffer is not released).
 //
 // Not wired: the Rust calls `show` from `descriptor/host.rs:585`
 // (`HostHeap::create`) and `report` from `copystat.rs:1385`; neither C++
-// call site exists, so this module is reached by tests only. The C++
-// `HostHeap::create` also reserves one fixed dynamic slot where the Rust
-// reserves two when `loop_report()` is on, so the shader's slot can name an
-// ordinary view until `descriptor_host_win.cpp` (open PR #76) is updated.
-// `Made` does not own the resource: the hook must keep the buffer alive for
-// the process, as the Rust's `Made` does. `detail::made()` pointers are
-// valid until `detail::reset()` (tests).
+// call site exists, so this module is reached by tests only. `install()`
+// has no production caller yet either (as `host::fill_host_hooks` has none
+// in the running program today); the wiring that adds those call sites
+// will call it. The C++ `HostHeap::create` also reserves one fixed dynamic
+// slot where the Rust reserves two when `loop_report()` is on, so the
+// shader's slot can name an ordinary view until
+// `descriptor_host_win.cpp` (open PR #76) is updated.
 #pragma once
 
 #include <string>
@@ -61,16 +72,23 @@ struct Made {
   u32* data = nullptr;
 };
 
-// What the module asks of parts that are not ported yet, and of the log.
+// What the module asks of the host, and of the log.
 struct Hooks {
   // host.rs's `Host::shared_buffer(Pool::Diagnostics, kBytes)`: a buffer of
-  // the PC's memory, mapped for the CPU (null: not wired, or no host).
+  // the PC's memory, mapped for the CPU (null: `install()` not called, or no
+  // host; the hook keeps the buffer alive for the process).
   Made (*shared_buffer)(hostmem::Pool pool, u64 bytes) = nullptr;
   // larp::log_text, for tests; unset: log_text.
   void (*log)(Level level, std::string_view module, std::string_view text) = nullptr;
 };
 [[nodiscard]] const Hooks& hooks() noexcept;
 void set_hooks(const Hooks& hooks) noexcept;
+
+// Fills `Hooks::shared_buffer` from the process host (see above), keeping
+// every other hook, the log hook included. Idempotent: calling it again
+// leaves the installed adapter (and its retained buffer) as it is. No
+// production caller yet; the wiring PR will call it.
+void install();
 
 // Shows the report's buffer in view heap `heap` at the slot shaders store
 // through, if the switch is on and `first_dynamic`, the heap's first
@@ -87,6 +105,10 @@ void reset();
 
 // The buffer made once, if the host had one (the Rust's `made`).
 [[nodiscard]] const Made* made();
+
+// The host's mapped buffer as a `Made`: empty when either pointer is null
+// (the installed adapter's conversion; for tests).
+[[nodiscard]] Made from_mapped(ID3D12Resource* buffer, u8* data);
 
 // show's part after the switch: checks the slot, says a heap whose slots
 // lie elsewhere, then gives the buffer to `put` (the heap's raw UAV view).

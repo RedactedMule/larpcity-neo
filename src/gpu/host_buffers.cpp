@@ -6,6 +6,7 @@
 #include <format>
 #include <memory>
 
+#include "larp/gpu/aftermath.h"
 #include "larp/gpu/host.h"
 #include "larp/gpu/host_device.h"
 #include "larp/gpu/host_report.h"
@@ -45,8 +46,8 @@ Switches& switches() {
   return *s;
 }
 
-// crate::aftermath::wanted, in a build with the `aftermath` feature: no build has it.
-constexpr bool aftermath_wanted() noexcept { return false; }
+// crate::aftermath::wanted: the switch, before the library is asked for.
+bool aftermath_wanted() { return aftermath::wanted(); }
 
 // String's encode_utf16 (the text is UTF-8).
 std::u16string utf16_of(std::string_view text) {

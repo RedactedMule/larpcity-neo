@@ -227,6 +227,9 @@ target_sources(larp_gpu PRIVATE src/gpu/pieces.cpp)
 target_sources(larp_gpu PRIVATE $<$<PLATFORM_ID:Windows>:src/gpu/pieces_install.cpp>)
 target_sources(larp_gpu PRIVATE src/gpu/draw.cpp src/gpu/draw_copies.cpp src/gpu/draw_set.cpp src/gpu/draw_prep.cpp src/gpu/draw_ready.cpp $<$<PLATFORM_ID:Windows>:src/gpu/draw_lists.cpp> $<$<PLATFORM_ID:Windows>:src/gpu/draw_tables.cpp> $<$<PLATFORM_ID:Windows>:src/gpu/draw_entries.cpp> $<$<PLATFORM_ID:Windows>:src/gpu/draw_heap.cpp> $<$<PLATFORM_ID:Windows>:src/gpu/draw_roots.cpp> $<$<PLATFORM_ID:Windows>:src/gpu/draw_bind.cpp> $<$<PLATFORM_ID:Windows>:src/gpu/draw_dispatch.cpp> $<$<PLATFORM_ID:Windows>:src/gpu/draw_draw.cpp> $<$<PLATFORM_ID:Windows>:src/gpu/draw_rects.cpp> $<$<PLATFORM_ID:Windows>:src/gpu/draw_indirect.cpp> $<$<PLATFORM_ID:Windows>:src/gpu/draw_install.cpp> $<$<PLATFORM_ID:Windows>:src/gpu/draw_win.cpp>)
 
+# larp-gpu's pickwatch.rs: the LARP_WATCH_PICKS diagnostics (not wired into draws yet).
+target_sources(larp_gpu PRIVATE $<$<PLATFORM_ID:Windows>:src/gpu/pickwatch_win.cpp>)
+
 # larp-gpu's host.rs (design/PROGRESS.md, the gpu-host rows), in steps.
 target_sources(larp_gpu PRIVATE src/gpu/host_copies.cpp)
 target_sources(larp_gpu PRIVATE src/gpu/host_pure.cpp)
@@ -694,6 +697,8 @@ if(LARP_TESTS)
   target_sources(larp_unit PRIVATE tests/unit/gpu/watch_test.cpp $<$<PLATFORM_ID:Windows>:tests/unit/gpu/watch_install_test.cpp>)
   target_sources(larp_unit PRIVATE tests/unit/gpu/pieces_test.cpp $<$<PLATFORM_ID:Windows>:tests/unit/gpu/pieces_install_test.cpp>)
   target_sources(larp_unit PRIVATE tests/unit/gpu/draw_test.cpp tests/unit/gpu/draw_copies_test.cpp tests/unit/gpu/draw_set_test.cpp tests/unit/gpu/draw_prep_test.cpp tests/unit/gpu/draw_ready_test.cpp tests/unit/gpu/draw_lists_test.cpp tests/unit/gpu/draw_tables_test.cpp tests/unit/gpu/draw_entries_test.cpp tests/unit/gpu/draw_heap_test.cpp tests/unit/gpu/draw_roots_test.cpp tests/unit/gpu/draw_bind_test.cpp tests/unit/gpu/draw_dispatch_test.cpp tests/unit/gpu/draw_draw_test.cpp tests/unit/gpu/draw_rects_test.cpp tests/unit/gpu/draw_indirect_test.cpp tests/unit/gpu/draw_install_test.cpp)
+  # larp-gpu: pickwatch.rs.
+  target_sources(larp_unit PRIVATE tests/unit/gpu/pickwatch_test.cpp)
   # larp-gpu: the frame-presentation modules.
   target_sources(larp_unit PRIVATE tests/unit/gpu/mfg_test.cpp
     tests/unit/gpu/framewaits_test.cpp tests/unit/gpu/planes_test.cpp

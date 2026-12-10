@@ -138,6 +138,25 @@ TEST(gpu_texlevels_report_shows_the_first_sixteen_textures) {
   CHECK(g_cap.debug[0].find("(17 textures)") != std::string::npos);
 }
 
+TEST(gpu_texlevels_bound_past_the_last_kind_counts_as_clamped) {
+  setup();
+  bool named = false;
+  tl::bound(99, false,
+            [&] {
+              named = true;
+              return tex(0x1000, 0x100, 8, 8, 1, 1, 1, true);
+            },
+            {0, 1}, 0, 0);
+  // 99 is not a lacking kind and not clamped, so its texture is not made;
+  // the clamped index is the last kind, so the global clamped count is 1.
+  CHECK(!named);
+  tl::report(1.0);
+  REQUIRE(g_cap.debug.size() == 2);
+  CHECK(g_cap.debug[0].find("viewed from a level finer than the host texture holds (clamped, drawn coarser) 1.00") !=
+        std::string::npos);
+  CHECK(g_cap.debug[0].find("(0 textures)") != std::string::npos);
+}
+
 TEST(gpu_texlevels_exposed_counts_at_once_and_names_the_first_sixteen) {
   setup();
   bool named_held = false;
@@ -201,6 +220,34 @@ TEST(gpu_texlevels_clamps_a_class_past_the_last) {
   CHECK(g_cap.debug[1].find("at another address 1.00 (0.00)") != std::string::npos);
 }
 
+TEST(gpu_texlevels_exposed_nothing_clamps_before_past_the_last) {
+  setup();
+  bool named = false;
+  tl::exposed(tl::kShowedNothing, false, std::nullopt, 99, false, [&] {
+    named = true;
+    return std::string("a texture");
+  });
+  CHECK(!named);
+  tl::report(1.0);
+  REQUIRE(g_cap.debug.size() == 2);
+  // The last before bucket, not the first and not out of bounds.
+  CHECK(g_cap.debug[1].find("of \"nothing\", by whose the record is: [the slot's own record (an event's) 0.00 "
+                            "(0.00), a record copied into it 1.00 (0.00)]") != std::string::npos);
+}
+
+TEST(gpu_texlevels_moved_false_is_not_still_in_the_registry) {
+  setup();
+  // Engaged false: the slot's old view but for its address, and its old
+  // texture is not in the registry, so MOVED[0] counts it and MOVED[1] not.
+  tl::exposed(tl::kShowedOther, false, false, tl::kBeforeOwn, false, [] { return std::string("a"); });
+  // Empty: not a moved view at all, so neither MOVED counter counts it.
+  tl::exposed(tl::kShowedOther, false, std::nullopt, tl::kBeforeOwn, false, [] { return std::string("b"); });
+  tl::report(1.0);
+  REQUIRE(g_cap.debug.size() == 2);
+  CHECK(g_cap.debug[1].find("so 0) 1.00 (0.00), of them with the old texture still in the registry 0.00 (0.00);") !=
+        std::string::npos);
+}
+
 TEST(gpu_texlevels_binds_are_stamped_by_the_submission_that_runs_them) {
   setup();
   constexpr usize list = 0x1234'5000;
@@ -228,6 +275,56 @@ TEST(gpu_texlevels_binds_are_stamped_by_the_submission_that_runs_them) {
   // A list never bound has nothing to stamp.
   tl::submitted(0x9999, 12);
   CHECK(!tl::in_flight(0, 13));
+}
+
+TEST(gpu_texlevels_submitted_same_number_keeps_the_previous_stamp) {
+  setup();
+  constexpr usize list = 0x1234'6000;
+  constexpr u64 handle = 42;
+  tl::bind(list, handle);
+  tl::submitted(list, 7);
+  tl::submitted(list, 9);
+  tl::submitted(list, 9);
+  g_finished = 5;
+  // Without the same-number guard the second 9 would leave [9, 9]; only the
+  // retained 7 is < 8, so this is the stamp that makes this true.
+  CHECK(tl::in_flight(handle, 8));
+  CHECK(tl::in_flight(handle, 10));
+  CHECK(!tl::in_flight(handle, 7));
+}
+
+TEST(gpu_texlevels_in_flight_excludes_the_finished_submission) {
+  setup();
+  constexpr usize list_eq = 0x1234'7000;
+  constexpr usize list_next = 0x1234'8000;
+  constexpr u64 handle_eq = 43;
+  constexpr u64 handle_next = 44;
+  tl::bind(list_eq, handle_eq);
+  tl::bind(list_next, handle_next);
+  tl::submitted(list_eq, 10);
+  tl::submitted(list_next, 11);
+  g_finished = 10;
+
+  bool named_eq = false;
+  const bool eq = tl::in_flight(handle_eq, 11);
+  CHECK(!eq);
+  tl::exposed(tl::kShowedOther, false, std::nullopt, tl::kBeforeOwn, eq, [&] {
+    named_eq = true;
+    return std::string("eq");
+  });
+
+  bool named_next = false;
+  const bool next = tl::in_flight(handle_next, 12);
+  CHECK(next);
+  tl::exposed(tl::kShowedOther, false, std::nullopt, tl::kBeforeOwn, next, [&] {
+    named_next = true;
+    return std::string("next");
+  });
+
+  CHECK(!named_eq);
+  CHECK(named_next);
+  REQUIRE(g_cap.warn.size() == 1);
+  CHECK(g_cap.warn[0].find("texture=next") != std::string::npos);
 }
 
 TEST(gpu_texlevels_report_clears_what_it_wrote) {

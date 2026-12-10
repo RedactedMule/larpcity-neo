@@ -231,11 +231,16 @@ struct Hooks {
   // bufobj/seen.rs's `meeting`: the creations sharing a byte with `[from,
   // to)`, by start (at most `most`; the count of all of them).
   SeenMeeting (*seen_meeting)(usize from, usize to, usize most) = nullptr;
+  // bufobj/rings.rs's `in_title`: whether `frame` is an address in the
+  // title's module (null: unknown, printed without the prefix).
+  std::optional<bool> (*in_title)(u64 frame) = nullptr;
   // The report's lines, at debug (null: written with log_text at Debug).
   void (*debug)(std::string_view line) = nullptr;
 };
 void set_hooks(const Hooks& hooks) noexcept;
-[[nodiscard]] const Hooks& hooks() noexcept;
+// A copy under the table's lock: a hook installed while a report runs must
+// not be swapped under a call in flight.
+[[nodiscard]] Hooks hooks() noexcept;
 
 // Whether the table is kept (`LARP_ASK_WHY=1`). Off, nothing here is
 // reached past this test.
@@ -261,6 +266,12 @@ enum class Unit : u8 { Update, Exact };
 
 // One refresh step the unit merged: address, bytes, and what it was asked
 // for.
+//
+// Gap: the Rust threads a real `Ask` (`Who` plus `declared`) from every
+// draw/shadow call site. The ported shadow_copy still carries only a `u32`
+// tag, so the current callers would pass a zero tag; `end` would then see
+// `Who::RootSrvSized` and an unknown declared size. The field is honest
+// (nothing is invented here); widening shadow_copy is the missing producer.
 struct Member {
   usize address = 0;
   usize len = 0;

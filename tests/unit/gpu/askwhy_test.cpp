@@ -32,6 +32,7 @@ aw::SeenMeeting g_meeting;
 bool g_any_buffer = true;
 usize g_base = 0x1000;
 std::string g_describe = "reservation 0x1000+0x1000 (a buffer)";
+std::optional<bool> g_in_title;
 
 std::vector<std::pair<usize, usize>> wc_heap_parts(usize, usize) { return g_wc; }
 usize base_of(usize) { return g_base; }
@@ -41,6 +42,7 @@ std::vector<std::array<usize, 3>> wcheap_states(std::span<const std::pair<usize,
 bool wcheap_any_buffer() { return g_any_buffer; }
 std::optional<aw::SeenDesc> seen_holding(usize) { return g_holding; }
 aw::SeenMeeting seen_meeting(usize, usize, usize) { return g_meeting; }
+std::optional<bool> in_title(u64) { return g_in_title; }
 void debug(std::string_view line) { g_cap.debug.emplace_back(line); }
 
 void setup(bool turn_on = true) {
@@ -53,9 +55,10 @@ void setup(bool turn_on = true) {
   g_any_buffer = true;
   g_base = 0x1000;
   g_describe = "reservation 0x1000+0x1000 (a buffer)";
+  g_in_title.reset();
   aw::detail::reset();
   aw::set_hooks({wc_heap_parts, base_of, describe, wcheap_buffers, wcheap_states, wcheap_any_buffer, seen_holding,
-                 seen_meeting, debug});
+                 seen_meeting, in_title, debug});
   if (turn_on) {
     CHECK(aw::detail::on_from("1"));
     g_cap.debug.clear();  // the switch's own line
@@ -123,6 +126,23 @@ TEST(gpu_askwhy_the_ask_names_its_asker_and_declared_bytes) {
   CHECK(!aw::Ask::make(aw::Who::Fill, std::nullopt).declared_bytes());
   CHECK(aw::Ask::make(aw::Who::Fill, u64{7}).declared_bytes() == std::optional<u64>(7));
   CHECK(aw::kWhoWords[static_cast<usize>(aw::Who::RtWhole)] == "ray-tracing whole copy");
+}
+
+TEST(gpu_askwhy_creation_words_use_the_ring_fallbacks) {
+  setup(false);
+  aw::SeenDesc d;
+  d.start = 0x1000;
+  d.len = 0x100;
+  d.has_flags = true;
+  d.bind = 0x8;
+  // An empty chain prints the Rust's fallback, not "created by ".
+  CHECK(aw::SeenDesc::kind_words(d.kind()).ends_with("created by (no frame outside the layer)"));
+  // A first frame outside the title gains the prefix; inside it does not.
+  d.chain = {0x1111, 0, 0, 0, 0, 0};
+  g_in_title = false;
+  CHECK(aw::SeenDesc::kind_words(d.kind()).ends_with("created by (nearest frame not the title's) 0x1111"));
+  g_in_title = true;
+  CHECK(aw::SeenDesc::kind_words(d.kind()).ends_with("created by 0x1111"));
 }
 
 TEST(gpu_askwhy_the_intervals_join_and_subtract_as_the_rust) {

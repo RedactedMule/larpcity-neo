@@ -189,6 +189,17 @@ std::string chain_text(const std::array<u64, kChainDepth>& chain) {
   return text;
 }
 
+// A chain as bufobj::rings::chain_words prints it (askwhy.rs's `kind_words`
+// calls this, not the bare `chain_text`).
+std::string chain_words(const std::array<u64, kChainDepth>& chain) {
+  if (chain[0] == 0) return "(no frame outside the layer)";
+  const Hooks h = hooks();
+  if (h.in_title != nullptr && h.in_title(chain[0]) == std::optional<bool>(false)) {
+    return "(nearest frame not the title's) " + chain_text(chain);
+  }
+  return chain_text(chain);
+}
+
 // Why a buffer object left the class (bufobj.rs's LEAVE_WORDS).
 std::optional<std::string_view> leave_words(bufobj::Leave why) noexcept {
   switch (why) {
@@ -326,9 +337,17 @@ void events(usize a, usize b, std::array<u64, kEvents>& out) {
     }
   }
   std::vector<std::array<usize, 3>> states;
-  if (const Hooks& h = hooks(); h.wcheap_states != nullptr) states = h.wcheap_states(pieces);
-  if (states.size() < pieces.size()) states.resize(pieces.size(), std::array<usize, 3>{0, 0, 0});
-  for (usize i = 0; i < pieces.size(); ++i) {
+  if (const Hooks& h = hooks(); h.wcheap_states != nullptr) {
+    states = h.wcheap_states(pieces);
+  } else {
+    // No heap registry: the pieces are still classified with zero states,
+    // as the all-hooks-null case documents.
+    states.assign(pieces.size(), std::array<usize, 3>{0, 0, 0});
+  }
+  // The Rust zips pieces with states, so a short answer drops the pieces it
+  // does not describe instead of zero-filling them.
+  const usize counted = std::min(pieces.size(), states.size());
+  for (usize i = 0; i < counted; ++i) {
     const auto& [p, q] = pieces[i];
     const usize n = q - p;
     const auto& [fin, open, ours] = states[i];
@@ -535,19 +554,27 @@ std::string SeenDesc::kind_words(const Kind& kind) {
     flags = "flags not read";
   }
   return std::format("{}, {}, created by {}", flags, verdict_words(kind.verdict, kind.borrowed),
-                     chain_text(kind.chain));
+                     chain_words(kind.chain));
 }
 
 // ----- Hooks -----
 
 namespace {
 
+std::mutex g_hooks_mutex;
 Hooks g_hooks;
 
 }  // namespace
 
-void set_hooks(const Hooks& hooks) noexcept { g_hooks = hooks; }
-const Hooks& hooks() noexcept { return g_hooks; }
+void set_hooks(const Hooks& hooks) noexcept {
+  const std::lock_guard lock(g_hooks_mutex);
+  g_hooks = hooks;
+}
+
+Hooks hooks() noexcept {
+  const std::lock_guard lock(g_hooks_mutex);
+  return g_hooks;
+}
 
 // ----- The switch -----
 
@@ -623,7 +650,8 @@ void end(const shadow::Shadow& shadow, usize from, usize to, const std::vector<M
   std::vector<std::pair<usize, usize>> unknown;
   std::vector<std::pair<usize, usize>> all;
   for (const Member& m : members) {
-    const usize end_at = m.address > ~usize{0} - m.len ? ~usize{0} : m.address + m.len;
+    // The Rust adds (`m.0 + m.1`); unsigned wrap is its release behaviour.
+    const usize end_at = m.address + m.len;
     all.emplace_back(m.address, end_at);
     if (m.ask.declared != kUnknownDeclared) {
       const usize declared = static_cast<usize>(std::min(m.ask.declared, static_cast<u64>(~usize{0})));
@@ -717,7 +745,7 @@ void end(const shadow::Shadow& shadow, usize from, usize to, const std::vector<M
   row.asking += asked_any ? u64{1} : u64{0};
   row.askings += static_cast<u64>(record.asked.size());
   row.ask_us += record.ask_us;
-  row.refreshed += static_cast<u64>(to - from);
+  row.refreshed += static_cast<u64>(to >= from ? to - from : 0);
   row.declared += declared;
   row.unknown_units += unknown_size ? u64{1} : u64{0};
   for (usize i = 0; i < row.asked.size(); ++i) row.asked[i] += split[i];
@@ -798,7 +826,9 @@ void report(f64 frames) {
     return n;
   };
   std::unordered_map<usize, std::string> names;
-  const auto name = [&names](usize base) -> const std::string& {
+  // By value, as the Rust clones: a second lookup in the same format call
+  // must not invalidate the first string.
+  const auto name = [&names](usize base) -> std::string {
     auto it = names.find(base);
     if (it == names.end()) {
       std::string text = hooks().describe != nullptr ? hooks().describe(base) : "memory in no reservation";

@@ -289,6 +289,32 @@ TEST(gpu_pickwatch_the_lines_it_says) {
   CHECK(pw::detail::floats_text(0, 0, "p", 0x20, std::array<f32, 4>{1.0f, 2.0f, 3.0f, 4.0f}, false) ==
         "picks watch: the draw's four floats are [1.0, 2.0, 3.0, 4.0] (all 1 or more again) frame=0 presented=0 "
         "program=\"p\" table=0x20");
+
+  // Exponents are spelled as Rust's `{:?}` spells them: lowercase `e`, no
+  // `+`, no leading zeros. These values are scientific in both Rust Debug
+  // and `std::format`, with the same mantissa, so the whole spelling is
+  // Rust's; the fixed values likewise agree (123456.0, 1234567.0).
+  CHECK(pw::detail::floats_text(1, 2, "p", 0x20, std::array<f32, 4>{1e20f, 1e-7f, 1.5e-7f, -2.5e-5f}, true) ==
+        "picks watch: the draw's four floats are [1e20, 1e-7, 1.5e-7, -2.5e-5] (one below 1) frame=1 presented=2 "
+        "program=\"p\" table=0x20");
+  CHECK(pw::detail::floats_text(0, 0, "p", 0x20, std::array<f32, 4>{1e16f, 1e-5f, 123456.0f, 1234567.0f}, true) ==
+        "picks watch: the draw's four floats are [1e16, 1e-5, 123456.0, 1234567.0] (one below 1) frame=0 "
+        "presented=0 program=\"p\" table=0x20");
+  // Not an exponent, and untouched: NaN, the infinities, -0.0.
+  CHECK(pw::detail::floats_text(0, 0, "p", 0x20,
+                                  std::array<f32, 4>{std::numeric_limits<f32>::quiet_NaN(),
+                                                     std::numeric_limits<f32>::infinity(),
+                                                     -std::numeric_limits<f32>::infinity(), -0.0f},
+                                  true) ==
+        "picks watch: the draw's four floats are [NaN, inf, -inf, -0.0] (one below 1) frame=0 presented=0 "
+        "program=\"p\" table=0x20");
+
+  // The fixed-or-scientific cutoff is still `std::format`'s, not Rust
+  // Debug's (see pickwatch.h): Rust Debug writes 10000000.0 and 0.0001
+  // for these two, where the exponent spelling alone is normalized here.
+  CHECK(pw::detail::floats_text(0, 0, "p", 0x20, std::array<f32, 4>{1e7f, 0.0001f, 1.0f, 1.0f}, true) ==
+        "picks watch: the draw's four floats are [1e7, 1e-4, 1.0, 1.0] (one below 1) frame=0 presented=0 "
+        "program=\"p\" table=0x20");
 }
 
 TEST(gpu_pickwatch_says_no_more_than_twenty_thousand_lines) {

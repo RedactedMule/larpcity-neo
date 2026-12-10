@@ -125,7 +125,12 @@ void say_pick(std::string_view program, u64 table, u32 offset, u32 slot, std::st
 
 // The four floats of the draw's constants for the table at `table`: said
 // when one is below 1 and they are not those last said for it, and when
-// they are all 1 or more again.
+// they are all 1 or more again. Said as the Rust's `{values:?}` spells an
+// exponent (`1e20`, `1e-7`: lowercase `e`, no `+`, no leading zeros), but
+// not with Rust Debug's choice of fixed or scientific form: that choice
+// is `std::format`'s here, so e.g. 1e7 is said `1e7` here but
+// `10000000.0` by Rust Debug, and 0.0001 is said `1e-4` here but `0.0001`
+// by Rust Debug.
 void floats(std::string_view program, u64 table, std::array<f32, 4> values);
 
 namespace detail {

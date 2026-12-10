@@ -44,13 +44,29 @@ std::string offsets_text(const std::vector<u32>& offsets) {
   return text;
 }
 
-// Rust's `{:?}` of one float: the shortest form, `NaN` for a NaN. Very
-// large or small values can differ in exponent spelling (`1e7` vs `1e+07`).
+// Rust's `{:?}` of one float: the shortest form, `NaN` for a NaN. The
+// exponent is spelled as Rust spells it (`1e7`, `1e-7`): lowercase `e`, no
+// `+`, no leading zeros (one zero kept). Whether a value is written fixed
+// or scientific is still `std::format`'s choice, not Rust Debug's (see
+// pickwatch.h).
 std::string float_text(f32 v) {
   if (std::isnan(v)) return "NaN";
   std::string text = std::format("{}", v);
   if (std::isfinite(v) && text.find_first_of(".eE") == std::string::npos) text += ".0";
-  return text;
+  const usize e = text.find_first_of("eE");
+  if (e == std::string::npos) return text;
+  usize digits = e + 1;
+  bool negative = false;
+  if (digits < text.size() && (text[digits] == '+' || text[digits] == '-')) {
+    negative = text[digits] == '-';
+    ++digits;
+  }
+  if (digits >= text.size()) return text;
+  for (const char c : text.substr(digits)) {
+    if (c < '0' || c > '9') return text;
+  }
+  while (digits + 1 < text.size() && text[digits] == '0') ++digits;
+  return text.substr(0, e) + "e" + (negative ? "-" : "") + text.substr(digits);
 }
 
 std::string values_text(std::array<f32, 4> values) {

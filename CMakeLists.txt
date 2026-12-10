@@ -321,6 +321,9 @@ target_sources(larp_gpu PRIVATE src/gpu/rt_show.cpp $<$<PLATFORM_ID:Windows>:src
 # rt-6: the builder's build, rehydrate and copy calls answered by host structures (the jobs).
 target_sources(larp_gpu PRIVATE src/gpu/rt_jobs.cpp $<$<PLATFORM_ID:Windows>:src/gpu/rt_jobs_win.cpp>)
 
+# loopreport.rs: the translated loops the iteration limit stops (LARP_LOOP_REPORT).
+target_sources(larp_gpu PRIVATE $<$<PLATFORM_ID:Windows>:src/gpu/loopreport_win.cpp>)
+
 # larp-gpu's memory-management cluster (design/PROGRESS.md rows 17zc on): hostmem.rs, cardmem.rs and texheap.rs.
 target_sources(larp_gpu PRIVATE $<$<PLATFORM_ID:Windows>:src/gpu/hostmem_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/cardmem_win.cpp> $<$<PLATFORM_ID:Windows>:src/gpu/texheap_win.cpp>)
@@ -678,6 +681,7 @@ if(LARP_TESTS)
   target_sources(larp_unit PRIVATE tests/unit/gpu/rt_jobs_test.cpp)
   # larp-gpu's memory-management cluster.
   target_sources(larp_unit PRIVATE tests/unit/gpu/cardmem_test.cpp)
+  target_sources(larp_unit PRIVATE tests/unit/gpu/loopreport_test.cpp)
   # larp-gpu: draw.rs.
   target_sources(larp_unit PRIVATE tests/unit/gpu/fsr_test.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/fsrfg_test.cpp)

@@ -18,6 +18,7 @@
 #include "larp/gpu/perf_flags.h"
 #include "larp/gpu/pix.h"
 #include "larp/gpu/signature.h"
+#include "larp/gpu/writers.h"
 
 namespace larp::gpu::list {
 namespace {
@@ -1631,14 +1632,23 @@ void set_view(This self, bool compute, u32 slot, u64 address, u64 size) {
   with_state(self, [&](const HostList*, RecordState* s) { draw(hooks().draw_set_view, s, compute, slot, address, size); });
 }
 // Root constant buffer views.
-void compute_view(This self, u32 slot, u64 address) { set_view(self, true, slot, address, 0); }
-void graphics_view(This self, u32 slot, u64 address) { set_view(self, false, slot, address, 0); }
+void compute_view(This self, u32 slot, u64 address) {
+  writers::view(true, slot, address, false);
+  set_view(self, true, slot, address, 0);
+}
+void graphics_view(This self, u32 slot, u64 address) {
+  writers::view(false, slot, address, false);
+  set_view(self, false, slot, address, 0);
+}
 // The size the engine's setter stored for a root view bound now on this
 // thread (rootsize::bound; 0: none, and always 0 on a build without the
-// hooks): it goes with the view to the draws that use it.
+// hooks): it goes with the view to the draws that use it. The bind is also
+// what writers names; the hooks' absence is what it calls sizeless.
 u64 root_size(bool compute, bool uav, u32 slot, u64 address) {
   const auto f = hooks().rootsize_bound;
-  return f != nullptr ? f(compute, uav, slot, address).value_or(0) : 0;
+  const std::optional<u64> size = f != nullptr ? f(compute, uav, slot, address) : std::nullopt;
+  writers::view(compute, slot, address, f != nullptr && address != 0 && !size.has_value());
+  return size.value_or(0);
 }
 // Root shader resource and unordered access views have entries of their own:
 // bound as the views above, with the size the engine has for a shader

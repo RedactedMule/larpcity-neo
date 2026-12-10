@@ -156,6 +156,8 @@ larp_library(larp_gpu
   $<$<PLATFORM_ID:Windows>:src/gpu/heaps_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/residency_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/perf_flags_win.cpp>
+  # skinstat.rs: the peds' sun-tan textures.
+  $<$<PLATFORM_ID:Windows>:src/gpu/skinstat_win.cpp>
   src/gpu/pix.cpp
   $<$<PLATFORM_ID:Windows>:src/gpu/queue_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/list_win.cpp>
@@ -586,6 +588,7 @@ if(LARP_TESTS)
     tests/unit/gpu/device_test.cpp
     tests/unit/gpu/fence_test.cpp
     tests/unit/gpu/heaps_test.cpp
+    tests/unit/gpu/skinstat_test.cpp
     tests/unit/gpu/residency_test.cpp
     tests/unit/gpu/queue_test.cpp
     tests/unit/gpu/list_test.cpp

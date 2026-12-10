@@ -7,6 +7,7 @@
 
 #include "check.h"
 #include "larp/gpu/aftermath.h"
+#include "larp/gpu/host_buffers.h"
 #include "larp/gpu/host_report.h"
 
 using namespace larp;
@@ -65,6 +66,18 @@ TEST(gpu_aftermath_enable_makes_the_folder_and_survives_a_missing_library) {
   set_env(L"LARP_AFTERMATH_PATH", L"");
   aftermath::detail::reset();
   std::filesystem::remove_all(g_folder);
+}
+
+TEST(gpu_aftermath_wanted_names_host_objects) {
+  g_folder = std::filesystem::temp_directory_path() / std::format("neo-aftermath-{}", GetCurrentProcessId());
+  set_env(L"LARP_AFTERMATH", g_folder.wstring());
+  aftermath::detail::reset();
+  gpu::host::detail::reset_buffer_switches();
+  CHECK(gpu::host::names_on());
+  set_env(L"LARP_AFTERMATH", L"");
+  aftermath::detail::reset();
+  gpu::host::detail::reset_buffer_switches();
+  CHECK(!gpu::host::names_on());
 }
 
 TEST(gpu_aftermath_install_fills_the_report_hook) {

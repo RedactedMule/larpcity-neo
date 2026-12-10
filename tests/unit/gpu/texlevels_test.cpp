@@ -151,9 +151,9 @@ TEST(gpu_texlevels_exposed_counts_at_once_and_names_the_first_sixteen) {
   CHECK(!named_held);
   REQUIRE(g_cap.warn.size() == 16);
   CHECK(g_cap.warn[0] ==
-        "showed=another texture texture=at 0x0: texture events: a slot was made at once to show a texture whose copy "
-        "had not run, and a list of a submission not finished then had bound it (a draw read the texture before its "
-        "bytes)");
+        "texture events: a slot was made at once to show a texture whose copy had not run, and a list of a submission "
+        "not finished then had bound it (a draw read the texture before its bytes) showed=\"another texture\" "
+        "texture=at 0x0");
 
   tl::report(1.0);
   REQUIRE(g_cap.debug.size() == 2);
@@ -180,7 +180,8 @@ TEST(gpu_texlevels_exposed_nothing_is_counted_by_its_before) {
   // The second was in flight: it is named, and only it.
   CHECK(named);
   REQUIRE(g_cap.warn.size() == 1);
-  CHECK(g_cap.warn[0].find("showed=nothing texture=a texture: texture events:") == 0);
+  CHECK(g_cap.warn[0].find("texture events:") == 0);
+  CHECK(g_cap.warn[0].find("showed=\"nothing\" texture=a texture") != std::string::npos);
 
   tl::report(1.0);
   REQUIRE(g_cap.debug.size() == 2);
@@ -244,4 +245,13 @@ TEST(gpu_texlevels_report_clears_what_it_wrote) {
   CHECK(g_cap.debug[2].find("bytes there 0.0, their first copy not drained") != std::string::npos);
   CHECK(g_cap.debug[3].find("another texture 0.00 (0.00)") != std::string::npos);
   CHECK(g_cap.debug[3].find("holds begun while so exposed 0.00 (0.00)") != std::string::npos);
+}
+
+TEST(gpu_texlevels_zero_frames_prints_rust_nan) {
+  setup();
+  tl::report(0.0);
+  REQUIRE(g_cap.debug.size() == 2);
+  // No counts: every ratio is 0/0, printed as Rust's NaN, not the C library's nan.
+  CHECK(g_cap.debug[0].find("NaN") != std::string::npos);
+  CHECK(g_cap.debug[1].find("NaN") != std::string::npos);
 }

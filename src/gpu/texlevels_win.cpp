@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <format>
 #include <map>
 #include <mutex>
@@ -161,8 +162,9 @@ void exposed(usize showed, bool held, std::optional<bool> moved, u8 before, bool
   }
   if (in_flight && g_named.fetch_add(1, std::memory_order_relaxed) < 16) {
     warn_line(std::format(
-        "showed={} texture={}: texture events: a slot was made at once to show a texture whose copy had not run, "
-        "and a list of a submission not finished then had bound it (a draw read the texture before its bytes)",
+        "texture events: a slot was made at once to show a texture whose copy had not run, and a list of a "
+        "submission not finished then had bound it (a draw read the texture before its bytes) showed=\"{}\" "
+        "texture={}",
         kClassNames[cls], name()));
   }
 }
@@ -204,7 +206,13 @@ bool in_flight(u64 handle, u64 before) {
 }
 
 void report(f64 frames) {
-  const auto per = [frames](u64 n) { return static_cast<f64>(n) / frames; };
+  // Rust's `{:.1}`/`{:.2}` spelling for a ratio: `NaN`/`inf`, not `nan`/`inf`.
+  const auto per_text = [frames](u64 n, int decimals) -> std::string {
+    const double value = static_cast<double>(n) / frames;
+    if (std::isnan(value)) return "NaN";
+    if (std::isinf(value)) return value > 0 ? "inf" : "-inf";
+    return std::format("{:.{}f}", value, decimals);
+  };
   std::array<u64, kKinds> b{};
   for (usize i = 0; i < kKinds; ++i) b[i] = g_bound[i].exchange(0, std::memory_order_relaxed);
   std::unordered_map<Tex, Row, TexHash> taken;
@@ -238,7 +246,7 @@ void report(f64 frames) {
     std::vector<std::string> why;
     for (usize k = 0; k < kKinds; ++k)
       if (r.binds[k] > 0 && (lacking(k) || k == kClamped))
-        why.push_back(std::format("{} {:.1f}", kKindNames[k], per(r.binds[k])));
+        why.push_back(std::format("{} {}", kKindNames[k], per_text(r.binds[k], 1)));
     top.push_back(std::format(
         "{} {:#x}+{:#x} {}x{}x{} format {} levels {}: viewed {}-{}, held from {}, bytes there from {}: {}",
         t.registry ? "placed" : "object", t.address, t.bytes, t.width, t.height, t.slices, t.format, t.mips,
@@ -247,19 +255,20 @@ void report(f64 frames) {
   }
   debug_line(std::format(
       "  texture views stages bound lacking levels, per frame (table and list entries a stage names; programs that "
-      "pick textures by index are not seen): registry textures with every viewed level's bytes there {:.1f}, their "
-      "first copy not drained at the bind (it runs before the list) {:.1f}; lacking the bytes of a viewed level: no "
-      "bytes ever copied (uploads dropped) {:.2f}, pages of a viewed level not there at the last read (zeros) "
-      "{:.2f}; viewed from a level finer than the host texture holds (clamped, drawn coarser) {:.2f}; texture "
-      "objects fed by the title's events {:.1f}, fed with pages not there at the last fill {:.2f}; by texture, most "
+      "pick textures by index are not seen): registry textures with every viewed level's bytes there {}, their "
+      "first copy not drained at the bind (it runs before the list) {}; lacking the bytes of a viewed level: no "
+      "bytes ever copied (uploads dropped) {}, pages of a viewed level not there at the last read (zeros) "
+      "{}; viewed from a level finer than the host texture holds (clamped, drawn coarser) {}; texture "
+      "objects fed by the title's events {}, fed with pages not there at the last fill {}; by texture, most "
       "bound first ({} textures) [{}]",
-      per(b[kFull]), per(b[kNotDrained]), per(b[kNever]), per(b[kMissing]), per(b[kClamped]), per(b[kObjFed]),
-      per(b[kObjMissing]), rows.size(), join(top, "; ")));
+      per_text(b[kFull], 1), per_text(b[kNotDrained], 1), per_text(b[kNever], 2), per_text(b[kMissing], 2),
+      per_text(b[kClamped], 2), per_text(b[kObjFed], 1), per_text(b[kObjMissing], 2), rows.size(),
+      join(top, "; ")));
 
-  const auto two = [&per](std::array<std::atomic<u64>, 2>& a) {
+  const auto two = [&per_text](std::array<std::atomic<u64>, 2>& a) {
     const u64 n = a[0].exchange(0, std::memory_order_relaxed);
     const u64 f = a[1].exchange(0, std::memory_order_relaxed);
-    return std::format("{:.2f} ({:.2f})", per(n), per(f));
+    return std::format("{} ({})", per_text(n, 2), per_text(f, 2));
   };
   std::vector<std::string> at_once;
   for (usize c = 0; c < kClasses; ++c)

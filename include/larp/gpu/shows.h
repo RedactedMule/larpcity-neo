@@ -13,8 +13,10 @@
 //
 // In the Rust these functions are compiled only with the diagnostics feature;
 // here they are always built, and `install()` fills the hooks that already
-// exist for them. Until the host's destruction path and the draw's slot lists
-// call `gone` and `listed`, only `wrote` runs (from the present hooks).
+// exist for them. `install()` has no production caller yet: `install_gpu()`
+// does not run it, so nothing here runs when the title runs. Once something
+// installs it, `wrote` reaches the present hooks, while the host's destruction
+// path and the draw's slot lists still have to call `gone` and `listed`.
 #pragma once
 
 #include <array>

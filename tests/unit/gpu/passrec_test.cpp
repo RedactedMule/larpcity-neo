@@ -15,6 +15,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -178,6 +179,39 @@ TEST(passrec_config_line_flash_and_crop) {
   CHECK(text.find("flash detector on (36 rows, 32 columns, a block jumps by more than 0.06 from both neighbours "
                   "that agree within 0.02, 1 block(s));") != std::string::npos);
   CHECK(text.find("crop [0.25, 0.0, 0.5, 1.0] (textures of 64 texels or more a side), depth textures left out;") !=
+        std::string::npos);
+}
+
+TEST(passrec_config_line_non_default_limits) {
+  pr::detail::Config c;
+  c.watch.push_back(pr::detail::Watch{"deadbeef", true});
+  c.first = 2;
+  c.copies = 7;
+  c.consts = 9;
+  c.ring = u64{16} << 20;
+  c.pool = u64{32} << 20;
+  c.chunk = u64{8} << 20;
+  c.backlog = u64{64} << 20;
+  c.session_cap = u64{3} << 30;
+  const std::string text = pr::detail::config_line(c);
+  CHECK(text.find("the first 2 executions of each a frame in full;") != std::string::npos);
+  CHECK(text.find("ring 16 MiB, at most 7 texture copies and 9 constant ranges (4096 bytes each) a frame;") !=
+        std::string::npos);
+  CHECK(text.find("toggle pool 32 MiB in chunks of 8 MiB, backlog 64 MiB, 3 GiB a session;") != std::string::npos);
+}
+
+TEST(passrec_config_line_float_debug_exponents) {
+  pr::detail::Config c;
+  c.watch.push_back(pr::detail::Watch{"deadbeef", true});
+  // Through `config_line`'s crop: Rust's Debug exponent has no `+` and no
+  // leading zeros (`1e20`, `1e-7`), where `std::to_chars` writes `1e+20`
+  // and `1e-07`.
+  c.crop = std::array<f32, 4>{1e20f, 1e-7f, 1.5e-7f, 1.0f};
+  CHECK(pr::detail::config_line(c).find("crop [1e20, 1e-7, 1.5e-7, 1.0] (textures of 64 texels or more a side)") !=
+        std::string::npos);
+  c.crop = std::array<f32, 4>{std::numeric_limits<f32>::quiet_NaN(), std::numeric_limits<f32>::infinity(),
+                              -std::numeric_limits<f32>::infinity(), 0.0f};
+  CHECK(pr::detail::config_line(c).find("crop [NaN, inf, -inf, 0.0] (textures of 64 texels or more a side)") !=
         std::string::npos);
 }
 

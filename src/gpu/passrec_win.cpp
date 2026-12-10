@@ -118,9 +118,37 @@ std::string float_debug(f32 v) {
   char buf[64];
   const auto r = std::to_chars(buf, buf + sizeof buf, v);
   std::string out(buf, r.ptr);
+  if (const usize e = out.find_first_of("eE"); e != std::string::npos) {
+    // Rust's exponent: `e`, a `-` if negative, and no leading zeros
+    // (`1e+20` -> `1e20`, `1e-07` -> `1e-7`).
+    std::string_view exp = std::string_view(out).substr(e + 1);
+    const bool neg = exp.starts_with('-');
+    if (neg || exp.starts_with('+')) exp.remove_prefix(1);
+    while (exp.size() > 1 && exp.front() == '0') exp.remove_prefix(1);
+    const std::string digits(exp);
+    out.resize(e + 1);
+    out[e] = 'e';
+    if (neg) out += '-';
+    out += digits;
+  }
   if (out.find_first_of(".eE") == std::string::npos) out += ".0";
   return out;
 }
+
+// A float as Rust's `{:.N}` prints it: `NaN`, `inf` and `-inf` take no
+// decimals (`std::format` prints `nan`).
+std::string fixed(f64 v, int decimals) {
+  if (std::isnan(v)) return "NaN";
+  if (std::isinf(v)) return v < 0 ? "-inf" : "inf";
+  switch (decimals) {
+    case 1: return std::format("{:.1f}", v);
+    case 2: return std::format("{:.2f}", v);
+    case 3: return std::format("{:.3f}", v);
+    default: return std::format("{:.{}f}", v, decimals);
+  }
+}
+
+std::string fixed(f32 v, int decimals) { return fixed(static_cast<f64>(v), decimals); }
 
 std::string debug_crop(const std::array<f32, 4>& f) {
   return std::format("[{}, {}, {}, {}]", float_debug(f[0]), float_debug(f[1]), float_debug(f[2]),
@@ -536,6 +564,7 @@ auto with_alloc(F&& f) -> decltype(f(std::declval<AllocState&>())) {
 void seal(AllocState& a) {
   if (a.current) {
     a.chunks[*a.current].sealed = queue::presented();
+    a.current.reset();
   }
 }
 
@@ -566,11 +595,11 @@ void drop_frame(AllocState& a, u64 record_frame) {
   }
 }
 
-Buffer make_buffer(i32 kind, u64 size, u32 state) {
+Buffer make_buffer(D3D12_HEAP_TYPE kind, u64 size, D3D12_RESOURCE_STATES state) {
   host::Host* h = host::host();
   if (h == nullptr || h->device == nullptr) return {};
   D3D12_HEAP_PROPERTIES heap{};
-  heap.Type = static_cast<D3D12_HEAP_TYPE>(kind);
+  heap.Type = kind;
   D3D12_RESOURCE_DESC desc{};
   desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
   desc.Width = size;
@@ -581,8 +610,7 @@ Buffer make_buffer(i32 kind, u64 size, u32 state) {
   desc.SampleDesc.Quality = 0;
   desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
   ID3D12Resource* made = nullptr;
-  const HRESULT hr = h->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                        static_cast<D3D12_RESOURCE_STATES>(state), nullptr,
+  const HRESULT hr = h->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
                                                         __uuidof(ID3D12Resource), reinterpret_cast<void**>(&made));
   if (FAILED(hr) || made == nullptr) return {};
   hostmem::committed(hostmem::Pool::Diagnostics, heap, made);
@@ -656,7 +684,7 @@ AllocResult alloc(AllocState& a, u64 len, u64 record_frame, std::string tail,
     return Allocated{ch.buffer, offset, d};
   }
   if (!a.ring && !a.ring_failed) {
-    Buffer made = make_buffer(1 /* D3D12_HEAP_TYPE_DEFAULT */, c->ring, 0 /* COMMON */);
+    Buffer made = make_buffer(D3D12_HEAP_TYPE_DEFAULT, c->ring, D3D12_RESOURCE_STATE_COMMON);
     if (made) {
       a.ring = Ring{std::move(made), c->ring, 0};
     } else {
@@ -780,6 +808,12 @@ std::expected<Dest, const char*> card_constants(const list::HostList& list, cons
   if (!offset) return std::unexpected("not in the fed heap's card buffer");
   const u64 left = h.shadow_left != nullptr ? h.shadow_left(shadow, address) : 0;
   if (left < static_cast<u64>(len)) return std::unexpected("past the fed heap's card buffer");
+  // The list and the fed buffer must be there before anything is allocated
+  // or waited on: with a hook unset the part is not there, and the function
+  // does nothing that needs it.
+  ID3D12Resource* src = h.shadow_buffer != nullptr ? h.shadow_buffer(shadow) : nullptr;
+  ID3D12GraphicsCommandList* commands = h.list_commands != nullptr ? h.list_commands(&list) : nullptr;
+  if (src == nullptr || commands == nullptr) return std::unexpected("not in the fed heap's card buffer");
   const std::string tail = std::format("e{}-c{}-card.bin", exec.id, k);
   const auto got = with_alloc([&](AllocState& a) -> AllocResult {
     return alloc(a, static_cast<u64>(len), exec.record_frame, tail, std::nullopt);
@@ -792,9 +826,6 @@ std::expected<Dest, const char*> card_constants(const list::HostList& list, cons
     barriers::wait(&list, list::Wait::CopyBefore);
     waited = true;
   }
-  ID3D12Resource* src = h.shadow_buffer != nullptr ? h.shadow_buffer(shadow) : nullptr;
-  ID3D12GraphicsCommandList* commands = h.list_commands != nullptr ? h.list_commands(&list) : nullptr;
-  if (src == nullptr || commands == nullptr) return std::unexpected("not in the fed heap's card buffer");
   commands->CopyBufferRegion(got->buffer.get(), got->offset, src, *offset, static_cast<u64>(len));
   return got->dest;
 }
@@ -923,6 +954,10 @@ TexCopy texture(const list::HostList& list, const Config& c, const std::shared_p
   const u64 len = static_cast<u64>(copy.pitch) * copy.rows;
   const std::string tail = copy.tail(exec);
   const std::array<u32, 5> header = copy.header();
+  // The list must be there before anything is allocated for the copy: with
+  // no list hook the part is not there, and nothing is allocated for it.
+  ID3D12GraphicsCommandList* commands = h.list_commands != nullptr ? h.list_commands(&list) : nullptr;
+  if (commands == nullptr) return refuse(copy, "no list", at::ROOM);
   struct GotError {
     const char* why;
     usize counter;
@@ -962,8 +997,6 @@ TexCopy texture(const list::HostList& list, const Config& c, const std::shared_p
   const D3D12_BOX boxed{static_cast<UINT>(copy.boxed[0]), static_cast<UINT>(copy.boxed[1]), 0,
                         static_cast<UINT>(copy.boxed[0] + copy.boxed[2]),
                         static_cast<UINT>(copy.boxed[1] + copy.boxed[3]), depth};
-  ID3D12GraphicsCommandList* commands = h.list_commands != nullptr ? h.list_commands(&list) : nullptr;
-  if (commands == nullptr) return refuse(copy, "no list", at::ROOM);
   const std::optional<std::array<barriers::Texture, 2>> moved = read_first(tex->texture, *state, depth_stencil);
   if (moved) barriers::record_textures(commands, std::span<const barriers::Texture>(&(*moved)[0], 1));
   D3D12_TEXTURE_COPY_LOCATION to{};
@@ -1319,8 +1352,8 @@ void presented(u64 frame) {
     g_triggers[0].fetch_add(1, std::memory_order_relaxed);
     const u64 at_frame = std::get<0>(*flash);
     trigger(frame,
-            std::format("a flash in frame {} ({} blocks, score {:.3f}), found at the present of frame {}", at_frame,
-                        std::get<1>(*flash), std::get<2>(*flash), frame),
+            std::format("a flash in frame {} ({} blocks, score {}), found at the present of frame {}", at_frame,
+                        std::get<1>(*flash), fixed(std::get<2>(*flash), 3), frame),
             at_frame);
   }
   if (g_toggle.load(std::memory_order_relaxed)) {
@@ -1385,6 +1418,9 @@ struct Writer {
   std::mutex mu;
   std::condition_variable cv;
   std::deque<Job> jobs;
+  // No thread runs (its spawn failed): `send` drops its jobs, as the Rust's
+  // disconnected channel does.
+  std::atomic<bool> failed{false};
 };
 
 void write_chunks();
@@ -1435,7 +1471,7 @@ Writer& writer() {
     try {
       std::thread([p] { write_loop(*p); }).detach();
     } catch (const std::system_error& e) {
-      // The Rust logs and keeps the sender; jobs then wait forever.
+      p->failed.store(true, std::memory_order_relaxed);
       log_text(Level::Warn, kModule,
                std::format("pass recorder: no writer thread; nothing is saved (error {})", e.what()));
     }
@@ -1449,6 +1485,11 @@ void send(Job job) {
   g_queued.fetch_add(bytes, std::memory_order_relaxed);
   add(at::QUEUED_BYTES, bytes);
   Writer& w = writer();
+  if (w.failed.load(std::memory_order_relaxed)) {
+    // No thread will ever take it: drop it and give the bytes back.
+    g_queued.fetch_sub(bytes, std::memory_order_relaxed);
+    return;
+  }
   {
     const std::lock_guard lock(w.mu);
     w.jobs.push_back(std::move(job));
@@ -1599,7 +1640,7 @@ usize read_back(const Buffer& ring, const std::vector<Read>& reads) {
   const std::lock_guard lock(g_saver_mu);
   if (!g_saver) {
     list::HostList* list = h.host_new_closed_list != nullptr ? h.host_new_closed_list() : nullptr;
-    Buffer staging = make_buffer(4 /* READBACK */, kStaging, 4 /* COPY_DEST */);
+    Buffer staging = make_buffer(D3D12_HEAP_TYPE_READBACK, kStaging, D3D12_RESOURCE_STATE_COPY_DEST);
     if (list != nullptr && staging) {
       g_saver = Saver{list, std::move(staging)};
     } else if (list != nullptr && h.list_drop != nullptr) {
@@ -1630,7 +1671,7 @@ usize read_back(const Buffer& ring, const std::vector<Read>& reads) {
     Buffer own;
     bool own_used = false;
     if (end == i) {
-      own = make_buffer(4 /* READBACK */, reads[i].len, 4 /* COPY_DEST */);
+      own = make_buffer(D3D12_HEAP_TYPE_READBACK, reads[i].len, D3D12_RESOURCE_STATE_COPY_DEST);
       own_used = true;
       end = i + 1;
       if (!own) {
@@ -1941,7 +1982,7 @@ void toggle_on(const Config& c, u64 frame) {
   const usize made = with_alloc([&](AllocState& a) {
     const usize want = static_cast<usize>(std::max<u64>(c.pool / c.chunk, 2));
     while (a.chunks.size() < want) {
-      Buffer buffer = make_buffer(4 /* READBACK */, c.chunk, 4 /* COPY_DEST */);
+      Buffer buffer = make_buffer(D3D12_HEAP_TYPE_READBACK, c.chunk, D3D12_RESOURCE_STATE_COPY_DEST);
       if (!buffer) break;
       Chunk chunk;
       chunk.buffer = std::move(buffer);
@@ -2163,7 +2204,7 @@ bool rows(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, u64 frame) {
       add(at::ROWS_BUSY, 1);
       return false;
     }
-    Buffer buffer = make_buffer(4 /* READBACK */, bytes, 4 /* COPY_DEST */);
+    Buffer buffer = make_buffer(D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST);
     if (!buffer) return false;
     Slot slot;
     slot.buffer = std::move(buffer);
@@ -2238,28 +2279,32 @@ void line(f64 frames) {
   const u64 ring_mib = c != nullptr ? c->ring >> 20 : 0;
   log_text(Level::Debug, kModule,
            std::format(
-               "  pass recorder, per frame: {:.1f} watched executions, {:.1f} in full, {:.1f} counted only; texture "
-               "copies {:.1f} ({:.1f} MiB), refused {:.2f} at the frame's cap, {:.2f} for room, {:.2f} while saving, "
-               "{:.2f} the list had no use of, {:.2f} multisampled or other, {:.2f} dropped with their frame; {:.1f} "
-               "inputs copied before this frame, {:.1f} asset textures copied before this session; constant ranges "
-               "{:.1f} ({:.2f} over the cap, {:.2f} cut short), {:.1f} read on the card, {:.1f} not; ring {:.1f} MiB a "
-               "frame of {} MiB; {:.2f} executions on lists never submitted; flash detector: {:.2f} frames read, "
-               "{:.2f} with no free slot, largest score {:.3f}; triggers since the start: {} flashes, {} not saved, "
-               "{} saves written; toggle {}: {:.2f} frames closed, {} dropped, {:.1f} MiB queued to the writer and "
-               "{:.1f} written, backlog {:.1f} MiB, {:.2f} copies lost",
-               f(at::WATCHED), f(at::FULL), f(at::COUNTED), f(at::COPIES),
-               f(at::COPY_BYTES) / static_cast<f64>(1 << 20), f(at::CAP), f(at::ROOM), f(at::FROZEN), f(at::STATE),
-               f(at::KIND), f(at::DROPPED), f(at::SAME), f(at::ASSET), f(at::CONSTS), f(at::CONSTS_CAP),
-               f(at::CONSTS_CUT), f(at::CARD), f(at::CARD_NONE), f(at::RING_BYTES) / static_cast<f64>(1 << 20),
-               ring_mib, f(at::PENDING_LOST), f(at::ROWS), f(at::ROWS_BUSY),
-               std::bit_cast<f32>(g_best.exchange(0, std::memory_order_relaxed)),
+               "  pass recorder, per frame: {} watched executions, {} in full, {} counted only; texture "
+               "copies {} ({} MiB), refused {} at the frame's cap, {} for room, {} while saving, "
+               "{} the list had no use of, {} multisampled or other, {} dropped with their frame; {} "
+               "inputs copied before this frame, {} asset textures copied before this session; constant ranges "
+               "{} ({} over the cap, {} cut short), {} read on the card, {} not; ring {} MiB a "
+               "frame of {} MiB; {} executions on lists never submitted; flash detector: {} frames read, "
+               "{} with no free slot, largest score {}; triggers since the start: {} flashes, {} not saved, "
+               "{} saves written; toggle {}: {} frames closed, {} dropped, {} MiB queued to the writer and "
+               "{} written, backlog {} MiB, {} copies lost",
+               fixed(f(at::WATCHED), 1), fixed(f(at::FULL), 1), fixed(f(at::COUNTED), 1), fixed(f(at::COPIES), 1),
+               fixed(f(at::COPY_BYTES) / static_cast<f64>(1 << 20), 1), fixed(f(at::CAP), 2),
+               fixed(f(at::ROOM), 2), fixed(f(at::FROZEN), 2), fixed(f(at::STATE), 2), fixed(f(at::KIND), 2),
+               fixed(f(at::DROPPED), 2), fixed(f(at::SAME), 1), fixed(f(at::ASSET), 1), fixed(f(at::CONSTS), 1),
+               fixed(f(at::CONSTS_CAP), 2), fixed(f(at::CONSTS_CUT), 2), fixed(f(at::CARD), 1),
+               fixed(f(at::CARD_NONE), 1), fixed(f(at::RING_BYTES) / static_cast<f64>(1 << 20), 1), ring_mib,
+               fixed(f(at::PENDING_LOST), 2), fixed(f(at::ROWS), 2), fixed(f(at::ROWS_BUSY), 2),
+               fixed(std::bit_cast<f32>(g_best.exchange(0, std::memory_order_relaxed)), 3),
                g_triggers[0].load(std::memory_order_relaxed), g_triggers[1].load(std::memory_order_relaxed),
                g_triggers[2].load(std::memory_order_relaxed),
-               g_toggle.load(std::memory_order_relaxed) ? "on" : "off", f(at::TOGGLE_FRAMES),
-               n[at::TOGGLE_DROPPED], f(at::QUEUED_BYTES) / static_cast<f64>(1 << 20),
-               f(at::WRITTEN_BYTES) / static_cast<f64>(1 << 20),
-               static_cast<f64>(g_queued.load(std::memory_order_relaxed) + waiting) / static_cast<f64>(1 << 20),
-               f(at::LOST)));
+               g_toggle.load(std::memory_order_relaxed) ? "on" : "off", fixed(f(at::TOGGLE_FRAMES), 2),
+               n[at::TOGGLE_DROPPED], fixed(f(at::QUEUED_BYTES) / static_cast<f64>(1 << 20), 1),
+               fixed(f(at::WRITTEN_BYTES) / static_cast<f64>(1 << 20), 1),
+               fixed(static_cast<f64>(g_queued.load(std::memory_order_relaxed) + waiting) /
+                         static_cast<f64>(1 << 20),
+                     1),
+               fixed(f(at::LOST), 2)));
 }
 
 bool on() { return detail::config() != nullptr; }
@@ -2273,7 +2318,8 @@ void reset() noexcept {
   }
   for (auto& c : g_counts) c.store(0, std::memory_order_relaxed);
   for (auto& t : g_triggers) t.store(0, std::memory_order_relaxed);
-  g_queued.store(0, std::memory_order_relaxed);
+  // `g_queued` is not zeroed: the detached writer may still subtract for the
+  // jobs it holds, and a zero here would underflow it.
   g_best.store(0, std::memory_order_relaxed);
   {
     const std::lock_guard lock(g_frames_mu);

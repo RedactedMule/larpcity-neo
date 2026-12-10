@@ -54,6 +54,21 @@
 // `Wait::CopyBefore`, the same global barrier (SYNC_ALL/COMMON to
 // SYNC_COPY/COMMON), since the C++ `list::Wait` has no `Dump`; and the Rust's
 // `tracing` lines are `log_text`.
+//
+// Known differences from passrec.rs (06c7b857): the warning strings'
+// `quoted` escaping differs from Rust's `escape_debug` for NUL, DEL and
+// non-ASCII bytes; `file_word` iterates bytes where Rust iterates chars, so
+// non-ASCII place text would differ (the places made here are ASCII);
+// `parse_f32` goes through `strtof`, which accepts hex floats and locale
+// decimal separators that Rust rejects; an environment value that is not
+// valid UTF-8 is absent in Rust (`var().ok()`) but is parsed as raw bytes
+// here; `Wait::Dump` is recorded as `Wait::CopyBefore` (the same global
+// barrier, without Rust's `capture::keep_last_op` and `SITE_DUMP`); the
+// structured `tracing` fields are rendered as parenthetical text in the
+// `log_text` lines rather than in tracing's field layout; and the F8 wiring
+// is split: `src/ffi/rust_gpu_win.cpp` binds `larp_rs_passrec_on`/`key` to
+// the Rust recorder (the live path via the hle gpu hooks), while this
+// port's `on()`/`key()` have no caller, so the wiring must unify them.
 #pragma once
 
 #include <array>

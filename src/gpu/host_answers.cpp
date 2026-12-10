@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 
+#include "larp/gpu/aftermath.h"
 #include "larp/gpu/cardmem.h"
 #include "larp/gpu/draw.h"
 #include "larp/gpu/host.h"
@@ -112,6 +113,11 @@ void fill_host_hooks() {
     return h != nullptr && h->depth_bounds();
   };
   draw::set_draw_hooks(dh);
+  // The removal path's dump wait. `install` only sets the hook; the library
+  // is still loaded by `enable` and asked by `initialize` (both unwired).
+  // This function itself is called from tests only today, so the hook is
+  // filled there but not by the app yet.
+  aftermath::install();
 }
 
 }  // namespace larp::gpu::host

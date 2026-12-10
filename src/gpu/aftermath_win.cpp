@@ -5,14 +5,18 @@
 #include <d3d12.h>
 
 #include <array>
+#include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "larp/core/log.h"
@@ -75,6 +79,28 @@ std::optional<Lib> g_lib;
 
 void say(Level level, std::string text) { log_text(level, kModule, text); }
 
+// A path as the Rust's `display()` prints it: lossy UTF-8, never throwing.
+std::string path_text(const std::filesystem::path& path) {
+  const std::wstring wide = path.wstring();
+  if (wide.empty()) return {};
+  const int n = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+  if (n <= 0) return {};
+  std::string out(static_cast<usize>(n), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), n, nullptr, nullptr);
+  return out;
+}
+
+// A Win32 error as the Rust's `io::Error` prints it.
+std::string os_error_text(DWORD error) {
+  return std::format("{} (os error {})", std::system_category().message(static_cast<int>(error)), error);
+}
+
+// The error an iostream left in errno, in words.
+std::string file_error_text() {
+  const int error = errno;
+  return error != 0 ? std::strerror(error) : std::string("the stream failed");
+}
+
 std::optional<std::filesystem::path> folder() {
   const std::lock_guard lock(g_mutex);
   if (!g_folder_read) {
@@ -103,11 +129,11 @@ std::optional<std::filesystem::path> folder() {
 }
 
 // The dump decoded as JSON, or why not.
-std::optional<std::string> json(const Lib& lib, const void* dump, u32 size) {
+std::optional<std::string> json(const Lib& lib, const void* dump, u32 size, std::string* why) {
   void* decoder = nullptr;
   u32 result = lib.create_decoder(kApi, dump, size, &decoder);
   if (!detail::ok(result)) {
-    say(Level::Error, std::format("Aftermath: the dump decoded as JSON? no: {}", detail::said(result)));
+    *why = detail::said(result);
     return std::nullopt;
   }
   u32 length = 0;
@@ -116,7 +142,7 @@ std::optional<std::string> json(const Lib& lib, const void* dump, u32 size) {
   if (detail::ok(result) && length > 0) result = lib.get_json(decoder, length, text.data());
   if (lib.destroy_decoder != nullptr) lib.destroy_decoder(decoder);
   if (!detail::ok(result)) {
-    say(Level::Error, std::format("Aftermath: the dump decoded as JSON? no: {}", detail::said(result)));
+    *why = detail::said(result);
     return std::nullopt;
   }
   while (!text.empty() && text.back() == '\0') text.pop_back();
@@ -139,21 +165,27 @@ void on_dump(const void* dump, u32 size, void*) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (out) out.write(static_cast<const char*>(dump), static_cast<std::streamsize>(size));
     if (out && out.flush()) {
-      say(Level::Error, std::format("Aftermath: the card driver's dump of a fault path={} bytes={}", path.string(), size));
+      say(Level::Error,
+          std::format("Aftermath: the card driver's dump of a fault path={} bytes={}", path_text(path), size));
     } else {
-      say(Level::Error, std::format("Aftermath: the dump could not be written path={}", path.string()));
+      say(Level::Error,
+          std::format("Aftermath: the dump could not be written path={} error={}", path_text(path), file_error_text()));
     }
   }
-  if (const auto text = json(*lib, dump, size)) {
+  std::string why;
+  if (const auto text = json(*lib, dump, size, &why)) {
     std::filesystem::path decoded = path;
     decoded.replace_extension(".json");
     std::ofstream out(decoded, std::ios::binary | std::ios::trunc);
     if (out) out.write(text->data(), static_cast<std::streamsize>(text->size()));
     if (out && out.flush()) {
-      say(Level::Error, std::format("Aftermath: the dump decoded path={}", decoded.string()));
+      say(Level::Error, std::format("Aftermath: the dump decoded path={}", path_text(decoded)));
     } else {
-      say(Level::Error, std::format("Aftermath: the decoded dump could not be written path={}", decoded.string()));
+      say(Level::Error, std::format("Aftermath: the decoded dump could not be written path={} error={}",
+                                    path_text(decoded), file_error_text()));
     }
+  } else {
+    say(Level::Error, std::format("Aftermath: the dump was not decoded: {}", why));
   }
   std::thread([] {
     std::this_thread::sleep_for(std::chrono::seconds(kEndS));
@@ -181,7 +213,8 @@ void on_debug_info(const void* data, u32 size, void*) {
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
   if (out) out.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
   if (!out || !out.flush()) {
-    say(Level::Error, std::format("Aftermath: a shader's debug information could not be written path={}", path.string()));
+    say(Level::Error, std::format("Aftermath: a shader's debug information could not be written path={} error={}",
+                                  path_text(path), file_error_text()));
   }
 }
 
@@ -243,8 +276,8 @@ void enable() {
   std::error_code error;
   std::filesystem::create_directories(*dir, error);
   if (error) {
-    say(Level::Warn, std::format("Aftermath: the dumps' folder cannot be made; off folder={} error={}", dir->string(),
-                                 error.message()));
+    say(Level::Warn, std::format("Aftermath: the dumps' folder cannot be made; off folder={} error={}",
+                                 path_text(*dir), error.message()));
     return;
   }
   std::filesystem::path path(kDll);
@@ -264,10 +297,11 @@ void enable() {
     path = std::filesystem::path(*env) / kDll;
   const HMODULE module = LoadLibraryW(path.c_str());
   if (module == nullptr) {
+    const DWORD load_error = GetLastError();
     say(Level::Warn, std::format(
                          "Aftermath: the library did not load (LARP_AFTERMATH_PATH names its folder, else it lies "
                          "beside the program); off path={} error={}",
-                         path.string(), GetLastError()));
+                         path_text(path), os_error_text(load_error)));
     return;
   }
   const auto get = [&](const char* name) -> void* { return reinterpret_cast<void*>(GetProcAddress(module, name)); };
@@ -282,11 +316,22 @@ void enable() {
   lib.destroy_decoder = reinterpret_cast<DestroyDecoder>(get("GFSDK_Aftermath_GpuCrashDump_DestroyDecoder"));
   lib.generate_json = reinterpret_cast<GenerateJson>(get("GFSDK_Aftermath_GpuCrashDump_GenerateJSON"));
   lib.get_json = reinterpret_cast<GetJson>(get("GFSDK_Aftermath_GpuCrashDump_GetJSON"));
-  if (enable_dumps == nullptr || lib.initialize == nullptr || lib.status == nullptr || lib.identifier == nullptr ||
-      lib.create_decoder == nullptr || lib.destroy_decoder == nullptr || lib.generate_json == nullptr ||
-      lib.get_json == nullptr) {
-    say(Level::Warn, std::format("Aftermath: the library is missing an export; off path={}", path.string()));
-    return;
+  const std::array<std::pair<const char*, const void*>, 8> exports = {{
+      {"GFSDK_Aftermath_EnableGpuCrashDumps", reinterpret_cast<const void*>(enable_dumps)},
+      {"GFSDK_Aftermath_DX12_Initialize", reinterpret_cast<const void*>(lib.initialize)},
+      {"GFSDK_Aftermath_GetCrashDumpStatus", reinterpret_cast<const void*>(lib.status)},
+      {"GFSDK_Aftermath_GetShaderDebugInfoIdentifier", reinterpret_cast<const void*>(lib.identifier)},
+      {"GFSDK_Aftermath_GpuCrashDump_CreateDecoder", reinterpret_cast<const void*>(lib.create_decoder)},
+      {"GFSDK_Aftermath_GpuCrashDump_DestroyDecoder", reinterpret_cast<const void*>(lib.destroy_decoder)},
+      {"GFSDK_Aftermath_GpuCrashDump_GenerateJSON", reinterpret_cast<const void*>(lib.generate_json)},
+      {"GFSDK_Aftermath_GpuCrashDump_GetJSON", reinterpret_cast<const void*>(lib.get_json)},
+  }};
+  for (const auto& [name, value] : exports) {
+    if (value == nullptr) {
+      say(Level::Warn,
+          std::format("Aftermath: the library has no {}; off path={}", name, path_text(path)));
+      return;
+    }
   }
   const u32 result = enable_dumps(
       kApi, kWatchedApis, kDeferDebugInfo, on_dump, on_debug_info,
@@ -296,7 +341,8 @@ void enable() {
     return;
   }
   const std::lock_guard lock(g_mutex);
-  g_lib = lib;
+  // The Rust's `LIB.set`: the first library wins.
+  if (!g_lib) g_lib = lib;
 }
 
 void initialize(ID3D12Device* device) {
@@ -310,8 +356,8 @@ void initialize(ID3D12Device* device) {
   if (detail::ok(result)) {
     say(Level::Debug,
         std::format("Aftermath: on; the driver tracks resources and keeps the shaders' debug information, and a "
-                    "fault's dump goes to the folder path={}",
-                    lib->folder.string()));
+                    "fault's dump goes to the folder folder={}",
+                    path_text(lib->folder)));
   } else {
     say(Level::Warn, std::format("Aftermath: the device did not take it: {}; a dump, if one comes, has the fault "
                                  "alone",

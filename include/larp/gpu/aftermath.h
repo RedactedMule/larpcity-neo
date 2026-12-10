@@ -4,7 +4,7 @@
 // For a device that asked, the driver keeps what the card was at when it
 // stopped, and NVIDIA's library (GFSDK_Aftermath_Lib.x64.dll) is handed the
 // record as a dump. The folder then holds the dump, the dump decoded as JSON,
-// and the driver's line tables of the shaders in it. Built only when the
+// and the driver's line tables of the shaders in it. Active only when the
 // switch is set; nothing is loaded without it, and not under Wine.
 #pragma once
 

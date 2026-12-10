@@ -1,4 +1,4 @@
-// constcheck.rs's own tests: the ranges a list keeps (once, before its
+// New tests for constcheck.rs's behaviour: the ranges a list keeps (once, before its
 // submission), the bytes taken there and compared after the run, the counts
 // (transient pool and elsewhere, off 256 bytes, bytes, lists and frames), the
 // lines said for each size, and the views read past their size.

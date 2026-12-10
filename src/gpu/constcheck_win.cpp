@@ -76,9 +76,12 @@ std::string join(const std::vector<std::string>& parts, std::string_view sep) {
 std::string described(u64 address) {
   const ConstcheckHooks hooks = hooks_copy();
   const usize at = static_cast<usize>(address);
-  const usize base = hooks.regions_base_of != nullptr ? hooks.regions_base_of(at) : at;
-  if (hooks.regions_describe != nullptr) return hooks.regions_describe(base);
-  return std::format("{:#x}", base);
+  // The two regions halves are all-or-nothing: a describe without a base
+  // would name the address itself as the reservation.
+  if (hooks.regions_base_of != nullptr && hooks.regions_describe != nullptr) {
+    return hooks.regions_describe(hooks.regions_base_of(at));
+  }
+  return std::format("{:#x}", at);
 }
 
 // The first four dwords from `first` on, little-endian, as `{:08x}`.
@@ -228,6 +231,8 @@ void read_past(const Place& place, u64 address, u32 size, u32 end, u32 computed,
                const std::function<std::string()>& program) {
   g_past[detail::kPastViews].fetch_add(1, std::memory_order_relaxed);
   const bool past = end > size;
+  // Rust's u32::next_multiple_of(256) panics above 0xFFFFFF00; the widened
+  // form keeps a line instead of aborting on an implausible size.
   const u64 room = (static_cast<u64>(size) + 255) & ~u64{255};
   const bool past_room = static_cast<u64>(end) > room;
   g_past[detail::kPastFixed].fetch_add(past ? 1 : 0, std::memory_order_relaxed);

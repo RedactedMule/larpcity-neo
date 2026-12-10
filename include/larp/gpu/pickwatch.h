@@ -81,7 +81,8 @@ struct Hooks {
   bool (*read_title)(u64 from, std::span<u8> into) = nullptr;
 };
 void set_hooks(const Hooks& hooks) noexcept;
-[[nodiscard]] const Hooks& hooks() noexcept;
+// A copy under the table's lock: the draw's reader may run on another thread.
+[[nodiscard]] Hooks hooks() noexcept;
 
 // A value of title memory at `at`, if it is readable.
 template <class T>
@@ -159,6 +160,8 @@ struct FloatsChange {
 [[nodiscard]] FloatsChange floats_change(u64 table, std::array<f32, 4> values);
 
 // Tests: forget the switch, the picks, the floats and the lines said.
+// Unlike the Rust's `OnceLock`, this clears the cached switch, so a later
+// `wanted()` reads `LARP_WATCH_PICKS` again and may log its line again.
 void reset() noexcept;
 
 }  // namespace detail

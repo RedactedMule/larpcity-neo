@@ -281,14 +281,14 @@ TEST(gpu_pickwatch_says_the_floats_when_they_change) {
 
 TEST(gpu_pickwatch_the_lines_it_says) {
   CHECK(pw::detail::pick_text(3, 9, "prog", 0x1234, 4, 7, "NULL (holds no resource: reads zeros)") ==
-        "picks watch: NULL (holds no resource: reads zeros) frame=3 presented=9 program=prog table=0x1234 offset=4 "
-        "slot=7");
+        "picks watch: NULL (holds no resource: reads zeros) frame=3 presented=9 program=\"prog\" table=0x1234 "
+        "offset=4 slot=7");
   CHECK(pw::detail::floats_text(1, 2, "p", 0x20, std::array<f32, 4>{0.5f, 1.0f, 2.0f, 1.0f}, true) ==
-        "picks watch: the draw's four floats are [0.5, 1.0, 2.0, 1.0] frame=1 presented=2 program=p table=0x20 "
-        "(one below 1)");
+        "picks watch: the draw's four floats are [0.5, 1.0, 2.0, 1.0] (one below 1) frame=1 presented=2 "
+        "program=\"p\" table=0x20");
   CHECK(pw::detail::floats_text(0, 0, "p", 0x20, std::array<f32, 4>{1.0f, 2.0f, 3.0f, 4.0f}, false) ==
-        "picks watch: the draw's four floats are [1.0, 2.0, 3.0, 4.0] frame=0 presented=0 program=p table=0x20 "
-        "(all 1 or more again)");
+        "picks watch: the draw's four floats are [1.0, 2.0, 3.0, 4.0] (all 1 or more again) frame=0 presented=0 "
+        "program=\"p\" table=0x20");
 }
 
 TEST(gpu_pickwatch_says_no_more_than_twenty_thousand_lines) {

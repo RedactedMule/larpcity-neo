@@ -44,7 +44,8 @@ std::string offsets_text(const std::vector<u32>& offsets) {
   return text;
 }
 
-// Rust's `{:?}` of one float: the shortest form, `NaN` for a NaN.
+// Rust's `{:?}` of one float: the shortest form, `NaN` for a NaN. Very
+// large or small values can differ in exponent spelling (`1e7` vs `1e+07`).
 std::string float_text(f32 v) {
   if (std::isnan(v)) return "NaN";
   std::string text = std::format("{}", v);
@@ -70,7 +71,7 @@ std::optional<Watch> read(std::optional<std::string_view> text) {
     log_text(Level::Warn, kModule,
              std::format("LARP_WATCH_PICKS: is "
                          "<hash>:u<n>:s<slot>+<dword>:<offset>[,<offset>...][:s<slot>+<dword>@<byte>] (numbers "
-                         "decimal): not watched text={}",
+                         "decimal): not watched text=\"{}\"",
                          *text));
   }
   return watch;
@@ -102,6 +103,7 @@ std::unordered_map<u64, std::array<u32, 4>> g_floats;
 // Lines said.
 std::atomic<u64> g_said{0};
 
+std::mutex g_hooks_mutex;
 Hooks g_hooks;
 
 }  // namespace
@@ -167,8 +169,15 @@ std::optional<Watch> parse(std::string_view text) {
   return watch;
 }
 
-void set_hooks(const Hooks& hooks) noexcept { g_hooks = hooks; }
-const Hooks& hooks() noexcept { return g_hooks; }
+void set_hooks(const Hooks& hooks) noexcept {
+  const std::lock_guard lock(g_hooks_mutex);
+  g_hooks = hooks;
+}
+
+Hooks hooks() noexcept {
+  const std::lock_guard lock(g_hooks_mutex);
+  return g_hooks;
+}
 
 const Watch* wanted() {
   std::lock_guard lock(g_watch_mutex);
@@ -231,15 +240,17 @@ const Watch* wanted_from(std::optional<std::string_view> text) {
 
 std::string pick_text(u64 frame, u64 presented, std::string_view program, u64 table, u32 offset, u32 slot,
                       std::string_view holds) {
-  return std::format("picks watch: {} frame={} presented={} program={} table={:#x} offset={} slot={}", holds, frame,
+  return std::format("picks watch: {} frame={} presented={} program=\"{}\" table={:#x} offset={} slot={}", holds, frame,
                      presented, program, table, offset, slot);
 }
 
 std::string floats_text(u64 frame, u64 presented, std::string_view program, u64 table, std::array<f32, 4> values,
                         bool below) {
-  return std::format("picks watch: the draw's four floats are {} frame={} presented={} program={} table={:#x}{}",
-                     values_text(values), frame, presented, program, table,
-                     below ? " (one below 1)" : " (all 1 or more again)");
+  // The Rust's suffix is part of the message, so it follows the values; the
+  // program field is a string, which tracing prints Debug-quoted.
+  return std::format("picks watch: the draw's four floats are {}{} frame={} presented={} program=\"{}\" table={:#x}",
+                     values_text(values), below ? " (one below 1)" : " (all 1 or more again)", frame, presented,
+                     program, table);
 }
 
 FloatsChange floats_change(u64 table, std::array<f32, 4> values) {

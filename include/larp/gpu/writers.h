@@ -31,7 +31,8 @@
 // report counts a fault's creation as none, a reservation as base 0 and a
 // write-combined-heap lock as "where locks are not followed" rather than
 // guessing. Guard faults and `watch::observe` need watch.rs's handler to call
-// `observing` and `fault`; nothing calls them yet.
+// `observing` and `fault`; nothing calls them yet. `report` has no caller
+// either: copystat.rs, which calls it in the Rust, is not ported.
 #pragma once
 
 #include <array>
@@ -135,7 +136,9 @@ struct Desc {
 struct ObjectState {
   bool in_class = true;
   bool lock_open = false;
-  std::string_view left;  // why it left, when `!in_class`
+  // Why it left, when `!in_class`. The Rust's is `&'static str`, so this
+  // must point at static storage, not at a hook's temporary.
+  std::string_view left;
 
   // `Option<&'static str>`: none while in the class.
   [[nodiscard]] std::optional<std::string_view> left_words() const {

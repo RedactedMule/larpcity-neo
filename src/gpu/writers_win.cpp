@@ -514,6 +514,7 @@ void force_observing(std::optional<bool> on) noexcept {
 
 void reset() noexcept {
   const std::lock_guard lock(g_mutex);
+  g_force_observing.store(-1, std::memory_order_relaxed);
   g_faults.reset();
   g_shown.reset();
   g_views.reset();

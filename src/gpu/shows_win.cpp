@@ -91,7 +91,7 @@ std::string shape_of(ID3D12Resource* object, usize raw) {
 // The record of a write; `shape` is built only for an object's first
 // descriptor, by `make_shape`.
 template <class MakeShape>
-void wrote_at(usize cpu, usize object, std::string_view what, u64 frame, MakeShape&& make_shape) {
+void wrote_at(usize cpu, usize object, const char* what, u64 frame, MakeShape&& make_shape) {
   bool first = false;
   {
     const std::lock_guard lock(g_mutex);
@@ -111,9 +111,9 @@ void wrote_at(usize cpu, usize object, std::string_view what, u64 frame, MakeSha
       const auto at = r.shown.find(cpu);
       if (at != r.shown.end()) {
         old = at->second;
-        at->second = Shown{object, std::string(what), frame};
+        at->second = Shown{object, std::string(what != nullptr ? what : ""), frame};
       } else {
-        r.shown.emplace(cpu, Shown{object, std::string(what), frame});
+        r.shown.emplace(cpu, Shown{object, std::string(what != nullptr ? what : ""), frame});
       }
     }
     if (old && old->object == object) return;

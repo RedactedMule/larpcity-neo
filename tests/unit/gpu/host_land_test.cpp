@@ -218,7 +218,12 @@ TEST(gpu_host_land_relay_wait) {
     ho::relay_wait(ho::WHY_RUN, [](const ho::Line& line) { return !line.settling; });
     back = true;
   });
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  // Until the waiter is in: it counts the settle and settles the compute
+  // queue (host_land.cpp:207-213) before it waits, and flipping `settling`
+  // before it gets there lets it see `done` at entry and return uncounted,
+  // which a fixed 20 ms sleep let happen under load.
+  for (int k = 0; k < 10000 && g_settled.load() == 0; ++k)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   CK(!back.load());
   ho::set_line_landing(false);
   t.join();

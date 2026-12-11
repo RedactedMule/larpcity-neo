@@ -8,6 +8,10 @@
 #include <vector>
 #include <process.h>
 #include <windows.h>
+#ifndef _WIN32_LEAN_AND_MEAN
+#define _WIN32_LEAN_AND_MEAN
+#endif
+#include <crtdbg.h>
 #include "check.h"
 
 namespace check {
@@ -80,6 +84,14 @@ const fs::path& work_dir() {
 // The last three are for finding tests that depend on the tests run before them: every test has to pass alone
 // and in any order.
 int main(int argc, char** argv) {
+#ifdef _DEBUG
+  // Assertions go to stderr, never a modal dialog: an unattended run (CI,
+  // agent-driven) must fail with text on the console, not block on a popup.
+  _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+  _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+  _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+  _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+#endif
   const char* filter = nullptr;
   bool exact = false, reverse = false, list = false, shuffle = false;
   unsigned long long seed = 0;

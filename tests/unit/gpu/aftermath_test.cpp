@@ -7,6 +7,7 @@
 
 #include "check.h"
 #include "larp/gpu/aftermath.h"
+#include "larp/gpu/host.h"
 #include "larp/gpu/host_buffers.h"
 #include "larp/gpu/host_report.h"
 
@@ -20,6 +21,17 @@ std::filesystem::path g_folder;
 void set_env(const wchar_t* name, const std::wstring& value) {
   SetEnvironmentVariableW(name, value.empty() ? nullptr : value.c_str());
 }
+
+// The folder decision reads create_calls().on_wine, so these tests must not see another test's stand-in
+// (host_test's stand_in leaves on_wine=true installed; in shuffled order it can run first). Following
+// host_buffers_test's Saved and host_touch_test's Saved: snapshot the calls, install the real ones
+// (set_create_calls({}) merges over real_create_calls()), and restore the snapshot in the destructor, so a
+// REQUIRE return restores too.
+struct SavedCreateCalls {
+  gpu::host::CreateCalls saved = gpu::host::create_calls();
+  SavedCreateCalls() { gpu::host::set_create_calls(gpu::host::CreateCalls{}); }
+  ~SavedCreateCalls() { gpu::host::set_create_calls(saved); }
+};
 
 }  // namespace
 
@@ -41,6 +53,7 @@ TEST(gpu_aftermath_stamp_is_the_monitor_name) {
 }
 
 TEST(gpu_aftermath_wanted_follows_the_switch) {
+  const SavedCreateCalls saved;
   g_folder = std::filesystem::temp_directory_path() / std::format("neo-aftermath-{}", GetCurrentProcessId());
   std::filesystem::remove_all(g_folder);
   set_env(L"LARP_AFTERMATH", g_folder.wstring());
@@ -55,6 +68,7 @@ TEST(gpu_aftermath_wanted_follows_the_switch) {
 }
 
 TEST(gpu_aftermath_enable_makes_the_folder_and_survives_a_missing_library) {
+  const SavedCreateCalls saved;
   g_folder = std::filesystem::temp_directory_path() / std::format("neo-aftermath-{}", GetCurrentProcessId());
   std::filesystem::remove_all(g_folder);
   set_env(L"LARP_AFTERMATH", g_folder.wstring());
@@ -69,6 +83,7 @@ TEST(gpu_aftermath_enable_makes_the_folder_and_survives_a_missing_library) {
 }
 
 TEST(gpu_aftermath_wanted_names_host_objects) {
+  const SavedCreateCalls saved;
   g_folder = std::filesystem::temp_directory_path() / std::format("neo-aftermath-{}", GetCurrentProcessId());
   set_env(L"LARP_AFTERMATH", g_folder.wstring());
   aftermath::detail::reset();

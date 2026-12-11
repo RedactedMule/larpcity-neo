@@ -504,7 +504,7 @@ TEST(dlssfg_present_ngx_generates_queues_and_reuses_the_feature) {
   CK(fg::detail::state().title_frames.load() == 1);
   CK(g_frames_generated == 1);
   CK(fg::features_made(fg::Generator::Dlss) == 1);
-  CK(ops_contain(" 2208>1024"));  // kept, picture rest to copy dest
+  CK(ops_contain(std::format(" {}>{}", fg::kPictureRest, 0x400)));  // kept, picture rest to copy dest
   CK(ops_contain("rectex 1"));
   CK(ops_contain("mark layer: DLSS frame generation"));
   CK(ops_contain("present 5"));  // the first generated picture shown

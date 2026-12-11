@@ -52,6 +52,10 @@ struct Fresh {
   static void clear() {
     g_later.clear();
     g_remade.clear();
+    g_ready = rt::Ready{};
+    g_made = false;
+    rt::with_map([](std::optional<rt::Map>& m) { m.reset(); });
+    rt::live_forget();
     const std::scoped_lock held(rt::heap_slots_lock());
     rt::heap_slots_now().reset();
   }

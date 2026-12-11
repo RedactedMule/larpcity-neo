@@ -74,25 +74,34 @@ void stand_in() {
   ho::set_create_calls(c);
 }
 
-// The hook tables fill_host_hooks changes, as they were.
+// The hook tables fill_host_hooks changes, as they were, and the device/adapter/create
+// tables stand_in() changes: snapshot them before stand_in() runs, or the stand-in
+// (whose device10 hands out fake pointers) stays ambient for the tests after this one.
 struct Saved {
   ho::ReportHooks report = ho::report_hooks();
   gpu::hostmem::HostmemHooks hostmem = gpu::hostmem::hostmem_hooks();
   gpu::cardmem::CardmemHooks cardmem = gpu::cardmem::cardmem_hooks();
   gpu::texheap::TexheapHooks texheap = gpu::texheap::texheap_hooks();
   gpu::draw::DrawHooks draw = gpu::draw::draw_hooks();
+  ho::DeviceCalls device = ho::device_calls();
+  ho::AdapterCalls adapter = ho::adapter_calls();
+  ho::CreateCalls create = ho::create_calls();
   ~Saved() {
     ho::report_hooks() = report;
     gpu::hostmem::set_hostmem_hooks(hostmem);
     gpu::cardmem::set_cardmem_hooks(cardmem);
     gpu::texheap::set_texheap_hooks(texheap);
     gpu::draw::set_draw_hooks(draw);
+    ho::set_device_calls(device);
+    ho::set_adapter_calls(adapter);
+    ho::set_create_calls(create);
   }
 };
 
 }  // namespace
 
 TEST(gpu_host_answers_are_asked_once_and_let_go_last) {
+  const Saved saved;
   stand_in();
   {
     ho::Host h;
@@ -144,8 +153,8 @@ TEST(gpu_host_fill_hooks_keeps_the_tables_other_entries) {
 }
 
 TEST(gpu_host_hooks_answer_from_the_cell) {
-  stand_in();
   const Saved saved;
+  stand_in();
   ho::fill_host_hooks();
   { auto old = ho::detail::reset_host_cell(); }
   // Not made: what must not make one says none.

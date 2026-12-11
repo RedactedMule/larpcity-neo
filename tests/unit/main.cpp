@@ -115,6 +115,7 @@ int main(int argc, char** argv) {
     const bool ok = check::failures == before;
     if (!ok) ++failed_cases;
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", c.name);
+    std::fflush(stdout);
   }
   std::printf("\n%d tests, %d failed\n", run, failed_cases);
   check::drop_own_dirs();

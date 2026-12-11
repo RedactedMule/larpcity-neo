@@ -283,6 +283,8 @@ target_sources(larp_gpu PRIVATE $<$<PLATFORM_ID:Windows>:src/gpu/dlssfg_feature.
 target_sources(larp_gpu PRIVATE $<$<PLATFORM_ID:Windows>:src/gpu/dlssfg_presenting.cpp>)
 # dlssfg.rs part 3d1 (gpu-mods-c f3d1): the switch, before_resize and the pacer.
 target_sources(larp_gpu PRIVATE $<$<PLATFORM_ID:Windows>:src/gpu/dlssfg_switch.cpp>)
+# dlssfg.rs part 3d2 (f7): the title's present, the report and the install wiring.
+target_sources(larp_gpu PRIVATE $<$<PLATFORM_ID:Windows>:src/gpu/dlssfg_present.cpp>)
 # indirect.rs (gpu-mods-a-1): the argument clamp.
 target_sources(larp_gpu PRIVATE src/gpu/indirect.cpp $<$<PLATFORM_ID:Windows>:src/gpu/indirect_win.cpp>)
 # safecopy.rs (gpu-mods-a-2): reads of title memory in place.

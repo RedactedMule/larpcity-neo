@@ -9,11 +9,16 @@
 #include <system_error>
 #include <thread>
 
+#include "larp/gpu/barriers.h"
 #include "larp/gpu/cardzones.h"
 #include "larp/gpu/dlss.h"
 #include "larp/gpu/dlss_ngx.h"
 #include "larp/gpu/dlssfg.h"
 #include "larp/gpu/ffx.h"
+#include "larp/gpu/fsrfg.h"
+#include "larp/gpu/hudless.h"
+#include "larp/gpu/mvfg.h"
+#include "larp/gpu/slfg.h"
 #include "larp/gpu/host.h"
 #include "larp/gpu/host_adapter.h"
 #include "larp/gpu/host_device.h"
@@ -258,6 +263,58 @@ void add_presenting_calls(DlssfgCalls& c) {
   c.sleep = [](std::chrono::nanoseconds d) { std::this_thread::sleep_for(d); };
 }
 
+// Part 3d2's: generation through a context of either runtime, and present()'s outside calls.
+std::expected<void, std::string> real_fsrfg_generate(const void* context, ID3D12GraphicsCommandList* list,
+                                                     const fsrfg::Frame& frame) {
+  return static_cast<const fsrfg::Context*>(context)->generate(list, frame);
+}
+
+std::expected<FsrfgContext, std::string> real_fsrfg_make(ffx::Library library, std::array<u32, 2> size, i32 format,
+                                                         std::array<u32, 2> render, u32 flags) {
+  std::expected<fsrfg::Context, std::string> made = fsrfg::Context::make(library, size, format, render, flags);
+  if (!made) return std::unexpected(made.error());
+  FsrfgContext context;
+  context.provider = made->provider;
+  context.memory = made->memory;
+  context.library = library;
+  context.generate = real_fsrfg_generate;
+  context.context = std::shared_ptr<void>(std::make_shared<fsrfg::Context>(std::move(*made)));
+  return context;
+}
+
+std::expected<void, std::string> real_mvfg_generate(const void* context, ID3D12GraphicsCommandList* list,
+                                                     const mvfg::Frame& frame) {
+  return static_cast<const mvfg::Context*>(context)->generate(list, frame);
+}
+
+std::expected<MvfgContext, std::string> real_mvfg_make(std::array<u32, 2> size, i32 format,
+                                                       std::array<u32, 2> render) {
+  std::expected<mvfg::Context, std::string> made = mvfg::Context::make(size, format, render);
+  if (!made) return std::unexpected(made.error());
+  MvfgContext context;
+  context.memory = made->memory;
+  context.generate = real_mvfg_generate;
+  context.context = std::shared_ptr<void>(std::make_shared<mvfg::Context>(std::move(*made)));
+  return context;
+}
+
+void add_present_calls(DlssfgCalls& c) {
+  c.hudless_presented = [](ID3D12Resource* shown) { return hudless::presented(shown); };
+  c.bracket = [](const resource::HostTexture& texture, u32 access) { return barriers::bracket(texture, access); };
+  c.record_textures = [](ID3D12GraphicsCommandList* list, std::span<const barriers::Texture> textures) {
+    barriers::record_textures(list, textures);
+  };
+  c.zones_mark = [](cardzones::OwnerLanded& zones, ID3D12GraphicsCommandList* list, const char* name) {
+    zones.mark(list, name);
+  };
+  c.frames_generated = [] { host::frames_generated(); };
+  c.mvfg_interface_ready = [] { return mvfg::interface_ready(); };
+  c.mvfg_interface_back = [](ID3D12GraphicsCommandList* list, ID3D12Resource* picture, ID3D12Resource* hudless,
+                             std::span<ID3D12Resource* const> outputs, std::array<u32, 2> size, i32 format) {
+    return mvfg::interface_back(list, picture, hudless, outputs, size, format);
+  };
+}
+
 // Part 3d1's: the pacer's thread and the host it needs.
 void add_pacer_calls(DlssfgCalls& c) {
   c.start_pacer = [] {
@@ -305,9 +362,13 @@ DlssfgCalls real_dlssfg_calls() noexcept {
   c.release_object = [](void* object) {
     if (object != nullptr) static_cast<IUnknown*>(object)->Release();
   };
+  c.fsrfg_make = real_fsrfg_make;
+  c.mvfg_make = real_mvfg_make;
+  c.slfg_live = [] { return slfg::live(); };
   add_presenting_calls(c);
+  add_present_calls(c);
   add_pacer_calls(c);
-  // slfg_status and slfg_live (slfg.rs not ported), i18n and log: their fallbacks (none, the key, core log).
+  // slfg_status (slfg's words of its own are f6b), i18n and log: their fallbacks (none, the key, core log).
   return c;
 }
 

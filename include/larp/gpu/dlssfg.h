@@ -34,10 +34,12 @@
 #include <vector>
 
 #include "larp/core/base.h"
+#include "larp/gpu/barriers.h"
 #include "larp/gpu/cardzones.h"
 #include "larp/gpu/ffx.h"
 #include "larp/gpu/fsr.h"
 #include "larp/gpu/object.h"
+#include "larp/gpu/resource.h"
 
 struct ID3D12Resource;
 struct D3D12_RESOURCE_DESC;
@@ -47,6 +49,14 @@ struct ID3D12GraphicsCommandList;
 namespace larp::gpu::dlss {
 struct Ngx;
 }  // namespace larp::gpu::dlss
+
+namespace larp::gpu::fsrfg {
+struct Frame;
+}  // namespace larp::gpu::fsrfg
+
+namespace larp::gpu::mvfg {
+struct Frame;
+}  // namespace larp::gpu::mvfg
 
 namespace larp::gpu::dlssfg {
 
@@ -208,6 +218,26 @@ struct DlssfgCalls {
   void (*frame_thread)() = nullptr;
   // Whether there is a host (host::host()). Unset: false.
   bool (*has_host)() = nullptr;
+  // --- part 3d2, present and report ---
+  // hudless::presented(shown): the frame's colour without the interface (a reference the caller owns; null:
+  // none). Unset: the real one's (dlssfg_present.cpp).
+  ID3D12Resource* (*hudless_presented)(ID3D12Resource* shown) = nullptr;
+  // barriers::bracket(texture, access). Unset: the real one's.
+  std::pair<std::vector<barriers::Texture>, std::vector<barriers::Texture>> (*bracket)(
+      const resource::HostTexture& texture, u32 access) = nullptr;
+  // barriers::record_textures(list, textures). Unset: nothing.
+  void (*record_textures)(ID3D12GraphicsCommandList* list, std::span<const barriers::Texture> textures) = nullptr;
+  // OwnerLanded::mark(zones, list, name). Unset: the real one's.
+  void (*zones_mark)(cardzones::OwnerLanded& zones, ID3D12GraphicsCommandList* list, const char* name) = nullptr;
+  // host::frames_generated(). Unset: the real one's.
+  void (*frames_generated)() = nullptr;
+  // mvfg::interface_ready() and mvfg::interface_back(list, picture, hudless, outputs, size, format). Unset: the
+  // real ones.
+  bool (*mvfg_interface_ready)() = nullptr;
+  std::expected<void, std::string> (*mvfg_interface_back)(ID3D12GraphicsCommandList* list, ID3D12Resource* picture,
+                                                          ID3D12Resource* hudless,
+                                                          std::span<ID3D12Resource* const> outputs,
+                                                          std::array<u32, 2> size, i32 format) = nullptr;
 };
 // The calls in use: those set, the rest the real ones (dlssfg_win.cpp).
 [[nodiscard]] const DlssfgCalls& dlssfg_calls() noexcept;
@@ -537,16 +567,24 @@ struct Made {
 };
 
 // fsrfg.rs's Context (f4 ports it): the runtime's frame generation context (let go by its deleter), the version
-// the runtime runs for it as it names it, and the card memory it took in bytes (0: not said).
+// the runtime runs for it as it names it, and the card memory it took in bytes (0: not said). `generate` is the
+// type-erased fsrfg::Context::generate of `context` (set by the win adapter, fakeable in tests; null: the
+// generation fails as not in this build).
 struct FsrfgContext {
   std::shared_ptr<void> context;
   std::string provider;
   u64 memory = 0;
+  ffx::Library library = ffx::Library::Amd;
+  std::expected<void, std::string> (*generate)(const void* context, ID3D12GraphicsCommandList* list,
+                                               const fsrfg::Frame& frame) = nullptr;
 };
-// mvfg.rs's Context (f5 ports it): the layer's own generator's, and the card memory it took in bytes.
+// mvfg.rs's Context (f5 ports it): the layer's own generator's, and the card memory it took in bytes; `generate`
+// as FsrfgContext's.
 struct MvfgContext {
   std::shared_ptr<void> context;
   u64 memory = 0;
+  std::expected<void, std::string> (*generate)(const void* context, ID3D12GraphicsCommandList* list,
+                                               const mvfg::Frame& frame) = nullptr;
 };
 
 // NGX's feature and the map it is evaluated with. Let go: the feature released and its map destroyed under
@@ -754,10 +792,48 @@ struct State {
   std::array<Once<std::string>, 4> gave_up;
   std::atomic<u32> generated_each{0};
   std::atomic<u32> running{0};
+  // Part 3d2's counts since the last report (GENERATED, FAILED, RESETS, TITLE_FRAMES, NO_INPUTS, NO_CAMERA,
+  // STEPPED_ASIDE), and present()'s "said once" flags.
+  std::array<std::atomic<u64>, 4> generated{};
+  std::array<std::atomic<u64>, 4> failed{};
+  std::atomic<u64> resets{0};
+  std::atomic<u64> title_frames{0};
+  std::atomic<u64> no_inputs{0};
+  std::atomic<u64> no_camera{0};
+  std::atomic<u64> stepped_aside{0};
+  std::atomic<bool> no_camera_said{false};
+  std::atomic<bool> first_frame_said{false};
+  std::atomic<bool> ditto_interface_said{false};
+  std::array<std::atomic<bool>, 4> failure_said{};
 };
 [[nodiscard]] State& state() noexcept;
 // Every state back to the start's (tests and the refdiff).
 void reset_for_tests();
+}  // namespace detail
+
+// ---- Part 3d2 (dlssfg.rs 2016-2355, 2457-2506; dlssfg_present.cpp): the title's present and the report.
+
+// A plane laid over the presented picture: its host texture and the format it is read in (host_show.h's Laid).
+using PresentedOver = std::pair<const resource::HostTexture*, i32>;
+// The title presents `shown` (a title texture's host copy of `size`) with the planes `over` it, in a window of
+// `window`; `format` is the swap chain's, which fits `shown`. True: its picture is shown by us, after the frames
+// generated before it. False: the caller presents it as it always did (`plain`: it has to, the frame is read back
+// at once), and nothing of ours waits to be shown. (The Rust's `present`; ShowCalls::dlssfg_present's signature
+// without the host.)
+bool present(void* swap_chain, const resource::HostTexture& shown, std::span<const PresentedOver> over,
+             std::array<u32, 2> size, std::array<u32, 2> window, i32 format, bool plain);
+// The report's lines (always built, at debug): what was counted since the last report over `frames` title frames;
+// none for a stretch it was off all through.
+void report(f64 frames);
+// Fills FsrCalls' and NgxCalls' dlssfg_dispatched, HudlessHooks' dlssfg_generated_each, ShowCalls'
+// dlssfg_present and dlssfg_before_resize, and PresentHooks' dlssfg_running, dlssfg_generated_each,
+// dlssfg_asked_count and slfg_live (each table read, only those entries set), install_inputs()' entries, and
+// mvfg::install(). Nothing calls it at run time yet (host-21's startup will, like fill_host_hooks).
+void install() noexcept;
+
+namespace detail {
+// The report's last-time back to the start's (tests and the refdiff).
+void reset_present_for_tests();
 }  // namespace detail
 
 }  // namespace larp::gpu::dlssfg

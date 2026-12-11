@@ -144,9 +144,21 @@ void reset_for_tests() {
   s.asked_generator.store(0, kRelaxed);
   s.generated_each.store(0, kRelaxed);
   s.running.store(0, kRelaxed);
+  for (std::atomic<u64>& v : s.generated) v.store(0, kRelaxed);
+  for (std::atomic<u64>& v : s.failed) v.store(0, kRelaxed);
+  s.resets.store(0, kRelaxed);
+  s.title_frames.store(0, kRelaxed);
+  s.no_inputs.store(0, kRelaxed);
+  s.no_camera.store(0, kRelaxed);
+  s.stepped_aside.store(0, kRelaxed);
+  s.no_camera_said.store(false, kRelaxed);
+  s.first_frame_said.store(false, kRelaxed);
+  s.ditto_interface_said.store(false, kRelaxed);
+  for (std::atomic<bool>& v : s.failure_said) v.store(false, kRelaxed);
   g_camera_source.store(nullptr, std::memory_order_release);
 #if defined(_WIN32)
-  reset_inputs_for_tests();  // part 2 (dlssfg_inputs.cpp)
+  reset_inputs_for_tests();   // part 2 (dlssfg_inputs.cpp)
+  reset_present_for_tests();  // part 3d2 (dlssfg_present.cpp)
 #endif
 }
 }  // namespace detail

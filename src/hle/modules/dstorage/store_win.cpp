@@ -118,8 +118,9 @@ struct Store {
   bool writing_one = false;
 };
 
-Store* g_store = nullptr;  // set once by open(); lives until exit
-std::once_flag g_once;
+Store* g_store = nullptr;  // set by open(); deleted by detail::close_for_tests() (tests)
+std::atomic<bool> g_claimed{false};  // open()'s one-time claim; the seam resets it
+HANDLE g_writer = nullptr;  // the writer thread, retained so the seam can join it
 
 // An owned Win32 file handle.
 struct Handle {
@@ -609,6 +610,55 @@ bool wait_idle(u32 timeout_ms) {
   return g_store->idle.wait_until(lock, until, [] { return g_store->queue.empty() && !g_store->writing_one; });
 }
 
+// The seam's close (see the header): the writer is told to stop under the
+// queue lock and woken -- waiting on an empty queue, it never sees the stop
+// without the notify -- then joined (its by-value Files close on its
+// return), the store deleted, and everything open() set up reset, the
+// claim last, so a later open() starts fresh.
+bool close_for_tests() {
+  if (g_store == nullptr)
+    return g_state.load(std::memory_order_acquire) == kOff && !g_claimed.load(std::memory_order_acquire);
+  Store* const closing = g_store;
+  {
+    std::lock_guard lock(closing->queue_mu);
+    g_writing.store(false, std::memory_order_release);
+  }
+  closing->wake.notify_all();
+  if (g_writer != nullptr) {
+    WaitForSingleObject(g_writer, INFINITE);
+    CloseHandle(g_writer);
+    g_writer = nullptr;
+  }
+  delete closing;
+  g_store = nullptr;
+  // The queued bytes reach zero through Kept destruction (the writer's
+  // taken entry and queue, and any the deleted store still held), never by
+  // storing zero here: a Kept still in flight is the caller's breach.
+  const bool drained = g_pending.load(std::memory_order_relaxed) == 0;
+  g_state.store(kOff, std::memory_order_release);
+  g_writing.store(true, std::memory_order_release);
+  g_full.store(false, std::memory_order_relaxed);
+  g_hits.store(0, std::memory_order_relaxed);
+  g_hit_bytes.store(0, std::memory_order_relaxed);
+  g_misses.store(0, std::memory_order_relaxed);
+  g_bad.store(0, std::memory_order_relaxed);
+  g_memory.store(0, std::memory_order_relaxed);
+  g_unready.store(0, std::memory_order_relaxed);
+  g_unknown_file.store(0, std::memory_order_relaxed);
+  g_stored.store(0, std::memory_order_relaxed);
+  g_stored_bytes.store(0, std::memory_order_relaxed);
+  g_duplicates.store(0, std::memory_order_relaxed);
+  g_dropped.store(0, std::memory_order_relaxed);
+  g_over_cap.store(0, std::memory_order_relaxed);
+  g_checked.store(0, std::memory_order_relaxed);
+  g_different.store(0, std::memory_order_relaxed);
+  g_entries.store(0, std::memory_order_relaxed);
+  g_data_end.store(kHeader, std::memory_order_relaxed);
+  forget_reader_for_tests();
+  g_claimed.store(false, std::memory_order_release);
+  return drained;
+}
+
 }  // namespace detail
 
 bool check() noexcept {
@@ -624,9 +674,9 @@ bool check() noexcept {
 }
 
 void open(const Path& dir) {
-  bool first = false;
-  std::call_once(g_once, [&] { first = true; });
-  if (!first) return;
+  // One claim for the process; detail::close_for_tests() (tests) resets it,
+  // which std::once_flag cannot do.
+  if (g_claimed.exchange(true, std::memory_order_acq_rel)) return;
   const char* const raw = std::getenv("LARP_DSTORAGE_CACHE_GB");
   g_store = new Store;
   g_store->data = dir / L"data-cpp.bin";
@@ -655,7 +705,7 @@ void open(const Path& dir) {
     g_state.store(kFailed, std::memory_order_release);
     return;
   }
-  CloseHandle(t);
+  g_writer = t;  // retained: the seam joins and closes it; production never does
 }
 
 std::optional<FileId> FileId::of(std::string_view path, void* handle) {

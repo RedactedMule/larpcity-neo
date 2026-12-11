@@ -162,6 +162,13 @@ enum class Interest : u8 { None, MemorySource, UnknownFile, Wanted };
 [[nodiscard]] std::array<u8, 32> identity() noexcept;
 // Waits (tests) until the store has been read and the writer's queue is empty.
 bool wait_idle(u32 timeout_ms);
+// Tests only: stops and joins the writer thread, deletes the process store
+// and resets its state, so a later open() in the same process starts fresh
+// (closing a store that is not open is success: already off). Precondition:
+// the sequential test thread, after wait_idle() succeeded, with nothing in
+// flight. Returns false if the queued bytes did not reach zero through Kept
+// destruction (a Kept still in flight breaks the precondition).
+bool close_for_tests();
 // The store's size limit from `LARP_DSTORAGE_CACHE_GB` (256 without a
 // number), in bytes, saturating.
 [[nodiscard]] u64 parse_cap_bytes(std::optional<std::string_view> raw) noexcept;

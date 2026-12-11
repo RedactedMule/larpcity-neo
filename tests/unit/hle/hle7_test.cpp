@@ -239,6 +239,11 @@ TEST(dstorage_unsupported_requests_fail_and_close_drops_unsubmitted) {
 TEST(dstorage_store_keys_and_round_trip) {
   namespace st = ds::store;
   const auto dir = test_dir() / L"store";
+  // An earlier test in this process may have opened the store (in shuffle or
+  // reverse order): its writer holds the files and the pre-open check below
+  // would see it open. Close it first, so this starts off as it does alone.
+  REQUIRE(st::detail::wait_idle(5000));
+  REQUIRE(st::detail::close_for_tests());
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);  // a previous run's (its writer held the files until it ended)
   std::filesystem::create_directories(dir, ec);
@@ -502,4 +507,81 @@ TEST(dstorage_zlib_only_results_are_kept_only_when_asked_and_are_the_same_bytes)
   release(q);
   release(a);
   release(file);
+}
+
+// The seam itself: close_for_tests() puts the process store back to off (no
+// request wanted, the writer joined so the files are free), and a later
+// open() in the same process serves again -- the entry kept before the close
+// is read back from disk, and the new writer takes a new one.
+TEST(dstorage_store_reopens_after_close_for_tests) {
+  namespace st = ds::store;
+  const auto dir = test_dir() / L"store-reopen";
+  // Entered with the store possibly open by an earlier test in this process
+  // (any order): start off, as dstorage_store_keys_and_round_trip does.
+  REQUIRE(st::detail::wait_idle(5000));
+  REQUIRE(st::detail::close_for_tests());
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::create_directories(dir, ec);
+  st::FileId id;
+  id.path = "x:\\data\\reopen.bin";
+  id.path_hash = 1;
+  id.size = 2;
+  id.time = 3;
+  const auto bytes = pattern(4096, 9);
+  const auto more = pattern(2048, 11);
+  ds::Request r{};
+  r.options = u64{7} << 1;  // a BCPack request, as dstorage_store_keys_and_round_trip
+  r.offset = 4;
+  r.source_size = 5;
+  r.destination_size = static_cast<u32>(bytes.size());
+  CHECK(!st::Wanted::of(r, &id));  // off before the first open
+  st::open(dir);
+  REQUIRE(st::detail::wait_idle(5000));
+  {
+    const auto wanted = st::Wanted::of(r, &id);
+    REQUIRE(wanted.has_value());
+    auto kept = wanted->keep(bytes);
+    REQUIRE(kept.has_value());
+    wanted->put(std::move(*kept));
+    REQUIRE(st::detail::wait_idle(5000));
+    const auto stored = wanted->get();
+    REQUIRE(stored.has_value());
+    CHECK(std::ranges::equal(stored->bytes(), bytes));
+  }
+  // Off again: nothing is wanted, and the writer is gone.
+  REQUIRE(st::detail::wait_idle(5000));
+  REQUIRE(st::detail::close_for_tests());
+  CHECK(!st::Wanted::of(r, &id));
+  // Reopened in the same process: the kept entry comes back from disk.
+  st::open(dir);
+  REQUIRE(st::detail::wait_idle(5000));
+  {
+    const auto wanted = st::Wanted::of(r, &id);
+    REQUIRE(wanted.has_value());
+    const auto stored = wanted->get();
+    REQUIRE(stored.has_value());
+    CHECK(std::ranges::equal(stored->bytes(), bytes));
+  }
+  // And the new writer takes a new entry (another offset, another key).
+  {
+    ds::Request another = r;
+    another.offset = 8;
+    another.destination_size = static_cast<u32>(more.size());
+    const auto wanted = st::Wanted::of(another, &id);
+    REQUIRE(wanted.has_value());
+    auto kept = wanted->keep(more);
+    REQUIRE(kept.has_value());
+    wanted->put(std::move(*kept));
+    REQUIRE(st::detail::wait_idle(5000));
+    const auto stored = wanted->get();
+    REQUIRE(stored.has_value());
+    CHECK(std::ranges::equal(stored->bytes(), more));
+  }
+  // Left off, with the files free of the writer: the dir comes away.
+  REQUIRE(st::detail::wait_idle(5000));
+  REQUIRE(st::detail::close_for_tests());
+  CHECK(!st::Wanted::of(r, &id));
+  std::filesystem::remove_all(dir, ec);
+  CHECK(!ec);
 }

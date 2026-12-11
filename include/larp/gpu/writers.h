@@ -246,7 +246,8 @@ void note_view(const Chain& chain, bool compute, u32 slot, u64 address, bool siz
 // the environment said).
 void force_observing(std::optional<bool> on) noexcept;
 
-// Forgets every chain, creation hit and shown chain (tests).
+// Forgets every chain, creation hit and shown chain, and clears a forced
+// observing switch (tests).
 void reset() noexcept;
 
 }  // namespace detail

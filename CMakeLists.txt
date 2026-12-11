@@ -741,6 +741,7 @@ if(LARP_TESTS)
   target_sources(larp_unit PRIVATE tests/unit/gpu/dlssfg_feature_test.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/dlssfg_presenting_test.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/dlssfg_switch_test.cpp)
+  target_sources(larp_unit PRIVATE tests/unit/gpu/dlssfg_present_test.cpp)
   add_test(NAME larp_unit COMMAND larp_unit)
 
   add_executable(pe_inspect tools/pe_inspect.cpp)

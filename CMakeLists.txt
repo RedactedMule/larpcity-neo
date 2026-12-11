@@ -212,6 +212,8 @@ target_sources(larp_gpu PRIVATE $<$<PLATFORM_ID:Windows>:src/gpu/sharpen_pass.cp
 target_sources(larp_gpu PRIVATE src/gpu/mvfg_hlsl.cpp $<$<PLATFORM_ID:Windows>:src/gpu/mvfg.cpp> $<$<PLATFORM_ID:Windows>:src/gpu/mvfg_win.cpp>)
 # slfg.rs part 1 (gpu-mods-b slfg1, frame generation f6a): Streamline's load, slInit and the device hand-over.
 target_sources(larp_gpu PRIVATE $<$<PLATFORM_ID:Windows>:src/gpu/slfg.cpp>)
+# slfg.rs part 2 (frame generation f6b): frame generation at the present, the shown count, the status and the line.
+target_sources(larp_gpu PRIVATE $<$<PLATFORM_ID:Windows>:src/gpu/slfg_present.cpp>)
 # tablefill.rs (gpu-mods-b tablefill).
 target_sources(larp_gpu PRIVATE src/gpu/tablefill.cpp $<$<PLATFORM_ID:Windows>:src/gpu/tablefill_install.cpp>)
 # sparse.rs (gpu-mods-b sparse-1).
@@ -687,6 +689,7 @@ if(LARP_TESTS)
   target_sources(larp_unit PRIVATE tests/unit/gpu/sharpen_pass_test.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/mvfg_test.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/slfg_test.cpp)
+  target_sources(larp_unit PRIVATE tests/unit/gpu/slfg_present_test.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/tablefill_test.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/sparse_test.cpp)
   target_sources(larp_unit PRIVATE $<$<PLATFORM_ID:Windows>:tests/unit/gpu/sparse_install_test.cpp>)

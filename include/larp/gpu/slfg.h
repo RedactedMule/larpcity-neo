@@ -15,6 +15,7 @@
 
 #include <array>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -58,6 +59,19 @@ struct AdapterDesc {
   Luid luid{};
 };
 
+// A frame's inputs for Streamline's frame generation, as dlssfg::for_streamline gives them (that provider's port
+// is still to come: the entry below stays unset until it lands, and before_present then tags nothing). `constants`
+// is ForStreamline::constants(false); before_present sets its `reset` again where the sizes changed since the last
+// usable present. `keep` is held until a later present (the copies the tags name).
+struct StreamlineInputs {
+  void* depth = nullptr;
+  void* vectors = nullptr;
+  std::array<u32, 2> render{};
+  std::array<u32, 2> vectors_size{};
+  abi::Constants constants{};
+  std::shared_ptr<void> keep;
+};
+
 // Paths are WTF-8 text (Rust's OsStr on Windows), as shader_replace::wpath takes them.
 struct SlfgCalls {
   // std::env::var_os (nullopt: unset).
@@ -95,6 +109,14 @@ struct SlfgCalls {
   // The module's lines: level 0 debug, 1 info, 2 warn, 3 error; target "" (the module's) or "streamline"
   // (Streamline's own messages). Unset: core log.
   void (*log)(int level, std::string_view target, const std::string& text) = nullptr;
+  // Part 2's calls outside the module. Unset: dlssfg_asked_count 0, dlssfg_for_streamline none (its provider is
+  // not ported yet), mfg_effective_max_generated the raw count, the rest nothing, false and none.
+  u32 (*dlssfg_asked_count)() = nullptr;
+  std::optional<StreamlineInputs> (*dlssfg_for_streamline)(bool enabled) = nullptr;
+  void (*mfg_try_unlock_loaded_providers)() = nullptr;
+  u32 (*mfg_effective_max_generated)(u32 raw) = nullptr;
+  bool (*mfg_gate_patched)() = nullptr;
+  std::optional<std::string> (*mfg_status_note)() = nullptr;
 };
 [[nodiscard]] const SlfgCalls& slfg_calls() noexcept;
 void set_slfg_calls(const SlfgCalls& calls) noexcept;
@@ -143,6 +165,24 @@ void swap_chain_made(bool proxied, const WinError* error);
 [[nodiscard]] i32 reflex_sleep(u64 frame);
 [[nodiscard]] i32 pcl_marker(u64 frame, u32 kind);
 
+// ---- Part 2 (f6b, slfg_present.cpp): frame generation at the present, and the menu's and report's words of it.
+
+// Before the present of frame `frame` (its Reflex number) of a picture of `size` (the back buffer's): the frame's
+// constants and tags, and frame generation switched as the layer's setting asks. Call only on a swap chain that is
+// Streamline's (live()).
+void before_present(u64 frame, std::array<u32, 2> size);
+// After the present: what DLSS-G says it showed.
+void after_present();
+// Before the swap chain's buffers are made again: frame generation off (asked on again at the next present).
+void resizing();
+
+// Frames shown for each of the title's, as DLSS-G last said (1: none generated).
+[[nodiscard]] u32 shown_per_frame() noexcept;
+// For the layer's menu: what Streamline does, or why it does not (none: the backend was not asked for).
+[[nodiscard]] std::optional<std::string> status();
+// A line for the frame-rate report.
+void line(f64 frames);
+
 namespace detail {
 // Frame numbers given to Streamline are 32-bit and never 0.
 [[nodiscard]] constexpr u32 index(u64 frame) noexcept {
@@ -160,6 +200,21 @@ namespace detail {
 [[nodiscard]] bool same_path(const std::string& a, const std::string& b);
 // Streamline's log callback.
 void log_message(u32 kind, const char* message);
+// Part 2's view of part 1's loaded exports, for slfg_present.cpp: the frame-token, constants and tag calls and
+// DLSS-G's options and state calls (each null where Streamline did not give it); none where Streamline was not
+// loaded or its feature functions were not got (the Rust's SL and FUNCTIONS).
+struct PresentApi {
+  abi::SlGetNewFrameToken get_new_frame_token = nullptr;
+  abi::SlSetConstants set_constants = nullptr;
+  abi::SlSetTagForFrame set_tag_for_frame = nullptr;
+  abi::SlDlssgSetOptions dlssg_set_options = nullptr;
+  abi::SlDlssgGetState dlssg_get_state = nullptr;
+};
+[[nodiscard]] std::optional<PresentApi> present_api();
+// Why Streamline stayed out (status's first words), as init and device_made left it.
+[[nodiscard]] std::optional<std::string> why_not_text();
+// Part 2's process state forgotten (tests, refdiff), called by reset_for_tests.
+void reset_present_for_tests();
 // The process-once state forgotten (tests, refdiff): the library is not freed (the Rust's statics never are).
 void reset_for_tests();
 }  // namespace detail

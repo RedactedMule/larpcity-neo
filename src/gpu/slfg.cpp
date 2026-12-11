@@ -746,7 +746,22 @@ void log_message(u32 kind, const char* message) {
   }
 }
 
+std::optional<PresentApi> present_api() {
+  const auto sl = sl_of();
+  const auto functions = functions_of();
+  if (!sl || !functions) return std::nullopt;
+  return PresentApi{sl->get_new_frame_token, sl->set_constants, sl->set_tag_for_frame, functions->dlssg_set_options,
+                    functions->dlssg_get_state};
+}
+
+std::optional<std::string> why_not_text() {
+  Statics& st = statics();
+  std::lock_guard g(st.lock);
+  return st.why_not;
+}
+
 void reset_for_tests() {
+  reset_present_for_tests();
   Statics& st = statics();
   {
     std::lock_guard g(st.lock);

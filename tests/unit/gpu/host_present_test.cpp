@@ -199,3 +199,18 @@ TEST(gpu_host_present_fill_hooks) {
   CHECK(after.host_compile == hooks.host_compile && after.shows_wrote == hooks.shows_wrote);
   larp::gpu::present::set_present_hooks(hooks);
 }
+
+// The real table's factory and cast give the objects they made (an argument read before the call that fills it gave
+// null: the first game run on the C++ layer crashed casting that factory).
+TEST(gpu_host_present_real_factory_and_cast) {
+  const ho::PresentCalls c = ho::detail::real_present_calls();
+  auto factory = c.create_factory();
+  CHECK(factory.has_value());
+  if (!factory) return;
+  CHECK(*factory != nullptr);
+  if (*factory == nullptr) return;
+  auto five = c.cast(*factory, ho::Iface::Factory5);
+  CHECK(five.has_value() && *five != nullptr);
+  if (five && *five != nullptr) c.release(*five);
+  c.release(*factory);
+}

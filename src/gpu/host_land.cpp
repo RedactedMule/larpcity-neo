@@ -21,8 +21,10 @@
 #include "larp/gpu/host_pure.h"
 #include "larp/gpu/host_report.h"
 #include "larp/gpu/host_retire.h"
+#include "larp/gpu/host_sends.h"
 #include "larp/gpu/host_settle.h"
 #include "larp/gpu/list.h"
+#include "larp/gpu/perf_flags.h"
 #include "larp/gpu/queue.h"
 #include "larp/gpu/queues.h"
 #include "larp/gpu/submitzones.h"
@@ -89,6 +91,9 @@ void set_land_calls(const LandCalls& calls) noexcept {
   fill(g_calls.wait_fence, real.wait_fence);
   fill(g_calls.sleep_ms, real.sleep_ms);
   fill(g_calls.relay_land, real.relay_land);
+  fill(g_calls.copy_feeder, real.copy_feeder);
+  fill(g_calls.feed_wait, real.feed_wait);
+  fill(g_calls.feed_copies, real.feed_copies);
 }
 
 LandCalls real_land_calls() noexcept {
@@ -138,6 +143,23 @@ LandCalls real_land_calls() noexcept {
       log_text(Level::Error, "larp_gpu::host", "submissions: flights to land, and no Host::relay_land yet");
     });
     items.clear();
+  };
+  r.copy_feeder = [] { return perf_flags::opt_copy_feeder(); };
+  r.feed_wait = [] {
+    // One timer for the thread, made at its first wait (queue_win.cpp's sleep_for makes one a call);
+    // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION.
+    thread_local const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x2, TIMER_ALL_ACCESS);
+    if (timer != nullptr) {
+      LARGE_INTEGER due;
+      due.QuadPart = -static_cast<LONGLONG>(kFeedEveryUs * 10);
+      const bool waited = SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) != 0 &&
+                          WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0;
+      if (waited) return;
+    }
+    Sleep(1);
+  };
+  r.feed_copies = [] {
+    if (Host* h = host_if_initialized()) (void)feed_copies(*h);
   };
   return r;
 }
@@ -198,6 +220,13 @@ void late_threads() {
   // Without it nothing would ever land.
   if (const std::string e = c().spawn("larp-relay", relay_worker); !e.empty()) {
     c().fail(std::format("no thread to land submissions sent ahead: {}", e));
+    return;
+  }
+  // Without it each submission sends the fed heap's copies itself, inside the title's ExecuteCommandLists.
+  if (c().copy_feeder()) {
+    if (const std::string e = c().spawn("larp-copy-feed", copy_feeder); !e.empty()) {
+      c().warn(std::format("submissions: no thread to send the fed heap's copies between submissions error={}", e));
+    }
   }
 }
 
@@ -292,6 +321,17 @@ void relay_worker() {
   }
   std::optional<RelayFetchList> fetch;
   for (;;) relay_step(event, fetch);
+}
+
+void copy_feeder_step() {
+  c().feed_wait();
+  c().feed_copies();
+}
+
+void copy_feeder() {
+  c().frame_thread();
+  if (!c().host_there()) return;
+  for (;;) copy_feeder_step();
 }
 
 void fill_land_hooks() noexcept {

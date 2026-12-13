@@ -174,6 +174,19 @@ void reset_for_tests();
 // `n` units from the first free run that has them; units given back, joined with their neighbours.
 [[nodiscard]] std::optional<u32> take_units(std::map<u32, u32>& free, u32 n);
 void give(std::map<u32, u32>& free, u32 first, u32 n);
+// The free runs' index of one large buffer: for each 1 << kFitShift units (the last entry: all units from its
+// first on) a number no free run that starts there is longer than, at most[kFitLeaves + entry], and over those the
+// larger of each two, up to most[1], which no free run is longer than. `most` empty: not built yet (built from the
+// runs at the first use). The first free run of `n` units is found from it with no walk over the runs before it.
+inline constexpr u32 kFitShift = 8;
+inline constexpr u32 kFitLeaves = 4096;
+struct Fit {
+  std::vector<u32> most;
+};
+// take_units and give with the runs' index kept: the same units taken (the lowest run that has `n`) and the same
+// runs left as by the two above. Once a list's index is built, every take and give of the list goes through these.
+[[nodiscard]] std::optional<u32> take_units(std::map<u32, u32>& free, Fit& fit, u32 n);
+void give(std::map<u32, u32>& free, Fit& fit, u32 first, u32 n);
 }  // namespace detail
 
 }  // namespace larp::gpu::pieces

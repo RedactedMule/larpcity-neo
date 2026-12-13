@@ -425,6 +425,17 @@ void reset_presenting_for_tests() {
   s.late.store(0, std::memory_order_relaxed);
   s.dropped.store(0, std::memory_order_relaxed);
   s.pacer_started.store(false, std::memory_order_relaxed);
+  for (std::atomic<u64>* c : {&s.title_frames, &s.no_inputs, &s.no_camera, &s.stepped_aside, &s.resets}) {
+    c->store(0, std::memory_order_relaxed);
+  }
+  for (usize g = 0; g < 4; ++g) {
+    s.failed[g].store(0, std::memory_order_relaxed);
+    s.generated[g].store(0, std::memory_order_relaxed);
+    s.error_said[g].store(false, std::memory_order_relaxed);
+  }
+  s.camera_said.store(false, std::memory_order_relaxed);
+  s.first_inputs_said.store(false, std::memory_order_relaxed);
+  s.interface_said.store(false, std::memory_order_relaxed);
 }
 }  // namespace detail
 

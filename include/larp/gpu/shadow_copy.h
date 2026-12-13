@@ -328,6 +328,8 @@ struct WideHooks {
   void (*stall_doing)(WideDoing what, u64 n, bool start) = nullptr;
 };
 void set_wide_hooks(const WideHooks& hooks) noexcept;
+// The table as set last (so one entry can be set and the others kept).
+[[nodiscard]] WideHooks wide_hooks() noexcept;
 // The calling thread's calls of `wide_run` are counted apart from the
 // submitting side's (the thread that lands flights).
 void wide_behind() noexcept;

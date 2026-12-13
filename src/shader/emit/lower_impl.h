@@ -339,6 +339,26 @@ using Packs = std::span<const std::pair<u8, std::optional<u8>>>;
 [[nodiscard]] bool is_type_neutral_passthrough(const ir::Inst& u, std::span<const ir::Reg> regs);
 [[nodiscard]] bool is_int_only_consumer(const ir::Inst& u, std::span<const ir::Reg> regs);
 
+// The largest exponent field Lower::rcp_rounded corrects: above it the reciprocal is
+// near or below the smallest normal, where a host that flushes denormals may return zero.
+// (lower.rs RCP_EXP_MAX; Neo patch upstream/0101.)
+inline constexpr u32 kRcpExpMax = 251;
+// Roundings to a whole number: a reciprocal they read soon after is corrected
+// (Lower::rcp_quantized). (lower.rs RCP_QUANTIZERS.)
+inline constexpr std::string_view kRcpQuantizers[] = {
+    "v_ceil_f32",   "v_floor_f32",       "v_trunc_f32",       "v_rndne_f32", "v_fract_f32",
+    "v_cvt_u32_f32", "v_cvt_i32_f32",    "v_cvt_flr_i32_f32", "v_cvt_rpi_i32_f32",
+};
+// The most kRcpCarriers a reciprocal may pass through to a rounding and be corrected.
+inline constexpr u32 kRcpQuantDepth = 1;
+// Float operations a reciprocal's error carries through on its way to a rounding.
+inline constexpr std::string_view kRcpCarriers[] = {
+    "v_mul_f32",  "v_mul_legacy_f32", "v_mac_f32",  "v_mac_legacy_f32", "v_fmac_f32",   "v_fmac_legacy_f32",
+    "v_mad_f32",  "v_madak_f32",      "v_madmk_f32", "v_mad_legacy_f32", "v_fma_f32",   "v_fmaak_f32",
+    "v_fmamk_f32", "v_fma_legacy_f32", "v_add_f32", "v_sub_f32",        "v_subrev_f32", "v_min_f32",
+    "v_max_f32",
+};
+
 }  // namespace larp::shader::emit::lower
 
 // Types of the submodules of lower.rs (rayquery.rs, halves.rs, lower/perm.rs, intersect.rs).
@@ -358,6 +378,7 @@ struct Lower {
   usize cur_ = 0;
   std::map<std::tuple<usize, bool, structure::Bool>, V> bools_;
   structure::Reordered reordered_;
+  usize sift_left_ = 32;  // Cap the extra searches per lowering attempt.
   std::map<ir::Value, V> lane_bits_;
   const std::map<ir::Value, std::pair<usize, usize>>& phi_at_;
   const Readers& readers_;
@@ -372,6 +393,10 @@ struct Lower {
   std::set<std::pair<u8, u32>> half_views_;
   u32 half_accesses_ = 0;
   std::map<std::pair<u8, u32>, std::pair<u32, u32>> constant_reads_;
+  std::vector<std::pair<u8, u32>> ranked_cbvs_;
+  std::vector<resource::TableCbv> table_cbvs_;
+  void rank_table_cbvs(u32 limit);
+  std::optional<std::pair<V, V>> table_cbv(const resource::Source& src, std::optional<u32> end);
   std::set<std::pair<u8, u32>> slot_entries_;
   std::set<std::pair<u8, u32>> halves_only_;
   std::vector<std::array<u32, 4>> samplers_;
@@ -411,6 +436,9 @@ struct Lower {
   own_bits::OwnBits own_bits_;
   std::optional<V> clane_;
   std::optional<V> pair_;
+  std::optional<u32> alternating_base_;
+  std::map<usize, usize> exchanges_in_block_;
+  std::map<usize, bitcode::Module::Exchanges> exchanges_;
   std::optional<u32> halves_;
   std::optional<V> wave_base_;
   const std::map<u8, std::pair<bool, std::optional<u8>>>& half_outputs_;
@@ -458,6 +486,10 @@ struct Lower {
   std::span<const std::optional<u8>> round16_;
   std::optional<u8> mode16_;
   std::map<u32, OpenQuery> ray_queries_;
+  // The shader::kUserZero dword once loaded, and whether it is being loaded
+  // (user_at; Neo patch upstream/0105).
+  std::optional<V> user_zero_;
+  bool user_zero_loading_ = false;
 
   // lower.rs `Lower::new`.
   Lower(const Parts& x, Fixed& fixed, const std::map<ir::Value, Why>& bad, const std::set<usize>& ask,

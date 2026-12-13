@@ -113,6 +113,34 @@ void said_once(std::atomic<bool>& once, const char* text) {
   if (!once.exchange(true)) say(true, text);
 }
 
+// A first-in first-out queue in one block of memory (std::deque allocates for every element of this size): the
+// same order, front and end as the deque's.
+template <class T>
+struct Fifo {
+  std::vector<T> items;
+  usize head = 0;
+
+  [[nodiscard]] bool empty() const noexcept { return head == items.size(); }
+  [[nodiscard]] T& front() { return items[head]; }
+  void pop_front() {
+    // What the element held is let go here, as the deque's element was.
+    items[head] = T{};
+    if (++head == items.size()) {
+      items.clear();
+      head = 0;
+    }
+  }
+  template <class... A>
+  void emplace_back(A&&... a) {
+    // Before the block would grow: the popped elements in front go, where they are half of it or more.
+    if (head != 0 && items.size() == items.capacity() && head >= items.size() - head) {
+      items.erase(items.begin(), items.begin() + static_cast<std::ptrdiff_t>(head));
+      head = 0;
+    }
+    items.emplace_back(std::forward<A>(a)...);
+  }
+};
+
 struct State {
   // By first slot.
   std::map<u32, Buffer> buffers;
@@ -124,7 +152,7 @@ struct State {
   std::unordered_map<usize, std::vector<u64>> by_system;
   // A buffer object's piece.
   std::unordered_map<usize, u64> by_object;
-  std::deque<std::pair<u64, Rest>> resting;
+  Fifo<std::pair<u64, Rest>> resting;
   // Copies waiting for the next submission, and their bytes.
   std::vector<CopyUp> copies;
   u64 bytes = 0;
@@ -132,6 +160,64 @@ struct State {
   u64 next_id = 0;
   u64 large_made = 0;
   u64 own_made = 0;
+  // The free runs' index of each large buffer, by its slot (detail::Fit; empty until its list is first asked).
+  std::vector<detail::Fit> fits;
+  // Nodes that left `pieces`, `by_system` (their vectors empty, their room kept) and `by_object`, taken for the
+  // next entries: a piece ended and a piece made cost no free and allocation on the title's submitting thread.
+  // A node is made only where none is spare, so there are never more than a table held at once.
+  std::vector<std::map<u64, Piece>::node_type> spare_pieces;
+  std::vector<std::unordered_map<usize, std::vector<u64>>::node_type> spare_parts;
+  std::vector<std::unordered_map<usize, u64>::node_type> spare_objects;
+
+  [[nodiscard]] detail::Fit& fit_of(u32 slot) {
+    if (slot >= fits.size()) fits.resize(usize{slot} + 1);
+    return fits[slot];
+  }
+
+  // pieces.insert_or_assign(address, piece), in a spare node where there is one.
+  void put_piece(u64 address, Piece&& piece) {
+    if (spare_pieces.empty()) {
+      pieces.insert_or_assign(address, std::move(piece));
+      return;
+    }
+    auto node = std::move(spare_pieces.back());
+    spare_pieces.pop_back();
+    node.key() = address;
+    node.mapped() = std::move(piece);
+    auto put = pieces.insert(std::move(node));
+    if (!put.inserted) {
+      put.position->second = std::move(put.node.mapped());
+      spare_pieces.push_back(std::move(put.node));
+    }
+  }
+
+  // by_system[part], a new entry in a spare node where there is one.
+  [[nodiscard]] std::vector<u64>& part_at(usize part) {
+    if (spare_parts.empty()) return by_system[part];
+    auto node = std::move(spare_parts.back());
+    spare_parts.pop_back();
+    node.key() = part;
+    auto put = by_system.insert(std::move(node));
+    if (!put.inserted) spare_parts.push_back(std::move(put.node));
+    return put.position->second;
+  }
+
+  // by_object[object] = address, a new entry in a spare node where there is one.
+  void put_object(usize object, u64 address) {
+    if (spare_objects.empty()) {
+      by_object[object] = address;
+      return;
+    }
+    auto node = std::move(spare_objects.back());
+    spare_objects.pop_back();
+    node.key() = object;
+    node.mapped() = address;
+    auto put = by_object.insert(std::move(node));
+    if (!put.inserted) {
+      put.position->second = address;
+      spare_objects.push_back(std::move(put.node));
+    }
+  }
 
   // The piece holding `address`.
   [[nodiscard]] const std::pair<const u64, Piece>* at(u64 address) const {
@@ -154,8 +240,10 @@ struct State {
         if (p != pieces.end() && p->second.meets(a, b)) found.push_back(address);
       }
     }
-    std::sort(found.begin(), found.end());
-    found.erase(std::unique(found.begin(), found.end()), found.end());
+    if (found.size() > 1) {
+      std::sort(found.begin(), found.end());
+      found.erase(std::unique(found.begin(), found.end()), found.end());
+    }
     return found;
   }
 
@@ -175,7 +263,9 @@ struct State {
       resting.pop_front();
       if (!rest.own) {
         const auto b = buffers.find(rest.slot);
-        if (b != buffers.end() && b->second.free) detail::give(*b->second.free, rest.first, rest.n);
+        if (b != buffers.end() && b->second.free) {
+          detail::give(*b->second.free, fit_of(rest.slot), rest.first, rest.n);
+        }
         if (rest.span) dropped.push_back(SettledDrop{false, std::move(rest.span), {}});
       } else {
         const auto b = buffers.find(rest.slot);
@@ -256,6 +346,8 @@ struct State {
     Buffer b{std::move(resource), slots, std::nullopt, std::move(sparse)};
     if (large) b.free = std::map<u32, u32>{{0u, kUnits}};
     buffers.insert_or_assign(*slot, std::move(b));
+    // The slot's index of free runs is built from this buffer's list at its first use.
+    fit_of(*slot).most.clear();
     if (large) {
       ++large_made;
     } else {
@@ -282,7 +374,7 @@ struct State {
     std::optional<std::pair<u32, u32>> found;
     for (auto& [slot, b] : buffers) {
       if (!b.free) continue;
-      if (const auto first = detail::take_units(*b.free, n)) {
+      if (const auto first = detail::take_units(*b.free, fit_of(slot), n)) {
         found = std::pair{slot, *first};
         break;
       }
@@ -292,7 +384,7 @@ struct State {
       if (!slot) return std::nullopt;
       const auto b = buffers.find(*slot);
       if (b == buffers.end() || !b->second.free) return std::nullopt;
-      const auto first = detail::take_units(*b->second.free, n);
+      const auto first = detail::take_units(*b->second.free, fit_of(*slot), n);
       if (!first) return std::nullopt;
       found = std::pair{*slot, *first};
     }
@@ -304,7 +396,7 @@ struct State {
     if (b->second.sparse) {
       span = g_calls.sparse_span ? g_calls.sparse_span(b->second.sparse, offset, len) : nullptr;
       if (!span) {
-        if (b->second.free) detail::give(*b->second.free, first, n);
+        if (b->second.free) detail::give(*b->second.free, fit_of(slot), first, n);
         return std::nullopt;
       }
     }
@@ -313,20 +405,27 @@ struct State {
 
   // The piece at `address` is released: its space rests until the submissions started now have finished, and the
   // staged views' entries of the views the title made of it end.
-  void release(u64 address) {
+  void release(u64 address) { release(address, by_object.end()); }
+
+  // The same, where the caller found `known` in by_object (its end: nothing found): the object's entry is not
+  // looked up again where it is that one.
+  void release(u64 address, std::unordered_map<usize, u64>::iterator known) {
     const auto it = pieces.find(address);
     if (it == pieces.end()) return;
-    Piece p = std::move(it->second);
-    pieces.erase(it);
+    // Its node waits for the next piece made.
+    auto node = pieces.extract(it);
+    Piece p = std::move(node.mapped());
+    spare_pieces.push_back(std::move(node));
     if (g_calls.stage_left) g_calls.stage_left(address, address + std::max<u64>(p.len, 1));
     const usize last = (p.system + std::max<usize>(p.used, 1) - 1) / kReach;
     for (usize part = p.system / kReach; part <= last; ++part) {
       const auto there = by_system.find(part);
       if (there == by_system.end()) continue;
       std::erase(there->second, address);
-      if (there->second.empty()) by_system.erase(there);
+      if (there->second.empty()) spare_parts.push_back(by_system.extract(there));
     }
-    if (const auto o = by_object.find(p.object); o != by_object.end() && o->second == address) by_object.erase(o);
+    const auto o = known != by_object.end() && known->first == p.object ? known : by_object.find(p.object);
+    if (o != by_object.end() && o->second == address) spare_objects.push_back(by_object.extract(o));
     const u64 started = submissions().first;
     const auto b = buffers.find(p.slot);
     const bool own = b != buffers.end() && !b->second.free;
@@ -521,7 +620,9 @@ std::optional<u64> make(usize object, usize vtable, usize system, usize len, u16
     // The object was made before, over memory in the arena, and not ended since: that piece is not its any more.
     std::lock_guard g(g_state_lock);
     if (g_state) {
-      if (const auto old = g_state->by_object.find(object); old != g_state->by_object.end()) g_state->release(old->second);
+      if (const auto old = g_state->by_object.find(object); old != g_state->by_object.end()) {
+        g_state->release(old->second, old);
+      }
     }
     return std::nullopt;
   }
@@ -534,17 +635,17 @@ std::optional<u64> make(usize object, usize vtable, usize system, usize len, u16
     State& s = state_or_new();
     settled_drop = s.settle();
     // The same object made again with no end between: its piece is not the title's any more.
-    if (const auto old = s.by_object.find(object); old != s.by_object.end()) s.release(old->second);
+    if (const auto old = s.by_object.find(object); old != s.by_object.end()) s.release(old->second, old);
     auto room = s.room(plen);
     if (!room) return std::nullopt;
     address = slot_address(room->slot) + room->offset;
     s.next_id += 1;
     id = s.next_id;
-    s.pieces.insert_or_assign(address, Piece{id, room->slot, room->offset, plen, system, len, object, false,
+    s.put_piece(address, Piece{id, room->slot, room->offset, plen, system, len, object, false,
                                              std::move(room->span)});
     const usize last = (system + std::max<usize>(len, 1) - 1) / kReach;
-    for (usize part = system / kReach; part <= last; ++part) s.by_system[part].push_back(address);
-    s.by_object[object] = address;
+    for (usize part = system / kReach; part <= last; ++part) s.part_at(part).push_back(address);
+    s.put_object(object, address);
   }
   if (!settled_drop.empty()) reap(std::move(settled_drop));
   go_up(address, id, system, len, 0);
@@ -561,7 +662,7 @@ void ended(usize object, usize system) {
   std::lock_guard g(g_state_lock);
   if (!g_state) return;
   if (const auto a = g_state->by_object.find(object); a != g_state->by_object.end()) {
-    g_state->release(a->second);
+    g_state->release(a->second, a);
   } else {
     (void)in_arena(system, 1);  // counted (diagnostics) where in the arena
   }
@@ -707,31 +808,127 @@ void reset_for_tests() {
   g_next_rest.store(~u64{0});
 }
 
+namespace {
+
+// The first `n` units of the free run at `it`, a run of `n` units or more, are taken.
+void take_at(std::map<u32, u32>& free, std::map<u32, u32>::iterator it, u32 n) {
+  const u32 rest = it->second > n ? it->second - n : 0;
+  if (rest == 0) {
+    free.erase(it);
+    return;
+  }
+  // The rest of the run keeps its node, keyed anew (no free and allocation on the title's submitting thread).
+  const u32 from = it->first + n;
+  auto node = free.extract(it);
+  node.key() = from;
+  node.mapped() = rest;
+  if (const auto r = free.insert(std::move(node)); !r.inserted) r.position->second = rest;
+}
+
+static_assert((u64{kFitLeaves} << kFitShift) >= kUnits);
+
+// The index's entry of the units a run at `unit` starts in (the last entry: every unit from its first on).
+usize fit_leaf(u32 unit) { return usize{kFitLeaves} + std::min<u32>(unit >> kFitShift, kFitLeaves - 1); }
+
+// The index of the runs as they are.
+void fit_build(Fit& fit, const std::map<u32, u32>& free) {
+  fit.most.assign(usize{kFitLeaves} * 2, u32{0});
+  for (const auto& [first, len] : free) {
+    u32& entry = fit.most[fit_leaf(first)];
+    entry = std::max(entry, len);
+  }
+  for (usize i = kFitLeaves - 1; i >= 1; --i) fit.most[i] = std::max(fit.most[2 * i], fit.most[2 * i + 1]);
+}
+
+// A free run of `len` units starts at `first` now: no number over it is under `len`.
+void fit_raise(Fit& fit, u32 first, u32 len) {
+  for (usize i = fit_leaf(first); i >= 1 && fit.most[i] < len; i /= 2) fit.most[i] = len;
+}
+
+}  // namespace
+
 std::optional<u32> take_units(std::map<u32, u32>& free, u32 n) {
   const auto it = std::find_if(free.begin(), free.end(), [n](const auto& e) { return e.second >= n; });
   if (it == free.end()) return std::nullopt;
   const u32 first = it->first;
-  const u32 len = it->second;
-  free.erase(it);
-  if (len > n) free.insert_or_assign(first + n, len - n);
+  take_at(free, it, n);
   return first;
 }
 
-void give(std::map<u32, u32>& free, u32 first, u32 n) {
+namespace {
+
+// give, and the run the given units are in afterwards: its first unit and its units.
+std::pair<u32, u32> give_run(std::map<u32, u32>& free, u32 first, u32 n) {
   auto it = free.lower_bound(first);
   if (it != free.begin()) {
     const auto before = std::prev(it);
     if (before->first + before->second == first) {
-      first = before->first;
-      n += before->second;
-      free.erase(before);
+      // The run before grows in place (its key stays), taking the run after too.
+      u32 total = before->second + n;
+      if (const auto after = free.find(first + n); after != free.end()) {
+        total += after->second;
+        free.erase(after);
+      }
+      before->second = total;
+      return {before->first, total};
     }
   }
   if (const auto after = free.find(first + n); after != free.end()) {
-    n += after->second;
-    free.erase(after);
+    // The run after takes the given units in front of it: its node, keyed anew.
+    const u32 total = n + after->second;
+    auto node = free.extract(after);
+    node.key() = first;
+    node.mapped() = total;
+    if (const auto r = free.insert(std::move(node)); !r.inserted) r.position->second = total;
+    return {first, total};
   }
   free.insert_or_assign(first, n);
+  return {first, n};
+}
+
+}  // namespace
+
+void give(std::map<u32, u32>& free, u32 first, u32 n) { (void)give_run(free, first, n); }
+
+std::optional<u32> take_units(std::map<u32, u32>& free, Fit& fit, u32 n) {
+  // No units: the scan's answer (the first run, left as it is); the index stays as it is.
+  if (n == 0) return take_units(free, n);
+  if (fit.most.empty()) fit_build(fit, free);
+  std::vector<u32>& most = fit.most;
+  // most[1] under n: no run has n units.
+  while (most[1] >= n) {
+    // The lowest entry that may have a run of n units: every run that starts under its units is shorter.
+    usize i = 1;
+    while (i < kFitLeaves) i = most[2 * i] >= n ? 2 * i : 2 * i + 1;
+    const u32 block = static_cast<u32>(i - kFitLeaves);
+    const bool last = block + 1 == kFitLeaves;
+    const u32 end = (block + 1) << kFitShift;
+    u32 longest = 0;
+    for (auto it = free.lower_bound(block << kFitShift); it != free.end() && (last || it->first < end); ++it) {
+      const u32 len = it->second;
+      if (len >= n) {
+        // The lowest run of n units or more: the one the scan from the list's start finds.
+        const u32 first = it->first;
+        take_at(free, it, n);
+        if (len > n) fit_raise(fit, first + n, len - n);
+        return first;
+      }
+      longest = std::max(longest, len);
+    }
+    // No run that starts in these units has n: the entry is their longest now, and the next that may is tried.
+    most[i] = longest;
+    for (i /= 2; i >= 1; i /= 2) most[i] = std::max(most[2 * i], most[2 * i + 1]);
+  }
+  return std::nullopt;
+}
+
+void give(std::map<u32, u32>& free, Fit& fit, u32 first, u32 n) {
+  const auto [at, len] = give_run(free, first, n);
+  if (fit.most.empty()) {
+    fit_build(fit, free);
+  } else {
+    fit_raise(fit, at, len);
+  }
 }
 
 }  // namespace detail

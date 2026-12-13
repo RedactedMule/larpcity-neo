@@ -147,6 +147,7 @@ void reset_for_tests() {
   g_camera_source.store(nullptr, std::memory_order_release);
 #if defined(_WIN32)
   reset_inputs_for_tests();  // part 2 (dlssfg_inputs.cpp)
+  reset_streamline_for_tests();  // part 3e (dlssfg_streamline.cpp)
 #endif
 }
 }  // namespace detail

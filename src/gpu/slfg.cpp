@@ -1,10 +1,15 @@
-// slfg.rs part 1 (frame generation f6a): the backend's choice, Streamline's folder and files, its load and slInit with
-// the adapter checks, the device hand-over and its proxies, frame tokens and Reflex. See gpu/slfg.h.
+// slfg.rs (frame generation f6a, f6b): the backend's choice, Streamline's folder and files, its load and slInit with
+// the adapter checks, the device hand-over and its proxies, frame tokens and Reflex; frame generation at the present
+// (tags, constants, DLSS-G switched, what it showed, the menu's status). See gpu/slfg.h.
 // shader_replace.h first: windows.h (through host_device.h) defines `interface`, a name it uses.
 #include "larp/gpu/shader_replace.h"
 #include "larp/gpu/slfg.h"
 
+#include <algorithm>
 #include <atomic>
+#include <charconv>
+#include <cmath>
+#include <deque>
 #include <format>
 #include <mutex>
 #include <optional>
@@ -14,7 +19,9 @@
 
 #include "larp/core/log.h"
 #include "larp/core/switch.h"
+#include "larp/gpu/fsr.h"
 #include "larp/gpu/host_planes.h"
+#include "larp/gpu/mfg.h"
 
 namespace larp::gpu::slfg {
 
@@ -455,6 +462,149 @@ std::optional<abi::FrameToken*> frame_token(const Sl& sl, u32 index) {
   return std::nullopt;
 }
 
+// ---- part 2: frame generation at the present ----
+
+struct State {
+  // Frame generation on, and the frames generated to each it was asked.
+  bool on = false;
+  u32 generated = 0;
+  // The most the card generates natively, as DLSS-G reported (0 not asked yet).
+  u32 native_most = 0;
+  // The most the card generates, within DLSS-G and MFG unlocker limits (0 not asked yet).
+  u32 most = 0;
+  // slDLSSGSetOptions stepped down from a rejected higher count.
+  bool stepped_down = false;
+  // The input copies tagged last: kept until a later present.
+  std::deque<std::shared_ptr<void>> kept;
+  // Render, motion-vector and output sizes of the last usable present.
+  std::optional<std::array<std::array<u32, 2>, 3>> previous_sizes;
+};
+
+std::mutex g_state_lock;
+std::optional<State> g_state;
+std::atomic<u32> g_fg_per{1};
+std::atomic<u32> g_fg_status{0};
+std::atomic<u64> g_tagged{0};
+std::atomic<u64> g_untagged{0};
+std::atomic<u64> g_shown{0};
+std::atomic<u64> g_presents{0};
+
+// The once! sites of the present side.
+enum OnceSite : usize { kOnceNoReflex, kOnceNoToken, kOnceConstants, kOnceTag, kOnceFirstTagged, kOncePresentError, kOnces };
+std::array<std::atomic<bool>, kOnces> g_once{};
+bool first_time(OnceSite site) { return !g_once[site].exchange(true); }
+
+void debug(const std::string& text) { say(0, "", text); }
+
+u32 asked_count() { return calls().asked_count ? calls().asked_count() : 0; }
+std::optional<Frame> for_streamline(bool enabled) {
+  return calls().for_streamline ? calls().for_streamline(enabled) : std::nullopt;
+}
+void try_unlock() {
+  if (calls().try_unlock_loaded_providers) {
+    calls().try_unlock_loaded_providers();
+  } else {
+    mfg::try_unlock_loaded_providers();
+  }
+}
+u32 effective_max(u32 native_most) {
+  return calls().effective_max_generated ? calls().effective_max_generated(native_most)
+                                         : mfg::effective_max_generated(native_most);
+}
+bool gate_patched() { return calls().gate_patched ? calls().gate_patched() : mfg::gate_patched(); }
+std::optional<std::string> status_note() { return calls().status_note ? calls().status_note() : mfg::status_note(); }
+
+// Rust's Display of an f32: fsr's digits, and NaN, inf, -inf as the Rust says them (fsr::detail::f32_text has no
+// non-finite case).
+std::string f32_display(f32 v) {
+  if (std::isnan(v)) return "NaN";
+  if (std::isinf(v)) return v < 0 ? "-inf" : "inf";
+  return fsr::detail::f32_text(v);
+}
+std::string sizes_debug(std::array<u32, 2> v) { return std::format("[{}, {}]", v[0], v[1]); }
+std::string f32s_debug(std::array<f32, 2> v) {
+  return std::format("[{}, {}]", detail::f32_debug(v[0]), detail::f32_debug(v[1]));
+}
+
+void switch_to(const Functions& functions, State& state, bool on_asked, u32 wanted, std::array<u32, 2> size) {
+  const abi::SlDlssgSetOptions set_options = functions.dlssg_set_options;
+  if (set_options == nullptr) return;
+  const abi::ViewportHandle viewport = abi::ViewportHandle::make(kViewportFg);
+  const bool on = on_asked && wanted != 0;
+  if (on && state.native_most == 0) {
+    try_unlock();
+    abi::DlssgOptions options = abi::DlssgOptions::make(abi::kDlssgOn);
+    options.num_back_buffers = buffers();
+    options.color_width = size[0];
+    options.color_height = size[1];
+    abi::DlssgState s{};
+    const i32 code = functions.dlssg_get_state != nullptr ? functions.dlssg_get_state(&viewport, &s, &options) : -1;
+    try_unlock();
+    const u32 native_most = code == 0 ? std::clamp(s.num_frames_to_generate_max, 1u, 5u) : 1u;
+    state.native_most = native_most;
+    state.most = std::clamp(effective_max(native_most), 1u, 5u);
+    info(std::format("Streamline: DLSS Frame Generation: most frames generated to each on this card most={} "
+                     "native_most={} code={}",
+                     state.most, native_most, code));
+  } else if (on && state.native_most != 0 && !state.stepped_down) {
+    const u32 refreshed = std::clamp(effective_max(state.native_most), 1u, 5u);
+    if (refreshed != state.most) state.most = refreshed;
+  }
+  const u32 generated = on ? std::min(wanted, std::max(state.most, 1u)) : 0;
+  if (on == state.on && generated == state.generated) return;
+  if (on) try_unlock();
+  const auto try_set = [&](bool enable, u32 gen_count) -> i32 {
+    abi::DlssgOptions options = abi::DlssgOptions::make(enable ? abi::kDlssgOn : abi::kDlssgOff);
+    options.num_frames_to_generate = std::max(gen_count, 1u);
+    options.flags = abi::kDlssgRetainResourcesWhenOff;
+    options.num_back_buffers = buffers();
+    options.color_width = size[0];
+    options.color_height = size[1];
+    options.on_error_callback = &detail::present_error;
+    return set_options(&viewport, &options);
+  };
+  const bool was_on = state.on;
+  const i32 code = try_set(on, generated);
+  info(std::format("Streamline: DLSS Frame Generation switched on={} times={} code={} result={}", on,
+                   on ? generated + 1 : 1, code, abi::result_name(code)));
+  if (code == abi::kResultOk || code == abi::kResultWarnOutOfVram) {
+    if (on && !was_on) try_unlock();
+    state.on = on;
+    state.generated = generated;
+    if (on && !gate_patched()) {
+      try_unlock();
+      const u32 unlocked = std::clamp(effective_max(std::max(state.native_most, 1u)), 1u, 5u);
+      if (unlocked > state.most) {
+        state.most = unlocked;
+        info(std::format("Streamline: DLSS Frame Generation: Ada MFG gate unlocked after provider load most={}",
+                         state.most));
+      }
+    }
+    if (!on) g_fg_per.store(1, std::memory_order_relaxed);
+    return;
+  }
+  if (on && generated > 1) {
+    std::vector<u32> fallbacks;
+    const u32 native = std::clamp(state.native_most, 1u, 5u);
+    if (generated > native) fallbacks.push_back(native);
+    const u32 last = fallbacks.empty() ? generated : fallbacks.back();
+    if (last > 1) fallbacks.push_back(1);
+    for (const u32 fallback : fallbacks) {
+      const i32 got = try_set(true, fallback);
+      warn(std::format("Streamline: slDLSSGSetOptions stepped down generated frames requested_times={} "
+                       "fallback_times={} code={} result={}",
+                       generated + 1, fallback + 1, got, abi::result_name(got)));
+      if (got == abi::kResultOk || got == abi::kResultWarnOutOfVram) {
+        state.on = true;
+        state.generated = fallback;
+        state.most = std::min(state.most, fallback);
+        state.stepped_down = true;
+        return;
+      }
+    }
+  }
+}
+
 }  // namespace
 
 void set_slfg_calls(const SlfgCalls& c) noexcept {
@@ -688,6 +838,162 @@ i32 pcl_marker(u64 frame, u32 kind) {
   return functions->pcl_set_marker(kind, *token);
 }
 
+void before_present(u64 frame, std::array<u32, 2> size) {
+  if (!live()) return;
+  const auto sl = sl_of();
+  const auto functions = functions_of();
+  if (!sl || !functions) return;
+  g_presents.fetch_add(1, std::memory_order_relaxed);
+  const u32 wanted = asked_count();
+  std::lock_guard g(g_state_lock);
+  if (!g_state) g_state.emplace();
+  State& state = *g_state;
+  std::optional<Frame> inputs = for_streamline(wanted != 0 && frame != 0);
+  const auto previous_sizes = std::exchange(state.previous_sizes, std::nullopt);
+  if (frame == 0) {
+    // Reflex is not active: no frame number, no markers, no generation.
+    if (wanted != 0 && first_time(kOnceNoReflex)) {
+      warn("Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
+    }
+    switch_to(*functions, state, false, wanted, size);
+    return;
+  }
+  const auto token = frame_token(*sl, detail::index(frame));
+  if (!token) {
+    if (first_time(kOnceNoToken)) warn(std::format("Streamline: no frame token frame={}", frame));
+    switch_to(*functions, state, false, wanted, size);
+    return;
+  }
+  const abi::ViewportHandle viewport = abi::ViewportHandle::make(kViewportFg);
+  std::optional<std::array<std::array<u32, 2>, 3>> sizes;
+  if (inputs) sizes = std::array<std::array<u32, 2>, 3>{inputs->render, inputs->vectors_size, size};
+  const auto tag = [&](const Frame& f) -> bool {
+    const abi::Constants constants = f.constants(previous_sizes != sizes);
+    if (const i32 code = sl->set_constants(&constants, *token, &viewport); code != 0) {
+      if (first_time(kOnceConstants)) {
+        warn(std::format("Streamline: slSetConstants: {} ({})", abi::result_name(code), code));
+      }
+      return false;
+    }
+    abi::Resource depth = abi::Resource::texture(f.depth, kInputState);
+    abi::Resource vectors = abi::Resource::texture(f.vectors, kInputState);
+    const std::array<abi::ResourceTag, 2> tags{
+        abi::ResourceTag::make(&depth, abi::kBufferDepth, abi::kValidUntilPresent, abi::Extent::sized(f.render)),
+        abi::ResourceTag::make(&vectors, abi::kBufferMotionVectors, abi::kValidUntilPresent,
+                               abi::Extent::sized(f.vectors_size)),
+    };
+    if (const i32 code = sl->set_tag_for_frame(*token, &viewport, tags.data(), static_cast<u32>(tags.size()), nullptr);
+        code != 0) {
+      if (first_time(kOnceTag)) warn(std::format("Streamline: slSetTagForFrame: {} ({})", abi::result_name(code), code));
+      return false;
+    }
+    if (first_time(kOnceFirstTagged)) {
+      info(std::format("Streamline: the first frame with depth and motion vectors tagged render={} motion_vectors={} "
+                       "back_buffer={} camera={} near={} far={} fov={} depth_inverted={} jitter={} mvec_scale={}",
+                       sizes_debug(f.render), sizes_debug(f.vectors_size), sizes_debug(size), f.has_camera,
+                       f32_display(constants.camera_near), f32_display(constants.camera_far),
+                       f32_display(constants.camera_fov), constants.depth_inverted,
+                       f32s_debug(constants.jitter_offset), f32s_debug(constants.mvec_scale)));
+    }
+    return true;
+  };
+  const bool tagged = inputs && tag(*inputs);
+  if (!tagged && state.on) {
+    // A menu, load or rejected input invalidates the previous tags.
+    const std::array<abi::ResourceTag, 2> tags{
+        abi::ResourceTag::make(nullptr, abi::kBufferDepth, abi::kValidUntilPresent, abi::Extent::sized(size)),
+        abi::ResourceTag::make(nullptr, abi::kBufferMotionVectors, abi::kValidUntilPresent, abi::Extent::sized(size)),
+    };
+    (void)sl->set_tag_for_frame(*token, &viewport, tags.data(), static_cast<u32>(tags.size()), nullptr);
+  }
+  (tagged ? g_tagged : g_untagged).fetch_add(1, std::memory_order_relaxed);
+  if (inputs) {
+    state.kept.push_back(std::move(inputs->keep));
+    if (state.kept.size() > 4) state.kept.pop_front();
+  }
+  switch_to(*functions, state, tagged, wanted, size);
+  if (tagged && state.on) state.previous_sizes = sizes;
+}
+
+void after_present() {
+  if (!live()) return;
+  const auto functions = functions_of();
+  if (!functions || functions->dlssg_get_state == nullptr) return;
+  bool on = false;
+  {
+    std::lock_guard g(g_state_lock);
+    on = g_state && g_state->on;
+  }
+  if (!on) return;
+  abi::DlssgState state{};
+  const abi::ViewportHandle viewport = abi::ViewportHandle::make(kViewportFg);
+  if (functions->dlssg_get_state(&viewport, &state, nullptr) != 0) return;
+  g_fg_per.store(std::max(state.num_frames_actually_presented, 1u), std::memory_order_relaxed);
+  g_shown.fetch_add(state.num_frames_actually_presented, std::memory_order_relaxed);
+  const u32 before = g_fg_status.exchange(state.status, std::memory_order_relaxed);
+  if (state.status != before) {
+    warn(std::format("Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, "
+                     "4 HDR format, 8 constants invalid, 16 back buffer index not asked) status={:#x}",
+                     state.status));
+  }
+}
+
+void resizing() {
+  if (!live()) return;
+  const auto functions = functions_of();
+  if (!functions || functions->dlssg_set_options == nullptr) return;
+  std::lock_guard g(g_state_lock);
+  if (g_state && g_state->on) {
+    const abi::DlssgOptions options = abi::DlssgOptions::make(abi::kDlssgOff);
+    const abi::ViewportHandle viewport = abi::ViewportHandle::make(kViewportFg);
+    (void)functions->dlssg_set_options(&viewport, &options);
+    g_state->on = false;
+    g_state->generated = 0;
+    g_state->previous_sizes.reset();
+    g_fg_per.store(1, std::memory_order_relaxed);
+  }
+}
+
+u32 shown_per_frame() noexcept { return live() ? g_fg_per.load(std::memory_order_relaxed) : 1; }
+
+std::optional<std::string> status() {
+  if (!backend_streamline()) return std::nullopt;
+  {
+    Statics& st = statics();
+    std::lock_guard g(st.lock);
+    if (st.why_not) return std::format("Streamline: {}.", *st.why_not);
+  }
+  if (!live()) return std::string("Streamline: not in (see the log).");
+  std::string said;
+  {
+    std::lock_guard g(g_state_lock);
+    if (g_state && g_state->on) {
+      said = std::format("DLSS-G through Streamline: {}x (shown {}x).", g_state->generated + 1,
+                         g_fg_per.load(std::memory_order_relaxed));
+    } else {
+      said = "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).";
+    }
+  }
+  if (const auto note = status_note()) {
+    said += ' ';
+    said += *note;
+  }
+  return said;
+}
+
+void line(f64 frames) {
+  if (!live()) return;
+  const u64 presents = g_presents.exchange(0, std::memory_order_relaxed);
+  if (presents == 0) return;
+  const f64 per = static_cast<f64>(presents) / std::fmax(frames, 1.0);
+  const u64 tagged = g_tagged.exchange(0, std::memory_order_relaxed);
+  const u64 untagged = g_untagged.exchange(0, std::memory_order_relaxed);
+  const u64 shown = g_shown.exchange(0, std::memory_order_relaxed);
+  debug(std::format("  Streamline frame generation: {} presents ({:.2f} per title frame), {} tagged, {} without "
+                    "inputs, {} frames shown by DLSS-G, status {:#x}",
+                    presents, per, tagged, untagged, shown, g_fg_status.load(std::memory_order_relaxed)));
+}
+
 namespace detail {
 
 std::optional<usize> first_tried(const std::vector<std::optional<AdapterDesc>>& listed) {
@@ -746,7 +1052,54 @@ void log_message(u32 kind, const char* message) {
   }
 }
 
+void present_error(const i32* error) {
+  const i32 code = error != nullptr ? *error : 0;
+  if (first_time(kOncePresentError)) {
+    warn(std::format("Streamline: DLSS Frame Generation: a present failed hresult={:#x}", static_cast<u32>(code)));
+  }
+}
+
+std::string f32_debug(f32 v) {
+  if (std::isnan(v)) return "NaN";
+  if (std::isinf(v)) return v < 0 ? "-inf" : "inf";
+  const f32 a = std::fabs(v);
+  if (v == 0 || (a >= 1e-4f && a < 1e16f)) {
+    std::string t = fsr::detail::f32_text(v);
+    if (t.find('.') == std::string::npos) t += ".0";
+    return t;
+  }
+  // Exponent form: the shortest digits, "1.5e-5", "1e16".
+  char buf[64];
+  const auto r = std::to_chars(buf, buf + sizeof buf, v, std::chars_format::scientific);
+  std::string t(buf, r.ptr);
+  const usize e = t.find('e');
+  std::string mant = t.substr(0, e);
+  std::string exp = t.substr(e + 1);
+  bool neg = false;
+  if (!exp.empty() && (exp[0] == '+' || exp[0] == '-')) {
+    neg = exp[0] == '-';
+    exp.erase(0, 1);
+  }
+  while (exp.size() > 1 && exp[0] == '0') exp.erase(0, 1);
+  return mant + "e" + (neg ? "-" : "") + exp;
+}
+
 void reset_for_tests() {
+  {
+    // The present's state dropped: its kept inputs let go in order.
+    std::lock_guard g(g_state_lock);
+    if (g_state) {
+      while (!g_state->kept.empty()) g_state->kept.pop_front();
+    }
+    g_state.reset();
+  }
+  g_fg_per = 1;
+  g_fg_status = 0;
+  g_tagged = 0;
+  g_untagged = 0;
+  g_shown = 0;
+  g_presents = 0;
+  for (auto& o : g_once) o = false;
   Statics& st = statics();
   {
     std::lock_guard g(st.lock);

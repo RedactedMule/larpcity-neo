@@ -367,11 +367,13 @@ std::optional<u64> HostList::budget() const {
     std::lock_guard lock(deferred_mu);
     if (!deferred.budget_zeroed) {
       deferred.budget_zeroed = true;
-      // The list's own mapped words, written before it runs: taken, then zeroed (budget_taken).
-      if (c.defer_host != nullptr) c.defer_host(*this, [at = data] { host::budget_taken(at); });
       zero = true;
     }
   }
+  // The list's own mapped words, written before it runs: taken, then zeroed (budget_taken). Deferred with the lock
+  // let go: defer_host takes deferred_mu itself (under it, a std::mutex locked twice threw "resource deadlock would
+  // occur" in the game, the first time a list asked for the budget).
+  if (zero && c.defer_host != nullptr) c.defer_host(*this, [at = data] { host::budget_taken(at); });
   if (zero && card != nullptr) zero_card_budget(card);
   return c.gpu_address(card != nullptr ? card : buffer);
 }

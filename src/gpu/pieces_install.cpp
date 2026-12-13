@@ -24,6 +24,7 @@
 #include "larp/gpu/pager.h"
 #include "larp/gpu/pieces.h"
 #include "larp/gpu/resource.h"
+#include "larp/gpu/safecopy.h"
 #include "larp/gpu/streamed.h"
 
 #include <d3d12.h>
@@ -39,6 +40,16 @@ HostRef held(void* object) {
 }
 
 ID3D12Resource* resource_of(const HostRef& buffer) { return static_cast<ID3D12Resource*>(buffer.get()); }
+
+// What a read of a piece's system copy asks (safecopy::read_arena_by): in place only where the layer's reads in
+// place are installed (MemoryCalls::safecopy_read set) and the range lies whole in the streaming allocator's arena;
+// the read as it is without that is host::read_title.
+struct SystemRead {
+  bool on() { return host::memory_calls().safecopy_read != nullptr; }
+  bool in_arena(usize at, usize len) { return pager::in_arena(at, len); }
+  bool copy_known(const u8* src, u8* dst, usize len) { return safecopy::copy_known(src, dst, len); }
+  bool read_title(const u8* src, u8* dst, usize len) { return host::read_title(src, std::span<u8>(dst, len)); }
+};
 
 PiecesCalls real_calls() {
   PiecesCalls c;
@@ -70,7 +81,10 @@ PiecesCalls real_calls() {
   c.stage_left = [](u64 start, u64 end) { descriptor::stage::left(start, end); };
   c.reap_now = [](std::vector<SettledDrop>&& dropped) { host::reap_now(0, std::move(dropped)); };
   c.in_arena = [](usize at, usize len) { return pager::in_arena(at, len); };
-  c.read_title = [](const u8* src, std::span<u8> dst) { return host::read_title(src, dst); };
+  c.read_title = [](const u8* src, std::span<u8> dst) {
+    SystemRead a;
+    return safecopy::read_arena_by(a, src, dst.data(), dst.size());
+  };
   return c;
 }
 

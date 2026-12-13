@@ -170,9 +170,7 @@ template <class A, class St>
     const usize released = slots.size();
     if (!changes->empty()) {
       joined(*changes);
-      for (const auto& [watch, at] : picks.by_watch) {
-        if (meets(*changes, watch)) slots.insert(slots.end(), at.begin(), at.end());
-      }
+      picks.changed_slots(*changes, slots);
     }
     why[0] = written;
     why[1] = released - written;

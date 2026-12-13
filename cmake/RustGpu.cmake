@@ -43,6 +43,11 @@
 include(${CMAKE_CURRENT_LIST_DIR}/RustPatches.cmake)
 
 option(LARP_RUST_GPU "larp.exe runs titles on the Rust larp-gpu (ffi/larp-gpu-ffi) behind the runtime's tables" ON)
+# Both GPU layers in one larp.exe (design/PROGRESS.md, host-21): with LARP_CPP_GPU the start picks one, once, by
+# LARP_GPU (cpp or rust; rust when unset). OFF while the C++ layer is not complete: the program is then the Rust
+# layer's alone, and LARP_GPU=cpp is said to be ignored. The Rust layer is linked either way (the fallback, the
+# Opus decoder, the XMem heap).
+option(LARP_CPP_GPU "larp.exe runs titles on the C++ larp_gpu only (the AMD flavor: the Rust layer until it has a C++ one)" ON)
 set(LARP_RUST_TOOLCHAIN "1.98.1" CACHE STRING "rustup toolchain for ffi/larp-gpu-ffi")
 set(LARP_RUST_JOBS "4" CACHE STRING "cargo jobs for ffi/larp-gpu-ffi")
 set(LARP_RUST_SRC "release" CACHE STRING "Rust source ffi/larp-gpu-ffi is built against: release, pinned (ref/src) or amd (the AMD flavor)")
@@ -60,11 +65,15 @@ if(LARP_RUST_GPU)
   endif()
 endif()
 
-# The AMD flavor is the AMD line's layer and the C++ that goes with it, or nothing.
-if(LARP_RUST_SRC STREQUAL "amd")
-  if(NOT LARP_RUST_GPU)
-    message(FATAL_ERROR "LARP_RUST_SRC=amd: the AMD flavor needs the Rust GPU layer (LARP_RUST_GPU, MSVC on Windows, cargo)")
+# Native AMD uses the C++ renderer with AMD placement and device checks.
+# Only the legacy AMD backend provides the extra settings and callbacks.
+if(LARP_RUST_SRC STREQUAL "amd" AND NOT LARP_RUST_GPU)
+  if(NOT LARP_CPP_GPU)
+    message(FATAL_ERROR "The AMD flavor requires a GPU layer")
   endif()
+  target_compile_definitions(larp_core PUBLIC LARP_CPP_AMD)
+elseif(LARP_RUST_SRC STREQUAL "amd")
+  set(LARP_CPP_GPU OFF)
   # Every library, tool and test (all link larp_core): include/larp/core/flavor.h.
   target_compile_definitions(larp_core PUBLIC LARP_FLAVOR_AMD)
   # Its start options of the settings file (apps/larp/flavor_amd.h).
@@ -289,7 +298,12 @@ path = \"${LARP_FFI_DIR}/src/lib.rs\""
 
   if(TARGET larp)
     target_sources(larp PRIVATE src/ffi/rust_gpu_app.cpp)
-    target_compile_definitions(larp PRIVATE LARP_RUST_GPU)
+    target_compile_definitions(larp PRIVATE LARP_RUST_GPU LARP_GPU_LAYER)
+    if(LARP_CPP_GPU)
+      target_compile_definitions(larp PRIVATE LARP_CPP_GPU)
+      # The C++ layer behind the front end's calls (apps/larp/layer_cpp.h).
+      target_sources(larp PRIVATE apps/larp/layer_cpp.cpp)
+    endif()
     if(LARP_RUST_SRC STREQUAL "release" OR LARP_RUST_SRC STREQUAL "amd")
       # The released layer writes the `larp build` line itself (apps/larp/run.cpp).
       target_compile_definitions(larp PRIVATE LARP_RUST_SRC_RELEASE)
@@ -302,4 +316,17 @@ path = \"${LARP_FFI_DIR}/src/lib.rs\""
     target_link_options(larp PRIVATE /DELAYLOAD:d3d12.dll)
     target_link_libraries(larp PRIVATE delayimp)
   endif()
+endif()
+
+# The C++ GPU layer alone (LARP_CPP_GPU, LARP_RUST_GPU off): larp.exe has no Rust in it. The front end calls the C++
+# layer (apps/larp/layer_cpp.h), install_gpu installs it (apps/larp/gpu.cpp), the XMem heap and the Opus decoder are
+# mimalloc and libopus (apps/larp/native_runtime.h), the Agility SDK as the Rust build has it (apps/larp/agility.cpp).
+if(LARP_CPP_GPU AND NOT LARP_RUST_GPU AND TARGET larp)
+  include(${CMAKE_CURRENT_LIST_DIR}/NativeRuntime.cmake)
+  target_sources(larp PRIVATE apps/larp/layer_cpp.cpp apps/larp/native_runtime.cpp apps/larp/agility.cpp)
+  # LARP_RUST_SRC_RELEASE: the C++ host writes the `larp build` line itself (gpu/host.cpp), as the released layer.
+  target_compile_definitions(larp PRIVATE LARP_CPP_GPU LARP_GPU_LAYER LARP_RUST_SRC_RELEASE)
+  target_link_libraries(larp PRIVATE larp_mimalloc opus)
+  target_link_options(larp PRIVATE /DELAYLOAD:d3d12.dll)
+  target_link_libraries(larp PRIVATE delayimp)
 endif()

@@ -121,13 +121,17 @@ std::expected<void*, WinError> real_create_factory() {
   }();
   void* out = nullptr;
   if (create == nullptr) return std::unexpected(error_from_hresult(HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND)));
-  return made(create(0, __uuidof(IDXGIFactory2), &out), out);
+  // The call first, then `out`: as arguments of one call their order is unspecified, and `out` read before the call
+  // filled it is null (the first C++-layer game run crashed on that factory).
+  const HRESULT hr = create(0, __uuidof(IDXGIFactory2), &out);
+  return made(hr, out);
 }
 
 std::expected<void*, WinError> real_cast(void* object, Iface to) {
   void* out = nullptr;
   const IID& iid = to == Iface::Factory5 ? __uuidof(IDXGIFactory5) : __uuidof(IDXGISwapChain3);
-  return made(static_cast<IUnknown*>(object)->QueryInterface(iid, &out), out);
+  const HRESULT hr = static_cast<IUnknown*>(object)->QueryInterface(iid, &out);  // before `out` is read
+  return made(hr, out);
 }
 
 std::expected<void, WinError> real_check_tearing(void* factory5, i32* allowed) {
@@ -156,7 +160,8 @@ std::expected<void*, WinError> real_create_swap_chain(void* factory, void* queue
 
 std::expected<void*, WinError> real_parent_factory(void* swap_chain) {
   void* out = nullptr;
-  return made(static_cast<IDXGISwapChain1*>(swap_chain)->GetParent(__uuidof(IDXGIFactory1), &out), out);
+  const HRESULT hr = static_cast<IDXGISwapChain1*>(swap_chain)->GetParent(__uuidof(IDXGIFactory1), &out);  // first
+  return made(hr, out);
 }
 
 std::expected<void, WinError> real_associate(void* factory1, void* hwnd, u32 flags) {

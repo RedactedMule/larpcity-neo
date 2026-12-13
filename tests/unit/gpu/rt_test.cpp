@@ -14,6 +14,7 @@
 #include "larp/gpu/draw.h"
 #include "larp/gpu/list.h"
 #include "larp/gpu/pager.h"
+#include "larp/gpu/rt_jobs.h"
 #include "larp/gpu/rt_memory.h"
 
 using namespace larp;
@@ -131,6 +132,7 @@ TEST(gpu_rt_install_fills_rt_prebuild) {
   const bv::BvhCalls saved = bv::bvh_calls();
   const larp::gpu::pager::PagerHooks saved_pager = larp::gpu::pager::pager_hooks();
   const rt::PoolCalls saved_pool = rt::pool_calls();
+  const rt::JobCalls saved_jobs = rt::job_calls();
   const larp::gpu::list::ListHooks saved_list = larp::gpu::list::list_hooks();
   const larp::gpu::draw::DrawHooks saved_draw = larp::gpu::draw::draw_hooks();
   const larp::gpu::descriptor::host::HostHooks saved_host = larp::gpu::descriptor::host::host_hooks();
@@ -143,6 +145,7 @@ TEST(gpu_rt_install_fills_rt_prebuild) {
   bv::set_bvh_calls(saved);
   larp::gpu::pager::set_pager_hooks(saved_pager);
   rt::set_pool_calls(saved_pool);
+  rt::set_job_calls(saved_jobs);
   larp::gpu::list::set_list_hooks(saved_list);
   larp::gpu::draw::set_draw_hooks(saved_draw);
   larp::gpu::descriptor::host::set_host_hooks(saved_host);

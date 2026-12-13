@@ -23,6 +23,10 @@
 
 #include "larp/gpu/dlss_ngx.h"
 #include "larp/gpu/dlssfg.h"
+#include "larp/gpu/fsrfg.h"
+#include "larp/gpu/mvfg.h"
+#include <d3d12.h>
+#include <algorithm>
 
 using namespace larp;
 namespace fg = larp::gpu::dlssfg;
@@ -53,6 +57,11 @@ u32 g_rel = 1;
 u32 g_eval = 1;
 bool g_host = false;
 u32 g_fsrmk = 0;
+// fsrfg's and mvfg's real contexts behind silent stand-ins: the runtime (ffx::Api) and mvfg's D3D12 calls.
+usize g_mv_next = 0;   // stand-in D3D12 objects of mvfg, numbered by a counter
+bool g_mv_mark = false;  // the next texture made is a context's first (its release: the context let go)
+std::vector<usize> g_mv_firsts;
+void set_generator_stand_ins();
 u32 g_mvmk = 0;
 
 u32 r(u32 n) { return g_mix.below(n); }
@@ -149,28 +158,35 @@ void set_calls() {
     if (h) said(" vm[{}]", when);
   };
   c.fsrfg_make = [](larp::gpu::ffx::Library library, std::array<u32, 2> size, i32 format, std::array<u32, 2> render,
-                    u32 flags) -> std::expected<fg::FsrfgContext, std::string> {
+                    u32 flags) -> std::expected<larp::gpu::fsrfg::Context, std::string> {
     const u32 k = g_fsrmk;
     const u32 lib = static_cast<u32>(library);
     said(" fsrmake{} {}x{} f{} r{}x{} fl{:x} ={}", lib, size[0], size[1], format, render[0], render[1], flags, k);
     if (k == 0) return std::unexpected(std::format("no context {}", lib));
-    fg::FsrfgContext context;
-    context.context = std::shared_ptr<void>(reinterpret_cast<void*>(usize{1}), [](void*) { said(" fsrctx drop"); });
+    // A real context, made and destroyed through the silent stand-in runtime (its destruction says " fsrctx drop").
+    std::expected<larp::gpu::fsrfg::Context, std::string> made =
+        larp::gpu::fsrfg::Context::make(library, size, format, render, flags);
+    if (!made) return std::unexpected("stand-in runtime: " + made.error());
+    larp::gpu::fsrfg::Context context = std::move(*made);
     context.provider = std::format("fsr 3.1.{}", k);
     context.memory = memory_of(k);
     return context;
   };
   c.mvfg_make = [](std::array<u32, 2> size, i32 format,
-                   std::array<u32, 2> render) -> std::expected<fg::MvfgContext, std::string> {
+                   std::array<u32, 2> render) -> std::expected<larp::gpu::mvfg::Context, std::string> {
     const u32 k = g_mvmk;
     said(" mvmake {}x{} f{} r{}x{} ={}", size[0], size[1], format, render[0], render[1], k);
     if (k == 0) return std::unexpected(std::string("no shaders"));
-    fg::MvfgContext context;
-    context.context = std::shared_ptr<void>(reinterpret_cast<void*>(usize{1}), [](void*) { said(" mvctx drop"); });
+    // A real context, made through the silent stand-in D3D12 calls (its first texture's release says " mvctx drop").
+    g_mv_mark = true;
+    std::expected<larp::gpu::mvfg::Context, std::string> made = larp::gpu::mvfg::Context::make(size, format, render);
+    if (!made) return std::unexpected("stand-in D3D12: " + made.error());
+    larp::gpu::mvfg::Context context = std::move(*made);
     context.memory = memory_of(k);
     return context;
   };
   fg::set_dlssfg_calls(c);
+  set_generator_stand_ins();
 }
 
 f32 f32_of() {
@@ -396,6 +412,78 @@ void run(u32 n) {
   std::fflush(stdout);
 }
 
+
+u32 __cdecl ffx_create(larp::gpu::ffx::Context* c, larp::gpu::ffx::Header*, const void*) {
+  *c = reinterpret_cast<larp::gpu::ffx::Context>(usize{0xF5C});
+  return larp::gpu::ffx::kOk;
+}
+u32 __cdecl ffx_destroy(larp::gpu::ffx::Context*, const void*) {
+  said(" fsrctx drop");
+  return larp::gpu::ffx::kOk;
+}
+u32 __cdecl ffx_configure(larp::gpu::ffx::Context*, const larp::gpu::ffx::Header*) { return larp::gpu::ffx::kOk; }
+u32 __cdecl ffx_query(larp::gpu::ffx::Context*, larp::gpu::ffx::Header*) { return 1; }
+u32 __cdecl ffx_dispatch(larp::gpu::ffx::Context*, const larp::gpu::ffx::Header*) { return larp::gpu::ffx::kOk; }
+const larp::gpu::ffx::Api g_ffx_api{ffx_create, ffx_destroy, ffx_configure, ffx_query, ffx_dispatch};
+
+ID3D12Device* mv_device() { return reinterpret_cast<ID3D12Device*>(usize{0xDE0}); }
+
+void set_generator_stand_ins() {
+  larp::gpu::fsrfg::FsrfgCalls f;
+  f.api = [](larp::gpu::ffx::Library) -> const larp::gpu::ffx::Api* { return &g_ffx_api; };
+  f.backend = []() -> std::optional<larp::gpu::ffx::BackendDx12> { return larp::gpu::ffx::BackendDx12{}; };
+  f.provider = [](larp::gpu::ffx::Library, larp::gpu::ffx::Context*) -> std::optional<std::string> { return std::nullopt; };
+  f.resource = [](ID3D12Resource* t, u32 state) {
+    larp::gpu::ffx::Resource r;
+    r.resource = t;
+    r.state = state;
+    return r;
+  };
+  f.log = [](int, const std::string&) {};
+  larp::gpu::fsrfg::set_fsrfg_calls(f);
+  using larp::gpu::host::WinError;
+  larp::gpu::mvfg::MvfgCalls m;
+  m.env = [](const char*) -> std::optional<std::string> { return std::nullopt; };
+  m.log = [](int, const std::string&) {};
+  m.clock_ms = []() -> u64 { return 0; };
+  m.host_device = [] { return mv_device(); };
+  m.serialize_root_signature =
+      [](const D3D12_ROOT_SIGNATURE_DESC*) -> std::expected<std::optional<std::vector<u8>>, WinError> {
+    return std::optional<std::vector<u8>>(std::vector<u8>{1, 2, 3, 4});
+  };
+  m.create_root_signature = [](ID3D12Device*, u32, const u8*, usize) -> std::expected<ID3D12RootSignature*, WinError> {
+    return reinterpret_cast<ID3D12RootSignature*>((++g_mv_next) << 4);
+  };
+  m.create_descriptor_heap = [](ID3D12Device*,
+                                const D3D12_DESCRIPTOR_HEAP_DESC*) -> std::expected<ID3D12DescriptorHeap*, WinError> {
+    return reinterpret_cast<ID3D12DescriptorHeap*>((++g_mv_next) << 4);
+  };
+  m.heap_cpu_start = [](ID3D12DescriptorHeap*) -> usize { return 0x1000; };
+  m.heap_gpu_start = [](ID3D12DescriptorHeap*) -> u64 { return 0x2000; };
+  m.increment_size = [](ID3D12Device*, u32) -> u32 { return 32; };
+  m.compile = [](std::string_view, const char*, const char*) -> std::expected<std::vector<u8>, WinError> {
+    return std::vector<u8>{1, 2, 3, 4};
+  };
+  m.create_compute_pipeline = [](ID3D12Device*,
+                                 const D3D12_COMPUTE_PIPELINE_STATE_DESC*) -> std::expected<ID3D12PipelineState*, WinError> {
+    return reinterpret_cast<ID3D12PipelineState*>((++g_mv_next) << 4);
+  };
+  m.create_committed_resource = [](ID3D12Device*, const D3D12_HEAP_PROPERTIES*, u32, const D3D12_RESOURCE_DESC*, u32,
+                                   const D3D12_CLEAR_VALUE*, ID3D12Resource** made) -> std::expected<void, WinError> {
+    const usize k = ++g_mv_next;
+    if (g_mv_mark) g_mv_firsts.push_back(k);
+    g_mv_mark = false;
+    *made = reinterpret_cast<ID3D12Resource*>(k << 4);
+    return {};
+  };
+  m.release = [](void* object) {
+    const auto at = std::find(g_mv_firsts.begin(), g_mv_firsts.end(), reinterpret_cast<usize>(object) >> 4);
+    if (at == g_mv_firsts.end()) return;
+    g_mv_firsts.erase(at);
+    said(" mvctx drop");
+  };
+  larp::gpu::mvfg::set_mvfg_calls(m);
+}
 }  // namespace
 
 int gpu_dlssfg_feature_run(int argc, char** argv) {

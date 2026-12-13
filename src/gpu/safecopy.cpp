@@ -13,12 +13,19 @@ Counts g_not_in_place{};
 // In a copy or fill step: how::kNone until its first read says how it went; kNotStep outside one.
 thread_local u8 t_step = kNotStep;
 
+// The table as last set: a copy that is never changed once published and stays for the process (one per set that
+// changes an entry: the installs', and the tests'), so a read of title memory takes it with one load and no lock.
+// Null: nothing set. The lock is the setters' only.
 std::mutex g_hooks_mu;
-SafecopyHooks g_hooks;
+std::atomic<const SafecopyHooks*> g_hooks{nullptr};
+
+ArenaCounts g_arena{};
 
 }  // namespace
 
 Counts& not_in_place_counts() noexcept { return g_not_in_place; }
+
+ArenaCounts& arena_counts() noexcept { return g_arena; }
 
 void not_in_place(usize why, usize len) noexcept {
   g_not_in_place[why][0].fetch_add(1, std::memory_order_relaxed);
@@ -42,12 +49,21 @@ u8 step_now() noexcept { return t_step; }
 
 void set_safecopy_hooks(const SafecopyHooks& hooks) noexcept {
   std::lock_guard lock(g_hooks_mu);
-  g_hooks = hooks;
+  const SafecopyHooks* const now = g_hooks.load();
+  const SafecopyHooks was = now != nullptr ? *now : SafecopyHooks{};
+  // The same entries as are published: a reader gets them either way.
+  if (was.title_memory_reading_now == hooks.title_memory_reading_now &&
+      was.title_memory_read_done == hooks.title_memory_read_done && was.read_only_why == hooks.read_only_why &&
+      was.titleviews_shown == hooks.titleviews_shown) {
+    return;
+  }
+  // Never freed: a reader may be copying the one published before.
+  g_hooks.store(new SafecopyHooks(hooks));
 }
 
 SafecopyHooks safecopy_hooks() noexcept {
-  std::lock_guard lock(g_hooks_mu);
-  return g_hooks;
+  const SafecopyHooks* const now = g_hooks.load();
+  return now != nullptr ? *now : SafecopyHooks{};
 }
 
 }  // namespace larp::gpu::safecopy

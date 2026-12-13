@@ -2,15 +2,24 @@
 // the card the device was made on), the Streamline result names, the frame index, and one run on stand-in Streamline
 // exports: init (folder, load, slInit, support), device_made (the device handed over, the queue made through the
 // proxy), swap_chain_factory, swap_chain_made and Reflex; the calls table put back and the process state forgotten.
+// Part 2: a present with the upscaler's inputs tagged, DLSS-G switched on and stepped down, what it showed, resizing,
+// the menu's status, f32 as Rust's Debug; install() setting slfg's entries of the host's tables (each put back).
 // shader_replace.h first: windows.h (through host_device.h) defines `interface`, a name it uses.
 #include "larp/gpu/shader_replace.h"
 #include "larp/gpu/slfg.h"
+
+#include <cmath>
+#include <limits>
 
 #include <map>
 #include <string>
 #include <vector>
 
 #include "check.h"
+#include "larp/gpu/host.h"
+#include "larp/gpu/host_present.h"
+#include "larp/gpu/host_show.h"
+#include "larp/gpu/present_hooks.h"
 
 using namespace larp;
 namespace sl = larp::gpu::slfg;
@@ -68,11 +77,38 @@ i32 t_set_options(const abi::ReflexOptions* o) {
 i32 t_sleep(const abi::FrameToken* token) { return static_cast<i32>(reinterpret_cast<usize>(token)); }
 i32 t_marker(u32 kind, const abi::FrameToken*) { return static_cast<i32>(kind) + 100; }
 i32 t_never() { return 0; }
+u32 g_most = 3;
+i32 g_refuse_above = 99;
+i32 t_dlssg_set(const abi::ViewportHandle*, const abi::DlssgOptions* o) {
+  g_seen.push_back("dlssg " + std::to_string(o->mode) + " " + std::to_string(o->num_frames_to_generate) + " " +
+                   std::to_string(o->num_back_buffers) + " " + std::to_string(o->color_width));
+  return o->mode == abi::kDlssgOn && static_cast<i32>(o->num_frames_to_generate) > g_refuse_above ? 2 : 0;
+}
+i32 t_dlssg_state(const abi::ViewportHandle*, abi::DlssgState* s, const abi::DlssgOptions* o) {
+  s->num_frames_to_generate_max = g_most;
+  s->num_frames_actually_presented = o == nullptr ? 3 : 0;
+  s->status = o == nullptr ? 2 : 0;
+  return 0;
+}
+i32 t_set_constants(const abi::Constants* c, const abi::FrameToken*, const abi::ViewportHandle*) {
+  g_seen.push_back(std::string("constants reset=") + std::to_string(c->reset));
+  return 0;
+}
+i32 t_set_tags(const abi::FrameToken*, const abi::ViewportHandle*, const abi::ResourceTag* tags, u32 n, void*) {
+  std::string t = "tags";
+  for (u32 i = 0; i < n; ++i) {
+    t += tags[i].resource == nullptr ? " null" : " " + std::to_string(tags[i].extent.width);
+  }
+  g_seen.push_back(t);
+  return 0;
+}
 i32 t_function(u32, const char* name, void** out) {
   const std::string n = name;
   *out = n == "slReflexSetOptions" ? reinterpret_cast<void*>(&t_set_options)
          : n == "slReflexSleep"    ? reinterpret_cast<void*>(&t_sleep)
          : n == "slPCLSetMarker"   ? reinterpret_cast<void*>(&t_marker)
+         : n == "slDLSSGSetOptions" ? reinterpret_cast<void*>(&t_dlssg_set)
+         : n == "slDLSSGGetState"  ? reinterpret_cast<void*>(&t_dlssg_state)
                                    : reinterpret_cast<void*>(&t_never);
   return 0;
 }
@@ -111,6 +147,8 @@ sl::SlfgCalls stand_ins() {
     if (n == "slGetFeatureFunction") return reinterpret_cast<void*>(&t_function);
     if (n == "slGetNewFrameToken") return reinterpret_cast<void*>(&t_token);
     if (n == "slSetD3DDevice") return reinterpret_cast<void*>(&t_set_device);
+    if (n == "slSetConstants") return reinterpret_cast<void*>(&t_set_constants);
+    if (n == "slSetTagForFrame") return reinterpret_cast<void*>(&t_set_tags);
     return reinterpret_cast<void*>(&t_never);
   };
   c.free_library = [](void*) { g_seen.push_back("free"); };
@@ -230,3 +268,159 @@ TEST(slfg_loads_streamline_and_hands_the_device_over) {
   CK(!sl::reflex_ready() && sl::reflex_set(1) == -1);
   sl::set_slfg_calls(before);
 }
+
+namespace {
+
+u32 g_asked = 0;
+int g_kept_freed = 0;
+bool g_camera = false;
+
+// Streamline in and live: loaded, the device handed over, its swap chain made.
+void live_streamline() {
+  sl::init();
+  void* device = made();
+  (void)sl::device_made(static_cast<ID3D12Device*>(device));
+  (void)sl::swap_chain_factory(made());
+  sl::swap_chain_made(true, nullptr);
+}
+
+sl::SlfgCalls present_stand_ins() {
+  sl::SlfgCalls c = stand_ins();
+  c.asked_count = [] { return g_asked; };
+  c.for_streamline = [](bool) -> std::optional<sl::Frame> {
+    sl::Frame f;
+    f.depth = reinterpret_cast<void*>(0x9000);
+    f.vectors = reinterpret_cast<void*>(0x9100);
+    f.render = {1280, 720};
+    f.vectors_size = {640, 360};
+    f.constants = [](bool reset) {
+      abi::Constants k{};
+      k.reset = reset ? 1 : 0;
+      k.camera_near = 0.5f;
+      return k;
+    };
+    f.keep = std::shared_ptr<void>(reinterpret_cast<void*>(1), [](void*) { ++g_kept_freed; });
+    f.has_camera = g_camera;
+    return f;
+  };
+  c.try_unlock_loaded_providers = [] {};
+  c.effective_max_generated = [](u32 native_most) { return native_most; };
+  c.gate_patched = [] { return true; };
+  c.status_note = []() -> std::optional<std::string> { return std::nullopt; };
+  return c;
+}
+
+}  // namespace
+
+TEST(slfg_a_present_tags_the_inputs_and_switches_frame_generation) {
+  const sl::SlfgCalls before = sl::slfg_calls();
+  sl::detail::reset_for_tests();
+  sl::set_slfg_calls(present_stand_ins());
+  live_streamline();
+  g_seen.clear();
+  g_asked = 3;
+  g_most = 2;
+  g_refuse_above = 99;
+  g_kept_freed = 0;
+  sl::before_present(1, {1920, 1080});
+  CK(contains("constants reset=1"));
+  CK(contains("tags 1280 640"));
+  CK(contains("most frames generated to each on this card most=2 native_most=2 code=0"));
+  CK(contains("dlssg 1 2 3 1920"));
+  CK(contains("switched on=true times=3 code=0 result=ok"));
+  CK(contains("the first frame with depth and motion vectors tagged render=[1280, 720] motion_vectors=[640, 360] "
+              "back_buffer=[1920, 1080] camera=false near=0.5"));
+  g_seen.clear();
+  sl::before_present(2, {1920, 1080});
+  CK(contains("constants reset=0"));
+  sl::after_present();
+  CK(sl::shown_per_frame() == 3);
+  CK(contains("status changed"));
+  CK(sl::status() == std::optional<std::string>("DLSS-G through Streamline: 3x (shown 3x)."));
+  // Asked for more than the card takes: stepped down.
+  sl::resizing();
+  CK(sl::shown_per_frame() == 1);
+  sl::detail::reset_for_tests();
+  CK(g_kept_freed == 2);
+  sl::set_slfg_calls(present_stand_ins());
+  live_streamline();
+  g_seen.clear();
+  g_asked = 3;
+  g_most = 4;
+  g_refuse_above = 1;
+  sl::before_present(1, {800, 600});
+  CK(contains("stepped down generated frames requested_times=4 fallback_times=2 code=0 result=ok"));
+  CK(sl::status() == std::optional<std::string>("DLSS-G through Streamline: 2x (shown 1x)."));
+  // A present without a Reflex frame number: off, no tags.
+  g_seen.clear();
+  sl::before_present(0, {800, 600});
+  CK(!contains("constants"));
+  CK(contains("dlssg 0 1"));
+  sl::detail::reset_for_tests();
+  sl::set_slfg_calls(before);
+}
+
+// upstream/0110: the first tagged frame's line says whether the constants are of the title's camera.
+TEST(slfg_the_first_tagged_frame_says_whether_the_camera_is_the_titles) {
+  const sl::SlfgCalls before = sl::slfg_calls();
+  sl::detail::reset_for_tests();
+  sl::set_slfg_calls(present_stand_ins());
+  live_streamline();
+  g_seen.clear();
+  g_asked = 1;
+  g_most = 1;
+  g_refuse_above = 99;
+  g_camera = true;
+  sl::before_present(1, {1920, 1080});
+  CK(contains("back_buffer=[1920, 1080] camera=true near=0.5"));
+  g_seen.clear();
+  sl::before_present(2, {1920, 1080});
+  CK(!contains("camera=true"));
+  g_camera = false;
+  sl::detail::reset_for_tests();
+  sl::set_slfg_calls(before);
+}
+
+TEST(slfg_f32_debug_as_rust) {
+  CK(sl::detail::f32_debug(1.0f) == "1.0");
+  CK(sl::detail::f32_debug(-0.0f) == "-0.0");
+  CK(sl::detail::f32_debug(0.5f) == "0.5");
+  CK(sl::detail::f32_debug(0.1f) == "0.1");
+  CK(sl::detail::f32_debug(1e-5f) == "1e-5");
+  CK(sl::detail::f32_debug(3e16f) == "3e16");
+  CK(sl::detail::f32_debug(0.0001f) == "0.0001");
+  CK(sl::detail::f32_debug(std::numeric_limits<f32>::infinity()) == "inf");
+  CK(sl::detail::f32_debug(std::nanf("")) == "NaN");
+}
+
+#ifdef _WIN32
+TEST(slfg_install_sets_only_its_entries_of_the_host_tables) {
+  const sl::SlfgCalls calls = sl::slfg_calls();
+  const larp::gpu::present::PresentHooks hooks = larp::gpu::present::present_hooks();
+  const larp::gpu::host::CreateCalls create = larp::gpu::host::create_calls();
+  const larp::gpu::host::PresentCalls present = larp::gpu::host::present_calls();
+  const larp::gpu::host::ShowCalls show = larp::gpu::host::show_calls();
+  sl::install();
+  CK(sl::slfg_calls().env != nullptr && sl::slfg_calls().load_library != nullptr);
+  CK(sl::slfg_calls().log == calls.log && sl::slfg_calls().asked_count == calls.asked_count);
+  const auto h = larp::gpu::present::present_hooks();
+  CK(h.slfg_live != nullptr && h.slfg_shown_per_frame != nullptr && h.slfg_reflex_ready != nullptr);
+  CK(h.slfg_reflex_set != nullptr && h.slfg_pcl_marker != nullptr && h.slfg_reflex_sleep != nullptr);
+  const auto& c = larp::gpu::host::create_calls();
+  CK(c.streamline != nullptr && c.slfg_init != nullptr && c.slfg_device_made != nullptr);
+  CK(c.dred_page_faults == create.dred_page_faults);
+  const auto& p = larp::gpu::host::present_calls();
+  CK(p.slfg_ready != nullptr && p.slfg_buffers != nullptr && p.slfg_swap_chain_factory != nullptr &&
+     p.slfg_swap_chain_made != nullptr);
+  CK(p.release == present.release);
+  const auto& s = larp::gpu::host::show_calls();
+  CK(s.slfg_resizing != nullptr && s.slfg_live != nullptr && s.slfg_before_present != nullptr &&
+     s.slfg_after_present != nullptr);
+  larp::gpu::host::set_show_calls(show);
+  larp::gpu::host::set_present_calls(present);
+  larp::gpu::host::set_create_calls(create);
+  larp::gpu::present::set_present_hooks(hooks);
+  sl::set_slfg_calls(calls);
+  CK(larp::gpu::host::show_calls().slfg_before_present == show.slfg_before_present);
+}
+#endif

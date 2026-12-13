@@ -144,3 +144,42 @@ TEST(gpu_cardzones_list_marks_close_and_land) {
   cz::set_cardzones_calls(cz::CardzonesCalls{});
   cz::detail::forget_env();
 }
+
+TEST(gpu_cardzones_full_accounts_for_small_passes_and_separate_queues) {
+  static std::string report;
+  report.clear();
+  cz::CardzonesCalls c;
+  c.env = [](const char*) -> std::optional<std::string> { return "full"; };
+  c.queue_clock = [](usize q) -> std::optional<std::pair<u64, u64>> {
+    return std::pair<u64, u64>{0, q == 0 ? 1000000 : 2000000};
+  };
+  c.info = [](std::string_view message) {
+    if (message.starts_with("GPU totals")) report.append(message).append("\n");
+  };
+  cz::set_cardzones_calls(c);
+  cz::detail::forget_env();
+  cz::report();  // drain any earlier test's sums
+  report.clear();
+  cz::frame();
+  cz::frame();
+  std::vector<cz::Mark> marks;
+  std::vector<u64> stamps{1000};
+  for (int i = 0; i < 50; ++i) {
+    marks.push_back({nullptr, "draws: mesh " + std::to_string(i) + " + pixel p"});
+    stamps.push_back(stamps.back() + 10);
+  }
+  marks.push_back({nullptr, "draws: v [vertex 01] + p [pixel 02]"});
+  stamps.push_back(stamps.back() + 400);
+  cz::landed_sums(0, marks, stamps, stamps.size(), false, {});
+  const std::array<cz::Mark, 1> compute{{{nullptr, "compute x"}}};
+  const std::array<u64, 2> ticks{1000, 3000};
+  cz::landed_sums(1, compute, ticks, 2, false, {});
+  cz::report();
+  cz::set_cardzones_calls({});
+  cz::detail::forget_env();
+  CK(report.find("graphics queue over 2 frames") != std::string::npos);
+  CK(report.find("mesh+pixel 0.2500 25.00 50 0.2500") != std::string::npos);
+  CK(report.find("vertex+pixel 0.2000 0.50 1 0.0000") != std::string::npos);
+  CK(report.find("compute queue over 2 frames") != std::string::npos);
+  CK(report.find("dispatch 0.5000 0.50 1 0.0000") != std::string::npos);
+}

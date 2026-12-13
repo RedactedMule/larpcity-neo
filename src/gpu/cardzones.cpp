@@ -131,11 +131,11 @@ bool times() noexcept {
     const CardzonesCalls& c = calls();
     std::optional<std::string> value;
     if (c.env != nullptr) value = c.env("LARP_CARD_TIMES");
-    v = parse_times(value) ? 1 : 0;
+    v = value == "full" ? 2 : (parse_times(value) ? 1 : 0);
     int expected = -1;
     if (!g_times.compare_exchange_strong(expected, v, kRelaxed)) v = expected;
   }
-  return v == 1;
+  return v > 0;
 }
 
 void full() noexcept { g_full.fetch_add(1, kRelaxed); }
@@ -257,6 +257,54 @@ Gaps between(usize queue, u64 late) {
   return gaps;
 }
 
+namespace {
+// Every landed interval goes into one bucket. Gaps are deliberately
+// excluded, as are the overlapping summaries of draws by last stage.
+std::string_view category(std::string_view name) {
+  if (name.starts_with(kDraws)) {
+    name.remove_prefix(kDraws.size());
+    const bool pixel = name.find(" + pixel ") != name.npos || name.find("[pixel ") != name.npos;
+    if (name.starts_with("mesh ") || name.find(" + mesh ") != name.npos || name.find("[mesh ") != name.npos)
+      return pixel ? "mesh+pixel" : "mesh";
+    if (name.starts_with("vertex ") || name.find("[vertex ") != name.npos)
+      return pixel ? "vertex+pixel" : "vertex";
+    return "other draws";
+  }
+  if (name == "draws") return "other draws";
+  if (name == "dispatches" || name.starts_with("compute ") || name.find("[compute ") != name.npos)
+    return "dispatch";
+  if (name.starts_with("layer: ")) return "layer";
+  if (name == kStart) return "list start";
+  return "other";
+}
+
+std::string queue_totals(usize queue, const Sums& sums, f64 frames, u64 rate) {
+  struct Bucket {
+    u64 ticks = 0;
+    u64 stretches = 0;
+    usize kinds = 0;
+    u64 small = 0;
+  };
+  std::map<std::string_view, Bucket> buckets;
+  const f64 scale = 1000.0 / static_cast<f64>(rate) / frames;
+  for (const auto& [name, s] : sums) {
+    auto& b = buckets[category(name)];
+    b.ticks += s.ticks;
+    b.stretches += s.stretches;
+    ++b.kinds;
+    if (static_cast<f64>(s.ticks) * scale < 0.1) b.small += s.ticks;
+  }
+  std::string result = std::format("GPU totals {} queue over {:.0f} frames (ms/frame, stretches/frame, kinds, "
+                                   "ms/frame in kinds below 0.1 ms/frame)",
+                                   queue == queues::kGraphics ? "graphics" : "compute", frames);
+  for (const auto& [key, b] : buckets) {
+    result += std::format("; {} {:.4f} {:.2f} {} {:.4f}", key, static_cast<f64>(b.ticks) * scale,
+                          static_cast<f64>(b.stretches) / frames, b.kinds, static_cast<f64>(b.small) * scale);
+  }
+  return result;
+}
+}  // namespace
+
 void report() {
   if (!times()) return;
   const CardzonesCalls& c = calls();
@@ -290,6 +338,7 @@ void report() {
     const auto ms = [rate](u64 ticks) { return static_cast<f64>(ticks) * 1e3 / static_cast<f64>(rate); };
     f64 total = -0.0;
     for (const auto& [name, s] : sums) total += ms(s.ticks);
+    if (g_times.load(kRelaxed) == 2 && c.info != nullptr) c.info(queue_totals(queue, sums, frames, rate));
     per_queue[queue] = {total / frames, sums.size()};
     const char* tag = queue == 0 ? "" : " (compute queue)";
     for (const auto& [name, s] : sums) {

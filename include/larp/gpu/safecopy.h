@@ -66,6 +66,12 @@ using Counts = std::array<std::array<std::atomic<u64>, 2>, 6>;
 // Counts a read the kernel does, `why` as above.
 void not_in_place(usize why, usize len) noexcept;
 
+// Since the line that last took them, reads of a range in the streaming
+// allocator's arena by read_arena_by: 0 reads done in place, 1 their bytes,
+// 2 reads the routine faulted in (then read as without it).
+using ArenaCounts = std::array<std::atomic<u64>, 3>;
+[[nodiscard]] ArenaCounts& arena_counts() noexcept;
+
 // While it lives, reads of title memory on this thread are a copy or fill
 // step's.
 class Step {
@@ -151,6 +157,31 @@ template <class A>
 [[nodiscard]] bool copy_known_by(A& a, const u8* src, u8* dst, usize len) {
   a.install();
   return a.copy(dst, src, len);
+}
+
+// A read of `len` bytes of title memory at `src` into `dst` (mapped writable
+// memory of ours of `len` bytes) by a reader whose sources are pieces' system
+// copies. A range that lies whole in the streaming allocator's arena is
+// copied by the routine with nothing asked (copy_known): the arena is private
+// memory of the layer's reservation, each page committed read-write or not
+// committed, with no view of the runtime's in it, so the guards and the
+// runtime's mapping are not asked; a page given back meanwhile faults at the
+// routine's one instruction, and the read is then made as without this.
+// Anything else is read as without this. `a`: on (reads in place are
+// installed), in_arena (pager::in_arena), copy_known (the routine: true if
+// done), read_title (the read as it is without this: host::read_title).
+template <class A>
+[[nodiscard]] bool read_arena_by(A& a, const u8* src, u8* dst, usize len) {
+  const usize at = reinterpret_cast<usize>(src);
+  if (len == 0 || !a.on() || !a.in_arena(at, len)) return a.read_title(src, dst, len);
+  if (a.copy_known(src, dst, len)) {
+    ArenaCounts& n = arena_counts();
+    n[0].fetch_add(1, std::memory_order_relaxed);
+    n[1].fetch_add(static_cast<u64>(len), std::memory_order_relaxed);
+    return true;
+  }
+  arena_counts()[2].fetch_add(1, std::memory_order_relaxed);
+  return a.read_title(src, dst, len);
 }
 
 // Copies `len` bytes of title memory at `src` to `dst` with the routine's one

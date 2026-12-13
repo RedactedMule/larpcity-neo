@@ -44,9 +44,17 @@ struct Source {
 
 // The switches the translation of a shader reads (`LARP_...`): part of what
 // a kept translation was made with.
-inline constexpr std::array<std::string_view, 4> kSwitches = {
+inline constexpr std::array<std::string_view, 12> kSwitches = {
+    "LARP_TABLE_BOUNDS",
+    "LARP_DXIL_LAYOUT",
+    "LARP_WIDE_SMEM",
+    "LARP_COMPACT_HALF",
+    "LARP_FAST_MINMAX",
+    "LARP_MESH_COUNTS",
+    "LARP_NATIVE_F16",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_ROOT_CBV",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 };
@@ -62,10 +70,47 @@ using by_hash::rules_for;
 void set_host_max_wave(u32 lanes) noexcept;
 // Whether lowering uses the forms for an adapter limited to 32 lanes.
 [[nodiscard]] bool host_uses_wave32() noexcept;
+// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to
+// their user-data rows (shader::kUserZero says why; Neo patch upstream/0105).
+void set_host_nvidia(bool nvidia) noexcept;
+// Whether the host GPU is NVIDIA's (set_host_nvidia; false until set).
+[[nodiscard]] bool host_nvidia() noexcept;
+
+// Optional lowering rules. Keep the requested bits distinct from hardware support
+// so even an unsupported request has its own cache identity.
+struct TranslationOptions {
+  bool fast_minmax = false;
+  bool mesh_counts = false;
+  bool native_f16 = false;
+  bool supports_f16 = false;
+  bool convert_half = false;  // NVIDIA conversion only, with f32 arithmetic.
+  bool sdk_layout = false;
+  bool table_bounds = false;
+  bool wide_smem = false;
+  bool compact_half = false;
+  bool fixed_cbv = false;  // Promote only fixed-offset table loads.
+  bool direct_words = false;  // Put fixed descriptor entries in user data.
+};
+void set_host_native_f16(bool supported) noexcept;
+[[nodiscard]] TranslationOptions translation_options();
 
 namespace detail {
 extern thread_local bool lane_pairs;
+extern thread_local std::optional<u32> table_cbv_limit;
 }
+// LARP_ROOT_CBV=1 enables up to four table views per stage. A pipeline
+// that exceeds the root budget can request a smaller, uncached variant.
+[[nodiscard]] u32 table_cbv_limit();
+template <class F>
+auto with_table_cbv_limit(u32 limit, F&& f) {
+  struct Restore {
+    std::optional<u32> before;
+    ~Restore() { detail::table_cbv_limit = before; }
+  } restore{detail::table_cbv_limit};
+  detail::table_cbv_limit = limit < resource::kTableCbvLimit ? limit : resource::kTableCbvLimit;
+  return f();
+}
+
 // Runs `f` with a console wave64 program lowered for waves of 64 that the
 // lane pairing then makes of the host's (host_uses_wave32 is false inside).
 template <class F>
@@ -95,6 +140,38 @@ inline constexpr u32 kDefaultLoopLimit = u32{1} << 20;
 // The pass bits of bitcode/opt.rs (the passes: src/shader/emit/opt.cpp, bitcode::opt has the same bits).
 inline constexpr u32 kOptDead = 1, kOptFold = 2, kOptReuse = 4, kOptFacts = 8, kOptLoads = 16, kOptFirst = 32,
                      kOptFixed = 64;
+// LARP_SHADER_OPT=fuse opts into repeated-branch fusion alongside the normal passes.
+inline constexpr u32 kOptFuse = 128;
+// LARP_SHADER_OPT=guards also shares predicates across nested selections.
+inline constexpr u32 kOptGuards = 256;
+// LARP_SHADER_OPT=sift searches smaller decision diagrams for large pixel masks.
+inline constexpr u32 kOptSift = 512;
+// Alternate private exchange slots inside a single 64-thread compute block.
+inline constexpr u32 kOptPing = 1024;
+inline constexpr u32 kOptDirectWords = 2048;
+inline constexpr u32 kOptZeroPair = 4096;
+// Unsigned maximum preserves the unshifted byte offset on overflow.
+inline constexpr u32 kOptAddress = 8192;
+inline constexpr u32 kOptLoopTables = 16384;
+inline constexpr u32 kOptDynamicSmem = 32768;
+inline constexpr u32 kOptDefer = 65536;
+inline constexpr u32 kOptPages = 131072;
+inline constexpr u32 kOptWaves = 262144;
+
+// Two overlapping 32 KiB halves allow a fixed read up to 32 KiB from any
+// aligned base in the first half. Only publish complete 64 KiB views.
+namespace constant_pages {
+inline constexpr u32 kFirst = 2, kCount = 8192, kStep = 32768, kWidth = 2 * kStep;
+inline constexpr u32 kTag = 1u << 30, kRows = kStep / 16;
+constexpr u32 count(u64 bytes) noexcept {
+  if (bytes < kWidth) return 0;
+  const u64 n = 1 + (bytes - kWidth) / kStep;
+  return n > kCount ? kCount : static_cast<u32>(n);
+}
+constexpr u32 mark(u32 units, u32 pages) noexcept {
+  return units / kRows < pages ? units | kTag : units;
+}
+}  // namespace constant_pages
 inline constexpr u32 kOptAll = kOptDead | kOptFold | kOptReuse | kOptFacts | kOptLoads | kOptFixed | kOptFirst;
 // LARP_SHADER_OPT's value; every pass when it is unset or unreadable.
 [[nodiscard]] u32 parse_shader_opt(std::optional<std::string_view> value) noexcept;
@@ -135,6 +212,7 @@ struct HostShader {
   std::vector<StaticSampler> static_samplers;
   // Root CBVs, SRVs (raw buffers) and UAVs the shader reads: root parameter indices.
   std::vector<u8> root_cbvs;
+  std::vector<resource::TableCbv> table_cbvs;
   std::vector<u8> root_srvs;
   std::vector<u8> root_uavs;
   // Heap descriptors that can be selected from root state at bind time.

@@ -28,6 +28,11 @@
 
 namespace larp::gpu::host {
 
+// The accesses the present brackets its textures with are D3D12's own: 0x8 (RENDER_TARGET) for SHADER_RESOURCE gave
+// a plane a COPY_SOURCE layout with render-target access, which the driver crashed on drawing it.
+static_assert(kAccessCopySource == static_cast<u32>(D3D12_BARRIER_ACCESS_COPY_SOURCE));
+static_assert(kAccessShaderResource == static_cast<u32>(D3D12_BARRIER_ACCESS_SHADER_RESOURCE));
+
 namespace {
 
 ShownDesc real_desc(ID3D12Resource* texture) {
@@ -68,7 +73,10 @@ std::expected<ID3D12Resource*, WinError> real_back_buffer(void* swap_chain, u32 
 }
 
 i32 real_present(void* swap_chain, u32 interval, u32 flags) {
-  return static_cast<IDXGISwapChain3*>(swap_chain)->Present(interval, flags);
+  graphics_present(true);
+  const HRESULT result = static_cast<IDXGISwapChain3*>(swap_chain)->Present(interval, flags);
+  graphics_present(false);
+  return result;
 }
 
 bool real_late() { return late(); }
@@ -146,7 +154,10 @@ void real_present_ahead(u64 flown, u64 air, i64 took_ns) {
   present_ahead_at(flown, air, static_cast<u64>(took_ns < 0 ? 0 : took_ns) / 1000, now_us());
 }
 
-void real_meter_frame(Meter& meter, void* hwnd) { meter.frame(hwnd); }
+void real_meter_frame(Meter& meter, void* hwnd) {
+  graphics_frame();
+  meter.frame(hwnd);
+}
 
 }  // namespace
 

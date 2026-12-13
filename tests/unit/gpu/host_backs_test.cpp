@@ -95,6 +95,27 @@ std::shared_ptr<sh::Shadow> copy_at(const std::shared_ptr<int>& owner, usize at)
 
 }  // namespace
 
+TEST(gpu_host_backs_padded_table_constants) {
+  const auto saved = cb::readbacks::readbacks_calls();
+  install();
+  auto* source = made();
+  {
+    ls::HostList l;
+    // A list upload of zeros, already reserved. Only the first 12 bytes
+    // may come from the raw view, even when more bytes follow it.
+    l.padding_zeros_ = ls::ScratchPlace{nullptr, 256, 0, nullptr};
+    CK(l.padded_constants(source, 48, 12, 32) == 0x100000);
+    CK(g_said == " uav copy0:48:12 copy12:256:20 t400>c1");
+    g_said.clear();
+    CK(l.padded_constants(source, 48, 12, 65536) == 0x100100);
+    CK(g_said == " tc1>400 uav copy256:48:12 copy268:256:65524 t400>c1");
+    l.card_constants_reset();
+    CK(l.padded_.empty() && !l.padding_zeros_);
+  }
+  let_go(source);
+  restore(saved);
+}
+
 TEST(gpu_host_backs_card_constants) {
   const cb::readbacks::ReadbacksCalls saved = cb::readbacks::readbacks_calls();
   install();

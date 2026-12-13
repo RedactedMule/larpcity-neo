@@ -46,6 +46,7 @@ struct HostShader {
   // Root CBVs, SRVs and UAVs the shader reads: root parameter indices, each
   // bound as b/t/u<index> in kRootCbvSpace.
   std::vector<u8> root_cbvs, root_srvs, root_uavs;
+  std::vector<shader::resource::TableCbv> table_cbvs;
   // Heap descriptors that can be selected from root state at bind time.
   std::vector<shader::resource::RootIndexedView> root_indexed_views;
   // Table descriptors (root parameter, dword in the table) whose buffer the
@@ -63,6 +64,12 @@ struct HostShader {
   // The table entries (root parameter, entry) whose dword the program takes
   // as a view's heap slot alone; kEveryEntry: any entry of the table.
   std::vector<std::pair<u8, u32>> slot_views;
+
+  [[nodiscard]] bool direct_words() const noexcept {
+    return std::ranges::any_of(user_data, [](const UserData& u) {
+      return static_cast<u32>(u.root) == shader::resource::kUserTableWord;
+    });
+  }
 
   // Size of the user-data buffer the shader declares, in dwords (a multiple
   // of 4; 0 when it reads none). Root constants must cover it.

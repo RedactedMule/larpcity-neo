@@ -18,6 +18,8 @@
 // The list's making is host_lists.h's (Host::new_list, gpu-host-15a): such a list owns `list` and `list7`.
 #pragma once
 
+#include "larp/gpu/async_lane.h"
+
 #include <array>
 #include <atomic>
 #include <expected>
@@ -41,6 +43,7 @@
 #include "larp/gpu/host_buffers.h"
 #include "larp/gpu/host_defer.h"
 #include "larp/gpu/host_scratch.h"
+#include "larp/gpu/query_record.h"
 #include "larp/gpu/list.h"
 #include "larp/gpu/resource.h"
 
@@ -126,8 +129,9 @@ struct ScratchPlace {
 struct HostList {
   // The host command list and the same as ID3D12GraphicsCommandList7: references the list holds where
   // owns_list (Host::new_list, host_lists.h), released first at its end (the Rust's field order); else borrowed.
-  ID3D12GraphicsCommandList* list = nullptr;
-  ID3D12GraphicsCommandList7* list7 = nullptr;
+  mutable ID3D12GraphicsCommandList* list = nullptr;
+  mutable ID3D12GraphicsCommandList7* list7 = nullptr;
+  mutable std::shared_ptr<async_lane::Recording> recording;
 
   bool owns_list = false;
 
@@ -288,6 +292,8 @@ struct HostList {
                                                                                u64 address, u64 len) const;
   // Clear's part: the card constants buffer free (HostListCalls::card_constants_reset's real one).
   void card_constants_reset() const;
+  // A table root view of len bytes, copying only the available prefix.
+  [[nodiscard]] std::optional<u64> padded_constants(ID3D12Resource* source, u64 offset, u64 available, u64 len) const;
   // Copies `len` bytes of title memory at `src` into the list's upload memory at `dst` when it is submitted (or at
   // its close where fillclose holds the fill).
   void defer_fill(u8* dst, const u8* src, usize len, StepFrom from) const;
@@ -346,6 +352,9 @@ struct HostList {
   // The card constants (gpu-host-9b2): declared before the Deferred, so let go after it, as the Rust's fields.
   mutable std::mutex card_constants_mu;
   mutable host::CardConstants card_constants_;
+  // Separate destinations because card_constants_ can itself be the source.
+  mutable std::vector<std::unique_ptr<host::CardConstants>> padded_;
+  mutable std::optional<ScratchPlace> padding_zeros_;
   // Held while the Deferred (9b) is cleared or run at the close (HostListCalls deferred_clear/deferred_at_close are
   // called under it), and while held_lately is emptied.
   mutable std::mutex deferred_mu;
@@ -391,6 +400,7 @@ struct HostList {
   // Counts the list in ALIVE[0] while it lives, in LISTS[3] until its first reset.
   mutable host::Counted alive;
   mutable cardzones::OnList zones;  // cardzones.rs's marks of the list and their timestamps
+  mutable query::OnList queries;  // query.rs's occlusion queries of the list (query_record.h)
   // The indirect-work budget: a shader-writable word and the clamp's notes after it, in memory the CPU maps (a
   // reference held, the mapping), asked once; its copy in the card's own memory where the list can zero it
   // (null: none), asked once; the device-local scratch for clamped indirect arguments and its bytes.

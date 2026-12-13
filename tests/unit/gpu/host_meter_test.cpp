@@ -28,6 +28,7 @@ std::vector<std::string> g_lines;
 std::vector<std::optional<f64>> g_clock;  // answered from the front
 int g_reads = 0;
 std::vector<std::vector<char16_t>> g_captions;
+std::vector<std::pair<ho::Side, f64>> g_sides;
 
 ho::MeterCalls stand_ins() {
   ho::MeterCalls c;
@@ -36,7 +37,7 @@ ho::MeterCalls stand_ins() {
   c.plot = [](std::string_view, f64) {};
   c.load = [](ho::Gauge w) { return g_gauges[static_cast<usize>(w)]; };
   c.take = [](ho::Gauge w) { return std::exchange(g_gauges[static_cast<usize>(w)], u64{0}); };
-  c.side = [](ho::Side, f64) {};
+  c.side = [](ho::Side w, f64 frames) { g_sides.emplace_back(w, frames); };
   c.card_clock_line = [](f64, f64) -> std::optional<f64> {
     if (g_clock.empty()) return std::nullopt;
     const std::optional<f64> v = g_clock.front();
@@ -65,6 +66,7 @@ void reset() {
   g_clock.clear();
   g_reads = 0;
   g_captions.clear();
+  g_sides.clear();
 }
 
 bool ends_with(std::string_view s, std::string_view tail) {
@@ -164,5 +166,38 @@ TEST(gpu_host_meter_caption_read_once) {
     CK(c.size() == want.size() + 1 && c.back() == 0);
     CK(std::u16string(c.begin(), c.end() - (c.empty() ? 0 : 1)) == want);
   }
+  ho::set_meter_calls(saved);
+}
+
+TEST(gpu_host_meter_release_patches_0207_0208) {
+  const ho::MeterCalls saved = ho::meter_calls();
+  ho::set_meter_calls(stand_ins());
+  reset();
+  ho::Meter meter = ho::Meter::make();
+  const auto count = [](ho::Side w) {
+    usize n = 0;
+    for (const auto& [s, f] : g_sides) n += s == w ? 1 : 0;
+    return n;
+  };
+  // A second of 10 frames and 4,990 draws (499 a frame): not play; then 5,000 (500 a frame): play, of 10 frames.
+  g_gauges[static_cast<usize>(ho::Gauge::Drawn)] = 4990;
+  second(meter, false);
+  CK(count(ho::Side::PipelineNonGameplayWindow) == 1 && count(ho::Side::PipelineGameplayFrames) == 0);
+  g_gauges[static_cast<usize>(ho::Gauge::Drawn)] = 4990 + 5000;
+  second(meter, false);
+  CK(count(ho::Side::PipelineGameplayFrames) == 1);
+  for (const auto& [s, f] : g_sides)
+    if (s == ho::Side::PipelineGameplayFrames) CK(f == 10.0);
+  // The report's lines: the record priority line after reflex's, before cardzones'.
+  CK(count(ho::Side::RecordPriorityLine) == 0);
+  second(meter, true);
+  CK(count(ho::Side::RecordPriorityLine) == 1);
+  usize reflex = 0, priority = 0, zones = 0;
+  for (usize i = 0; i < g_sides.size(); ++i) {
+    if (g_sides[i].first == ho::Side::ReflexLine) reflex = i;
+    if (g_sides[i].first == ho::Side::RecordPriorityLine) priority = i;
+    if (g_sides[i].first == ho::Side::CardzonesReport) zones = i;
+  }
+  CK(reflex < priority && priority < zones);
   ho::set_meter_calls(saved);
 }

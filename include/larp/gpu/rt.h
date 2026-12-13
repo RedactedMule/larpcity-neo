@@ -259,7 +259,7 @@ template <class T>
 [[nodiscard]] std::optional<std::array<u64, 3>> prebuild(u64 inputs, u64 stream);
 
 // Fills bvh's BvhCalls::rt_prebuild (the rest of the table as it was), then install_memory(), install_map(),
-// install_show() and install_jobs().
+// install_show(), install_jobs() and install_record().
 void install() noexcept;
 
 }  // namespace larp::gpu::rt

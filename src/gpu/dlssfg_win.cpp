@@ -19,6 +19,8 @@
 #include "larp/gpu/host_device.h"
 #include "larp/gpu/host_list.h"
 #include "larp/gpu/host_present.h"
+#include "larp/gpu/hudless.h"
+#include "larp/gpu/barriers.h"
 #include "larp/gpu/host_report.h"
 #include "larp/gpu/hostmem.h"
 #include "larp/gpu/list.h"
@@ -28,6 +30,7 @@
 #include "larp/gpu/queues.h"
 #include "larp/gpu/residency.h"
 #include "larp/gpu/resource.h"
+#include "larp/gpu/slfg.h"
 
 namespace larp::gpu::dlssfg {
 
@@ -251,7 +254,10 @@ void add_presenting_calls(DlssfgCalls& c) {
   c.overlay_shown = [] { return overlay::shown(); };
   c.overlay_record = real_overlay_record;
   c.present = [](void* swap_chain, u32 flags) -> i32 {
-    return static_cast<i32>(static_cast<IDXGISwapChain3*>(swap_chain)->Present(0, flags));
+    host::graphics_present(true);
+    const HRESULT result = static_cast<IDXGISwapChain3*>(swap_chain)->Present(0, flags);
+    host::graphics_present(false);
+    return static_cast<i32>(result);
   };
   c.presented = [](i32 result) { host::presented(result); };
   c.now = [] { return std::chrono::steady_clock::now(); };
@@ -271,6 +277,24 @@ void add_pacer_calls(DlssfgCalls& c) {
   };
   c.frame_thread = [] { host::frame_thread(); };
   c.has_host = [] { return host::host() != nullptr; };
+}
+
+void add_present_calls(DlssfgCalls& c) {
+  c.hudless_presented = [](ID3D12Resource* shown) { return hudless::presented(shown); };
+  c.bracket = [](const resource::HostTexture& texture, u32 access) { return barriers::bracket(texture, access); };
+  c.record_textures = [](ID3D12GraphicsCommandList* list, std::span<const barriers::Texture> textures) {
+    barriers::record_textures(list, textures);
+  };
+  c.barriers = [](ID3D12GraphicsCommandList* list, std::span<const Transition> b) {
+    std::vector<D3D12_RESOURCE_BARRIER> all;
+    all.reserve(b.size());
+    for (const Transition& t : b) {
+      all.push_back(host::transition(
+          host::Transition{t.resource, static_cast<u32>(t.before), static_cast<u32>(t.after)}));
+    }
+    list->ResourceBarrier(static_cast<UINT>(all.size()), all.data());
+  };
+  c.frames_generated = [] { host::frames_generated(); };
 }
 
 }  // namespace
@@ -307,7 +331,10 @@ DlssfgCalls real_dlssfg_calls() noexcept {
   };
   add_presenting_calls(c);
   add_pacer_calls(c);
-  // slfg_status and slfg_live (slfg.rs not ported), i18n and log: their fallbacks (none, the key, core log).
+  add_present_calls(c);
+  c.slfg_status = [] { return slfg::status(); };
+  c.slfg_live = [] { return slfg::live(); };
+  // i18n and log: their fallbacks (the key, core log).
   return c;
 }
 

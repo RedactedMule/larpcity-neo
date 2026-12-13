@@ -11,6 +11,7 @@
 
 #include "larp/gpu/host.h"
 #include "larp/gpu/host_report.h"
+#include "larp/gpu/pipeline.h"
 
 #include <windows.h>
 
@@ -23,8 +24,11 @@ i64 real_now_ns() {
       .count();
 }
 
-void real_side(Side which, f64) {
+void real_side(Side which, f64 frames) {
   if (which == Side::PresentsAheadLine) presents_ahead_line();
+  // upstream-open/0208: a second of play's frames (a u32 count the meter passes as f64), or one that was not.
+  if (which == Side::PipelineGameplayFrames) pipeline::note_gameplay_frames(static_cast<u64>(frames));
+  if (which == Side::PipelineNonGameplayWindow) pipeline::note_non_gameplay_window();
 }
 
 void real_log(Level level, std::string_view text) { log_text(level, "larp_gpu::host", text); }

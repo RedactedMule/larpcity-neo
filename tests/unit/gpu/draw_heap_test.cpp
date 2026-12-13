@@ -6,7 +6,9 @@
 // cover, an unwatched copy at most once a frame. Through the templates with
 // a stand-in of what they ask. The refdiff mode gpu-draw-heap runs them
 // against the Rust's lines.
+#include <algorithm>
 #include <array>
+#include <random>
 #include <memory>
 #include <optional>
 #include <set>
@@ -164,4 +166,55 @@ TEST(draw_heap_heap_buffers) {
     CK(p.passes == 3u && p.views == 4u && p.slots.size() == 4u && p.spans.size() == 2u);
     dr::heap_picks().erase(Fake::host_key(f.host_heap));
   }
+}
+
+TEST(draw_heap_changed_slots_match_full_scan) {
+  using Range = std::pair<u64, u64>;
+  dr::Picks picks;
+  std::map<u32, Range> expected;
+  constexpr u64 page = dr::Picks::kPage;
+  const auto put = [&](u32 slot, Range range) {
+    (void)picks.take(slot);
+    picks.put(slot, dr::Picked{{}, range, {}});
+    expected[slot] = range;
+  };
+  const auto verify = [&](std::vector<Range> changes) {
+    dr::joined(changes);
+    std::vector<u32> want{9999}, got{9999};
+    for (const auto& [slot, watch] : expected)
+      if (dr::meets(changes, watch)) want.push_back(slot);
+    picks.changed_slots(changes, got);
+    std::ranges::sort(want);
+    std::ranges::sort(got);
+    CK(want == got);
+  };
+  put(1, {page - 1, 6 * page});
+  put(2, {page, page + 1});
+  put(3, {page, page + 1});
+  put(4, {~u64{0} - 1, ~u64{0}});
+  put(5, {0, 1});
+  verify({});
+  verify({{0, page}, {6 * page, 7 * page}});
+  verify({{5 * page, 5 * page + 1}});
+  verify({{~u64{0} - 1, ~u64{0}}});
+  put(2, {page - 1, 6 * page});
+  verify({{page, page + 1}});
+  std::mt19937_64 rng(8675309);
+  const auto interval = [&]() -> Range {
+    const u64 start = rng() % (96 * page);
+    return {start, start + rng() % (3 * page)};
+  };
+  for (u32 i = 0; i < 4096; ++i) {
+    const u32 slot = static_cast<u32>(rng() % 512);
+    if (i % 5 == 0) {
+      (void)picks.take(slot);
+      expected.erase(slot);
+    } else {
+      put(slot, i % 3 == 0 ? Range{12, 25} : interval());
+    }
+    if (i % 8 == 0) verify({interval(), interval(), {17, 18}, interval()});
+  }
+  verify({{0, ~u64{0}}});
+  for (const auto& item : expected) (void)picks.take(item.first);
+  CK(picks.pages.empty() && picks.by_watch.empty() && picks.slots.empty());
 }

@@ -1,4 +1,5 @@
-// refdiff gpu-slfg-init <n>: slfg.rs part 1 (slfg.cpp: the backend's choice, the folder and its files, the load and
+// refdiff gpu-slfg-init <n> and gpu-slfg-present <n> (the second at the end of the file).
+// gpu-slfg-init: slfg.rs part 1 (slfg.cpp: the backend's choice, the folder and its files, the load and
 // slInit with the adapter checks, the device hand-over and its proxies, frame tokens and Reflex) against the Rust's
 // (rd13's own crate: slfg.rs 47-64, 73-588, 640-812 and slfg/abi.rs verbatim but for the stand-ins, the same driver).
 // The SlfgCalls entries here are the Rust's stand-ins: the environment, the executable's folder, the file system's
@@ -15,6 +16,8 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <bit>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <map>
@@ -429,12 +432,15 @@ i32 x_get_native_interface(void* proxy, void** native) {
   return 0;
 }
 
+i32 x_dlssg_set_options(const abi::ViewportHandle* viewport, const abi::DlssgOptions* o);
+i32 x_dlssg_get_state(const abi::ViewportHandle* viewport, abi::DlssgState* s, const abi::DlssgOptions* o);
 i32 x_reflex_set_options(const abi::ReflexOptions* o);
 i32 x_reflex_sleep(const abi::FrameToken* token);
 i32 x_pcl_set_marker(u32 kind, const abi::FrameToken* token);
 
 void* feature_function(std::string_view name) {
-  if (name == "slDLSSGSetOptions" || name == "slDLSSGGetState") return reinterpret_cast<void*>(&x_never);
+  if (name == "slDLSSGSetOptions") return reinterpret_cast<void*>(&x_dlssg_set_options);
+  if (name == "slDLSSGGetState") return reinterpret_cast<void*>(&x_dlssg_get_state);
   if (name == "slReflexSetOptions") return reinterpret_cast<void*>(&x_reflex_set_options);
   if (name == "slReflexSleep") return reinterpret_cast<void*>(&x_reflex_sleep);
   if (name == "slPCLSetMarker") return reinterpret_cast<void*>(&x_pcl_set_marker);
@@ -515,6 +521,12 @@ i32 x_pcl_set_marker(u32 kind, const abi::FrameToken* token) {
   return answer();
 }
 
+i32 x_set_constants(const abi::Constants* c, const abi::FrameToken* token, const abi::ViewportHandle* viewport);
+i32 x_set_tag_for_frame(const abi::FrameToken* token, const abi::ViewportHandle* viewport, const abi::ResourceTag* tags,
+                        u32 n, void* list);
+i32 x_dlssg_set_options(const abi::ViewportHandle* viewport, const abi::DlssgOptions* o);
+i32 x_dlssg_get_state(const abi::ViewportHandle* viewport, abi::DlssgState* s, const abi::DlssgOptions* o);
+
 constexpr std::array<std::string_view, 11> kExports{
     "slInit",           "slIsFeatureSupported", "slSetTagForFrame",     "slGetFeatureRequirements",
     "slGetFeatureVersion", "slUpgradeInterface", "slSetConstants",      "slGetNativeInterface",
@@ -530,7 +542,8 @@ void* export_of(std::string_view name) {
   if (name == "slGetFeatureFunction") return reinterpret_cast<void*>(&x_get_feature_function);
   if (name == "slGetNewFrameToken") return reinterpret_cast<void*>(&x_get_new_frame_token);
   if (name == "slSetD3DDevice") return reinterpret_cast<void*>(&x_set_d3d_device);
-  if (name == "slSetTagForFrame" || name == "slSetConstants") return reinterpret_cast<void*>(&x_never);
+  if (name == "slSetTagForFrame") return reinterpret_cast<void*>(&x_set_tag_for_frame);
+  if (name == "slSetConstants") return reinterpret_cast<void*>(&x_set_constants);
   return nullptr;
 }
 
@@ -880,6 +893,377 @@ int gpu_slfg_init_run(int argc, char** argv) {
   for (u64 k = 0; k < n; ++k) {
     if (k > 0) g_said.clear();
     one_case();
+    out = std::format("c{}:{}\n", k, g_said);
+    std::fwrite(out.data(), 1, out.size(), stdout);
+  }
+  sl::detail::reset_for_tests();
+  sl::set_slfg_calls(before);
+  return 0;
+}
+
+// gpu-slfg-present <n>: slfg.rs part 2 (before_present with its tags and constants, DLSS-G switched and stepped
+// down, after_present, resizing, shown_per_frame, status, line) against the Rust's (slfg.rs 814-1123 verbatim as
+// well, the same stand-ins; dlssfg's asked_count and for_streamline and mfg's four as stand-ins saying what they
+// answer; once! sites forgotten with the world). One world at a time (" Z", one case in 12): the present's state
+// dropped and the statics forgotten, a world where Streamline loads (" w..."), init, device_made, swap_chain_factory
+// and swap_chain_made; then 1-6 steps (driver_slfg_present.rs lists them) and live/ready/reflex_ready.
+namespace {
+
+constexpr std::array<u32, 12> kFailPresent{0, 0, 0, 0, kToken, 17, 18, 19, 19, 20, kFunc, kUpgrade};
+constexpr u32 kSetConst = 17, kTag = 18, kSetOpt = 19, kGetState = 20;
+constexpr std::array<std::string_view, 3> kBackendsP{"sl", " SL ", "streamline"};
+constexpr std::array<V, 4> kBuffersP{std::nullopt, "3", "8", "x"};
+
+void world_present() {
+  const usize b = r(3);
+  const usize u = r(4);
+  for (auto& e : g_env) e.reset();
+  g_env[0] = os(kBackendsP[b]);
+  g_env[1] = os_opt(kBuffersP[u]);
+  g_env[2] = std::string("C:\\sl");
+  g_env[4] = std::string("0");
+  g_exe = std::nullopt;
+  g_model.reset();
+  g_files.clear();
+  for (const char* f : {"sl.interposer.dll", "sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"}) {
+    g_files.insert(std::string("C:\\sl\\") + f);
+  }
+  g_dirs.clear();
+  const usize f = r(12);
+  g_fail = kFailPresent[f];
+  const usize o = r(3);
+  g_odds = kOddsSet[o];
+  g_missing = 0;
+  g_cards = {Card{false, 0, 0, true}};
+  g_f1 = true;
+  g_e1 = true;
+  g_first = Card{false, 0, 0, true};
+  g_dev_luid = kLuids[0];
+  said(" w{},{},{},{}", b, u, kFailPresent[f], kOddsSet[o]);
+}
+
+// Floats as bits: 0, -0, 0.5, 1, NaN, inf, 0.1, 1000, -2.5, 1e-5, 3e16, 0.0001.
+constexpr std::array<u32, 12> kFloats{0x0000'0000, 0x8000'0000, 0x3f00'0000, 0x3f80'0000, 0x7fc0'0000, 0x7f80'0000,
+                                      0x3dcc'cccd, 0x447a'0000, 0xc020'0000, 0x3727'c5ac, 0x5a55'3f75, 0x38d1'b717};
+f32 fl() { return std::bit_cast<f32>(kFloats[r(12)]); }
+
+constexpr std::array<u32, 7> kAsked{0, 1, 1, 2, 3, 5, 7};
+constexpr std::array<std::array<u32, 2>, 3> kRenders{{{1920, 1080}, {1280, 720}, {0, 0}}};
+u64 g_keeps = 0;
+
+abi::Constants constants_of(bool reset) {
+  said(" ct{}", reset ? 1 : 0);
+  abi::Constants c{};
+  c.base = abi::BaseStructure::make(abi::kConstants, 2);
+  c.camera_view_to_clip[0][0] = fl();
+  c.clip_to_prev_clip[3][2] = fl();
+  const f32 j0 = fl();
+  const f32 j1 = fl();
+  c.jitter_offset = {j0, j1};
+  const f32 m0 = fl();
+  const f32 m1 = fl();
+  c.mvec_scale = {m0, m1};
+  c.camera_near = fl();
+  c.camera_far = fl();
+  c.camera_fov = fl();
+  c.depth_inverted = static_cast<u8>(r(2));
+  c.reset = reset ? 1 : 0;
+  return c;
+}
+
+std::optional<sl::Frame> sb_for_streamline(bool enabled) {
+  said(" fo{}", enabled ? 1 : 0);
+  if (r(5) == 0) {
+    said("=-");
+    return std::nullopt;
+  }
+  const usize ri = r(3);
+  const bool half = r(3) == 0;
+  const std::array<u32, 2> render = kRenders[ri];
+  const std::array<u32, 2> vectors_size = half ? std::array<u32, 2>{render[0] / 2, render[1] / 2} : render;
+  const u64 k = g_keeps++;
+  const usize d = 0x900 + r(4);
+  const usize v = 0x910 + r(4);
+  const bool camera = r(2) == 1;
+  said("={},{},{},{},{},{}", d, v, ri, half ? 1 : 0, k, camera ? 1 : 0);
+  sl::Frame f;
+  f.depth = reinterpret_cast<void*>(d << 4);
+  f.vectors = reinterpret_cast<void*>(v << 4);
+  f.render = render;
+  f.vectors_size = vectors_size;
+  f.constants = [](bool reset) { return constants_of(reset); };
+  f.has_camera = camera;
+  f.keep = std::shared_ptr<void>(reinterpret_cast<void*>(static_cast<usize>(k) + 1),
+                                 [k](void*) { said(" kd{}", k); });
+  return f;
+}
+
+u64 bits_fnv(const std::vector<f32>& v) {
+  u64 h = 0xcbf2'9ce4'8422'2325ull;
+  for (const f32 x : v) {
+    const u32 b = std::bit_cast<u32>(x);
+    for (int i = 0; i < 4; ++i) {
+      h ^= (b >> (8 * i)) & 0xFF;
+      h *= 0x100'0000'01b3ull;
+    }
+  }
+  return h;
+}
+
+std::string vp_text(const abi::ViewportHandle* v) { return std::format("{}:{}", base_text(v->base), v->value); }
+
+i32 x_set_constants(const abi::Constants* cp, const abi::FrameToken* token, const abi::ViewportHandle* viewport) {
+  const abi::Constants& c = *cp;
+  std::vector<f32> all;
+  for (const auto* m : {&c.camera_view_to_clip, &c.clip_to_camera_view, &c.clip_to_lens_clip, &c.clip_to_prev_clip,
+                        &c.prev_clip_to_clip}) {
+    for (const auto& row : *m) all.insert(all.end(), row.begin(), row.end());
+  }
+  const auto add = [&](const auto& a) { all.insert(all.end(), a.begin(), a.end()); };
+  add(c.jitter_offset);
+  add(c.mvec_scale);
+  add(c.camera_pinhole_offset);
+  add(c.camera_pos);
+  add(c.camera_up);
+  add(c.camera_right);
+  add(c.camera_fwd);
+  for (const f32 x : {c.camera_near, c.camera_far, c.camera_fov, c.camera_aspect_ratio, c.motion_vectors_invalid_value,
+                      c.min_relative_linear_depth_object_separation}) {
+    all.push_back(x);
+  }
+  said(" sc{:x},{},{},{:016x},{}{}{}{}{}{}{}", reinterpret_cast<usize>(token), vp_text(viewport), base_text(c.base),
+       bits_fnv(all), c.depth_inverted, c.camera_motion_included, c.motion_vectors_3d, c.reset,
+       c.orthographic_projection, c.motion_vectors_dilated, c.motion_vectors_jittered);
+  const i32 k = fails(kSetConst) ? code() : 0;
+  said("={}", k);
+  return k;
+}
+
+i32 x_set_tag_for_frame(const abi::FrameToken* token, const abi::ViewportHandle* viewport, const abi::ResourceTag* tags,
+                        u32 n, void* list) {
+  said(" st{:x},{},{},{}", reinterpret_cast<usize>(token), vp_text(viewport), n, list == nullptr ? 1 : 0);
+  for (u32 i = 0; i < n; ++i) {
+    const abi::ResourceTag& t = tags[i];
+    const abi::Extent& e = t.extent;
+    said(":{},{},{},{},{},{},{},", base_text(t.base), t.kind, t.lifecycle, e.top, e.left, e.width, e.height);
+    if (t.resource == nullptr) {
+      said("-");
+    } else {
+      const abi::Resource& q = *t.resource;
+      said("{},{},{},{},{}{}{},{},{},{},{},{},{},{},{},{}", base_text(q.base), q.kind, id(q.native), q.state,
+           q.memory == nullptr ? 1 : 0, q.view == nullptr ? 1 : 0, q.width, q.height, q.native_format, q.mip_levels,
+           q.array_layers, q.gpu_virtual_address, q.flags, q.usage, q.internal_flags, q.reserved);
+    }
+  }
+  const i32 k = fails(kTag) ? code() : 0;
+  said("={}", k);
+  return k;
+}
+
+i32 x_dlssg_set_options(const abi::ViewportHandle* viewport, const abi::DlssgOptions* op) {
+  const abi::DlssgOptions& o = *op;
+  said(" so{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:08x}", vp_text(viewport), base_text(o.base),
+       o.mode, o.num_frames_to_generate, o.flags, o.dynamic_res_width, o.dynamic_res_height, o.num_back_buffers,
+       o.mvec_depth_width, o.mvec_depth_height, o.color_width, o.color_height, o.color_buffer_format,
+       o.mvec_buffer_format, o.depth_buffer_format, o.hud_less_buffer_format, o.ui_buffer_format,
+       o.on_error_callback != nullptr ? 1 : 0, o.reserved15,
+       o.queue_parallelism_mode * 10 + static_cast<u32>(o.enable_user_interface_recomposition),
+       std::bit_cast<u32>(o.dynamic_target_frame_rate));
+  if (o.on_error_callback != nullptr) {
+    const bool call = r(10) == 0;
+    if (call) {
+      const u32 k = r(3);
+      constexpr std::array<u32, 3> kErrors{0x887A'0005, 0x8007'000E, 0};
+      const i32 e = static_cast<i32>(kErrors[k]);
+      said(" pe{}", k);
+      o.on_error_callback(k == 2 ? nullptr : &e);
+    }
+  }
+  i32 k = 0;
+  if (g_fail == kSetOpt) {
+    switch (r(3)) {
+      case 0: k = code(); break;
+      case 1: k = 39; break;
+      default: k = 0; break;
+    }
+  } else if (r(12) == 0) {
+    k = code();
+  }
+  said("={}", k);
+  return k;
+}
+
+constexpr std::array<u32, 8> kStatuses{0, 0, 0, 1, 2, 4, 8, 16};
+
+i32 x_dlssg_get_state(const abi::ViewportHandle* viewport, abi::DlssgState* s, const abi::DlssgOptions* o) {
+  said(" gs{},{},", vp_text(viewport), base_text(s->base));
+  if (o == nullptr) {
+    said("-");
+  } else {
+    said("{},{},{},{},{},{}", base_text(o->base), o->mode, o->num_frames_to_generate, o->num_back_buffers,
+         o->color_width, o->color_height);
+  }
+  if (fails(kGetState)) {
+    const i32 k = code();
+    said("={}", k);
+    return k;
+  }
+  const u32 most = r(7);
+  const u32 shown = r(6);
+  const u32 status = kStatuses[r(8)];
+  s->num_frames_to_generate_max = most;
+  s->num_frames_actually_presented = shown;
+  s->status = status;
+  said("={},{},{}", most, shown, status);
+  return 0;
+}
+
+sl::SlfgCalls stand_ins_present() {
+  sl::SlfgCalls c = stand_ins();
+  c.asked_count = []() -> u32 {
+    const u32 a = kAsked[r(7)];
+    said(" ac{}", a);
+    return a;
+  };
+  c.for_streamline = &sb_for_streamline;
+  c.try_unlock_loaded_providers = [] { said(" tu"); };
+  c.effective_max_generated = [](u32 native_most) -> u32 {
+    const usize k = r(9);
+    const std::array<u32, 9> m{native_most, native_most, 1, 2, 3, 4, 5, 6, 0};
+    said(" em{}={}", native_most, m[k]);
+    return m[k];
+  };
+  c.gate_patched = []() -> bool {
+    const bool g = r(2) == 0;
+    said(" gt{}", g ? 1 : 0);
+    return g;
+  };
+  c.status_note = []() -> std::optional<std::string> {
+    const bool n = r(3) == 0;
+    said(" sn{}", n ? 1 : 0);
+    if (!n) return std::nullopt;
+    return std::string("MFG: a note.");
+  };
+  return c;
+}
+
+u64 g_frame_no = 0;
+constexpr std::array<std::array<u32, 2>, 4> kSizesP{{{1920, 1080}, {1280, 720}, {0, 0}, {3840, 2160}}};
+const std::array<f64, 7> kFramesF{0.0, 1.0, 60.0, 59.94, std::nan(""), -1.0, 1e300};
+
+void world_p() {
+  said(" Z");
+  sl::detail::reset_for_tests();
+  world_present();
+  said(" in");
+  sl::init();
+  void* d = alloc();
+  said(" dm{}", id(d));
+  void* q = sl::device_made(static_cast<ID3D12Device*>(d));
+  if (q != nullptr) {
+    said("=q{}", id(q));
+    sb_release(q);
+  } else {
+    said("=-");
+  }
+  sb_release(d);
+  void* f = alloc();
+  said(" sf{}", id(f));
+  const auto got = sl::swap_chain_factory(f);
+  if (got) {
+    said("=f{}q{}", id(got->first), id(got->second));
+    sb_release(got->first);
+    sb_release(got->second);
+  } else {
+    said("=-");
+  }
+  sb_release(f);
+  const bool ok = r(8) != 0;
+  said(" sm{}", ok ? 1 : 0);
+  sl::swap_chain_made(ok, nullptr);
+}
+
+void step_p() {
+  const u32 k = r(16);
+  switch (k) {
+    case 6:
+      said(" ap");
+      sl::after_present();
+      break;
+    case 7:
+      said(" rz");
+      sl::resizing();
+      break;
+    case 8: {
+      said(" sp");
+      const u32 n = sl::shown_per_frame();
+      said("={}", n);
+      break;
+    }
+    case 9: {
+      said(" st");
+      const auto t = sl::status();
+      said("={}", t ? *t : std::string("-"));
+      break;
+    }
+    case 10: {
+      const usize i = r(7);
+      said(" ln{}", i);
+      sl::line(kFramesF[i]);
+      break;
+    }
+    case 11: {
+      const u64 f = g_frame_no;
+      said(" rl{}", f);
+      const i32 c = sl::reflex_sleep(f);
+      said("={}", c);
+      break;
+    }
+    case 12: {
+      const bool ok = r(2) == 0;
+      said(" sm{}", ok ? 1 : 0);
+      sl::swap_chain_made(ok, nullptr);
+      break;
+    }
+    case 13: {
+      const u32 kind = r(4);
+      const usize m = r(9);
+      said(" lm{},{}", kind, m);
+      sl::detail::log_message(kind, m == 8 ? nullptr : kMessages[m]);
+      break;
+    }
+    default: {
+      const bool zero = r(10) == 0;
+      const u64 frame = zero ? 0 : ++g_frame_no;
+      const usize si = r(4);
+      said(" bp{},{}", frame, si);
+      sl::before_present(frame, kSizesP[si]);
+      break;
+    }
+  }
+}
+
+void one_case_p() {
+  if (r(12) == 0) world_p();
+  const u32 n = 1 + r(6);
+  for (u32 i = 0; i < n; ++i) step_p();
+  said(" |{}{}{}", sl::live() ? 1 : 0, sl::ready() ? 1 : 0, sl::reflex_ready() ? 1 : 0);
+}
+
+}  // namespace
+
+int gpu_slfg_present_run(int argc, char** argv) {
+  if (argc < 3 || std::strcmp(argv[1], "gpu-slfg-present") != 0) return -1;
+  const u64 n = std::strtoull(argv[2], nullptr, 10);
+  const sl::SlfgCalls before = sl::slfg_calls();
+  sl::set_slfg_calls(stand_ins_present());
+  g_mix.s = 0x51f6'0002;
+  g_said.clear();
+  world_p();
+  std::string out;
+  for (u64 k = 0; k < n; ++k) {
+    if (k > 0) g_said.clear();
+    one_case_p();
     out = std::format("c{}:{}\n", k, g_said);
     std::fwrite(out.data(), 1, out.size(), stdout);
   }

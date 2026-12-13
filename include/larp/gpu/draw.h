@@ -419,7 +419,17 @@ struct Counts {
   bool operator==(const Counts&) const = default;
 };
 
+// The allocation behind an Own::Place word. Retain the actual allocation
+// across table reuse, including list uploads filled only at submission.
+// An in-heap word supplies the buffer and offset itself.
+struct TableConstants {
+  HostRef buffer;
+  u64 offset = 0;
+  u32 size = 0;
+};
+
 struct Built {
+  std::map<u32, TableConstants> constants;
   bool made = false;
   u64 part = 0;
   u64 list = 0;
@@ -507,6 +517,7 @@ struct Entry {
   bool owed = false;
   Lasts lasts = Lasts::Counts;
   Own own = Own::None;
+  TableConstants constants{};
 };
 
 // Where a table's list is: in the root slot, or the state's for persistent
@@ -669,7 +680,27 @@ struct Picks {
   u64 ended = 0;
   std::unordered_map<u32, Picked> slots;
   std::set<std::pair<u32, u32>> by_entry;
-  std::unordered_map<std::pair<u64, u64>, std::set<u32>, PairHash> by_watch;
+  // One entry per distinct interval. The common one-slot case needs
+  // no tree. Extra slots remain ordered and unique when many views alias.
+  struct Watch {
+    std::pair<u64, u64> range;
+    u32 first;
+    std::unique_ptr<std::set<u32>> extra;
+    void append(std::vector<u32>& out) const {
+      out.push_back(first);
+      if (extra) out.insert(out.end(), extra->begin(), extra->end());
+    }
+  };
+  struct Bucket {
+    u64 end = 0;
+    std::vector<Watch> watches;
+  };
+  // Group by start address. A watch spanning multiple pages is stored
+  // once. The high-water end may overestimate, never underestimate.
+  static constexpr u64 kPage = u64{1} << 21;
+  std::map<u64, Bucket> pages;
+  std::unordered_map<std::pair<u64, u64>, usize, PairHash> by_watch;
+  void changed_slots(std::span<const std::pair<u64, u64>> changes, std::vector<u32>& out) const;
   std::unordered_map<usize, Span> spans;
   u32 views = 0;
 

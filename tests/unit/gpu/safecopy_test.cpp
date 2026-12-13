@@ -113,3 +113,54 @@ TEST(safecopy_read_ways) {
   CK(!sc::read(&here, one, 1) && counted(2) == changing + 1);
   sc::set_safecopy_hooks(before);
 }
+
+// Reads of pieces' system copies in the streaming allocator's arena are copied in place (counted); outside it, off,
+// empty, or on a fault, the read is the one made without this (h38).
+namespace {
+struct ArenaAsk {
+  bool is_on = true, inside = true, copies = true, title = true;
+  int copied = 0, kernel = 0;
+  bool on() { return is_on; }
+  bool in_arena(usize, usize) { return inside; }
+  bool copy_known(const u8*, u8*, usize) {
+    ++copied;
+    return copies;
+  }
+  bool read_title(const u8*, u8*, usize) {
+    ++kernel;
+    return title;
+  }
+};
+}  // namespace
+
+TEST(safecopy_read_arena_by) {
+  auto& n = sc::arena_counts();
+  u8 s[8]{}, d[8]{};
+  const u64 r = n[0].load(), b = n[1].load(), f = n[2].load();
+  ArenaAsk a;
+  CK(sc::read_arena_by(a, s, d, 8) && a.copied == 1 && a.kernel == 0);
+  CK(n[0].load() == r + 1 && n[1].load() == b + 8 && n[2].load() == f);
+  ArenaAsk out;
+  out.inside = false;
+  out.title = false;
+  CK(!sc::read_arena_by(out, s, d, 8) && out.copied == 0 && out.kernel == 1);
+  ArenaAsk off;
+  off.is_on = false;
+  CK(sc::read_arena_by(off, s, d, 8) && off.copied == 0 && off.kernel == 1);
+  ArenaAsk z;
+  CK(sc::read_arena_by(z, s, d, 0) && z.copied == 0 && z.kernel == 1);
+  ArenaAsk bad;
+  bad.copies = false;
+  bad.title = false;
+  CK(!sc::read_arena_by(bad, s, d, 8) && bad.copied == 1 && bad.kernel == 1 && n[2].load() == f + 1);
+}
+
+TEST(safecopy_hooks_snapshot) {
+  const auto was = sc::safecopy_hooks();
+  sc::SafecopyHooks h;
+  h.read_only_why = [](usize, usize) -> u8 { return 0; };
+  sc::set_safecopy_hooks(h);
+  CK(sc::safecopy_hooks().read_only_why == h.read_only_why && sc::safecopy_hooks().titleviews_shown == nullptr);
+  sc::set_safecopy_hooks(was);
+  CK(sc::safecopy_hooks().read_only_why == was.read_only_why);
+}

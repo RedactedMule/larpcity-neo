@@ -157,8 +157,9 @@ void reset_for_tests() {
   for (std::atomic<bool>& v : s.failure_said) v.store(false, kRelaxed);
   g_camera_source.store(nullptr, std::memory_order_release);
 #if defined(_WIN32)
+  reset_inputs_for_tests();  // part 2 (dlssfg_inputs.cpp)
+  reset_streamline_for_tests();  // part 3e (dlssfg_streamline.cpp)
   reset_inputs_for_tests();   // part 2 (dlssfg_inputs.cpp)
-  reset_present_for_tests();  // part 3d2 (dlssfg_present.cpp)
 #endif
 }
 }  // namespace detail

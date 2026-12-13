@@ -4,6 +4,8 @@
 #include <algorithm>  // (before lower_impl.h, whose Walked sorts)
 
 #include "lower_impl.h"
+#include "larp/shader/emit/compact_half.h"
+#include "larp/shader/emit/mask_sift.h"
 
 #include <bit>
 
@@ -175,6 +177,9 @@ V Lower::binary(u32 op, V a, V b) { return s_.op(cur_, "binary.f32", Attr::ReadN
 V Lower::max_min(bool max, V a, V b) {
   const usize c = cur_;
   const V r = binary(max ? 35 : 36, a, b);
+  // tools/minmax_probe checks both zero orders through both paths.
+  // DXIL alone makes no such guarantee on other hosts.
+  if (x_.options.fast_minmax && host_nvidia()) return r;
   const V ia = as_int(a);
   const V ib = as_int(b);
   V either = s_.m.bin(c, Bin::Or, ia, ib);
@@ -190,6 +195,119 @@ V Lower::max_min(bool max, V a, V b) {
 }
 
 V Lower::fmad(V a, V b, V c) { return s_.op(cur_, "tertiary.f32", Attr::ReadNone, s_.t.f32, 46, {a, b, c}); }
+
+// Whether a rounding to a whole number (kRcpQuantizers) reads the reciprocal `inst`
+// writes after at most kRcpQuantDepth float multiplies or adds (kRcpCarriers);
+// moves, selects and phis count none. Only there is a quotient one ULP off a whole step
+// off (the title's `ceil(w * rcp(w / 2))`); elsewhere it stays one ULP, which is not worth
+// rcp_rounded's cost in every shader. (Neo patch upstream/0101.)
+// shortcut: not followed, so left one ULP off where the host is: float compares
+// (`x * rcp(y) >= k` steps as `ceil` does), two carriers or more before the rounding, a
+// clamp (`v_med3_f32`) before it, the reciprocal as `v_mac`/`v_fmac`'s accumulator, and a
+// select with a modifier on either input.
+// (The Rust's HashMap of best depths is a map here: the answer does not depend on the
+// order, a value is walked again only at a smaller depth.)
+bool Lower::rcp_quantized(const ir::Inst& inst) {
+  const ir::Program& p = x_.p;
+  const Readers& r = readers_;
+  std::map<ir::Value, u32> best;
+  std::vector<std::pair<ir::Value, u32>> work;
+  for (const auto& wr : inst.writes) {
+    if (wr.first.is_v()) work.emplace_back(wr.second, 0);
+  }
+  const auto listed = [](std::string_view name, std::span<const std::string_view> list) {
+    return std::find(list.begin(), list.end(), name) != list.end();
+  };
+  while (!work.empty()) {
+    const auto [val, depth] = work.back();
+    work.pop_back();
+    if (const auto at = best.find(val); at != best.end() && at->second <= depth) continue;
+    best.insert_or_assign(val, depth);
+    if (const auto phis = r.phis.find(val); phis != r.phis.end()) {
+      for (const ir::Value phi : phis->second) work.emplace_back(phi, depth);
+    }
+    const auto insts = r.insts.find(val);
+    if (insts == r.insts.end()) continue;
+    for (const auto& [b, i] : insts->second) {
+      const ir::Inst& u = p.blocks[b].insts[i];
+      const std::vector<ir::Reg> operands = ir::operand_reads(p, u);
+      std::vector<ir::Reg> regs;
+      for (const auto& rd : u.reads) {
+        if (rd.second == val && std::find(operands.begin(), operands.end(), rd.first) != operands.end()) {
+          regs.push_back(rd.first);
+        }
+      }
+      if (regs.empty()) continue;
+      if (listed(u.name(), kRcpQuantizers)) return true;
+      u32 next = 0;
+      if (is_type_neutral_passthrough(u, regs)) {
+        next = depth;
+      } else if (listed(u.name(), kRcpCarriers) && depth < kRcpQuantDepth) {
+        next = depth + 1;
+      } else {
+        continue;
+      }
+      for (const auto& [wr, w] : u.writes) {
+        if (wr.is_v() || wr.is_s()) work.emplace_back(w, next);
+      }
+    }
+  }
+  return false;
+}
+
+// `r`, the host's quotient `1 / a` (within a few ULP), moved to the reciprocal rounded
+// to nearest (lower.rs `rcp_rounded`, which says how). `a` outside exponents 1..=251
+// keeps the quotient as it is. (Neo patch upstream/0101.)
+V Lower::rcp_rounded(V a, V r) {
+  const usize c = cur_;
+  const auto k = [&](u32 v) { return s_.m.i32_const(v); };
+  const V ab = as_int(a);
+  const V r0 = as_int(r);
+  const V frac = k(0x7F'FFFF);
+  const V hidden = k(0x80'0000);
+  const V zero = k(0);
+  const V one = k(1);
+  const V k23 = k(23);
+  const V k255 = k(255);
+  V ma = s_.m.bin(c, Bin::And, ab, frac);
+  ma = s_.m.bin(c, Bin::Or, ma, hidden);
+  V e = s_.m.bin(c, Bin::LShr, ab, k23);
+  e = s_.m.bin(c, Bin::And, e, k255);
+  const V e1 = s_.m.bin(c, Bin::Sub, e, one);
+  const V top = k(kRcpExpMax - 1);
+  const V normal = s_.m.cmp(c, pred::kIule, e1, top);
+  V mr = s_.m.bin(c, Bin::And, r0, frac);
+  mr = s_.m.bin(c, Bin::Or, mr, hidden);
+  V d = s_.m.bin(c, Bin::Mul, ma, mr);
+  // `1 / ma` = |r| * 2^(e - 127) * 2^-23; `a`'s exponent bits as a float are 2^(e - 127)
+  const V abs = k(0x7FFF'FFFF);
+  const V exp = k(0x7F80'0000);
+  V inv = s_.m.bin(c, Bin::And, r0, abs);
+  inv = as_float(inv);
+  V scale = s_.m.bin(c, Bin::And, ab, exp);
+  scale = as_float(scale);
+  inv = s_.m.bin(c, Bin::Mul, inv, scale);
+  const V ulp = s_.m.f32_const(0x3400'0000);
+  inv = s_.m.bin(c, Bin::Mul, inv, ulp);
+  const V df = s_.m.cast(c, Cast::SiToFp, d, s_.t.f32);
+  V off = s_.m.bin(c, Bin::Mul, df, inv);
+  off = unary(26, off);
+  off = s_.m.cast(c, Cast::FpToSi, off, s_.t.i32);
+  V rb = s_.m.bin(c, Bin::Sub, r0, off);
+  mr = s_.m.bin(c, Bin::And, rb, frac);
+  mr = s_.m.bin(c, Bin::Or, mr, hidden);
+  d = s_.m.bin(c, Bin::Mul, ma, mr);
+  const V d2 = s_.m.bin(c, Bin::Shl, d, one);
+  const V nma = s_.m.bin(c, Bin::Sub, zero, ma);
+  const V high = s_.m.cmp(c, pred::kSgt, d2, ma);
+  const V down = s_.m.select(c, high, one, zero);
+  rb = s_.m.bin(c, Bin::Sub, rb, down);
+  const V low = s_.m.cmp(c, pred::kSlt, d2, nma);
+  const V up = s_.m.select(c, low, one, zero);
+  rb = s_.m.bin(c, Bin::Add, rb, up);
+  rb = s_.m.select(c, normal, rb, r0);
+  return as_float(rb);
+}
 
 // `f` narrowed to an f16 in the low bits as the console's 16-bit float results are:
 // rounded as MODE's field for them says at this point (`round16`), toward zero
@@ -214,6 +332,33 @@ V Lower::f16_bits(V f, bool rtz) {
   const usize c = cur_;
   const V x = as_int(f);
   const auto k = [&](u32 v) { return s_.m.i32_const(v); };
+  // On the tested NVIDIA device the native cast rounds to nearest
+  // even, while the legacy conversion rounds toward zero. Keep all
+  // intermediate arithmetic in f32. Preserve NaN sign and payload
+  // explicitly since neither hardware path promises those bits.
+  if (x_.options.convert_half && x_.options.supports_f16 && host_nvidia()) {
+    auto& m = s_.m;
+    V converted;
+    if (rtz) {
+      converted = s_.op(c, "legacyF32ToF16", Attr::ReadNone, s_.t.i32, 130, {f});
+    } else {
+      s_.flags |= flags::kNative16;
+      const V half = m.cast(c, Cast::FpTrunc, f, m.half_ty());
+      const V bits = m.cast(c, Cast::Bitcast, half, m.int_ty(16));
+      converted = m.cast(c, Cast::ZExt, bits, s_.t.i32);
+    }
+    const V mag = m.bin(c, Bin::And, x, k(0x7fff'ffff));
+    const V nan = m.cmp(c, pred::kIugt, mag, k(0x7f80'0000));
+    const V sign = m.bin(c, Bin::And, m.bin(c, Bin::LShr, x, k(16)), k(0x8000));
+    const V payload = m.bin(c, Bin::And, m.bin(c, Bin::LShr, x, k(13)), k(0x3ff));
+    const V quiet = m.bin(c, Bin::Or, m.bin(c, Bin::Or, sign, payload), k(0x7e00));
+    return m.select(c, nan, quiet, converted);
+  }
+  if (x_.options.compact_half) {
+    return compact_half_bits(x, rtz, k,
+        [&](Bin op, V a, V b) { return s_.m.bin(c, op, a, b); },
+        [&](V a, V b, V yes, V no) { return s_.m.select(c, s_.m.cmp(c, pred::kIugt, a, b), yes, no); });
+  }
   const V k13 = k(13);
   const V k16 = k(16);
   const V k31 = k(31);
@@ -431,7 +576,54 @@ V Lower::legacy_mul(const ir::Inst& inst, V a, V b) {
 // the structurisation has it once that table is full.
 V Lower::boolean(structure::Bool b, usize at) {
   const structure::Structured& st = x_.st;
-  if (const std::optional<Bool> r = reordered_.import(st.bools, b)) return lowered(*r, true, at);
+  if (const std::optional<Bool> r = reordered_.import(st.bools, b)) {
+    if (s_.pixel && r->id >= 48 && sift_left_ && (emit::shader_opt() & kOptSift)) {
+      const auto key = std::tuple{at, true, *r};
+      if (const auto hit = bools_.find(key); hit != bools_.end()) return hit->second;
+      // Rebuild only pure lane decisions over existing bits. Phi, quad and
+      // opaque mask lowering have additional work that must stay in order.
+      mask_sift::Plan plan;
+      std::map<u32, Atom> vars;
+      std::map<u32, u32> seen;
+      const auto gather = [&](auto&& self, Bool cur, usize depth) -> std::optional<u32> {
+        if (cur.id < 2) return cur.id;
+        if (depth >= 24 || seen.size() >= 384) return std::nullopt;
+        if (const auto hit = seen.find(cur.id); hit != seen.end()) return hit->second;
+        const auto node = reordered_.node(cur);
+        if (!node) return std::nullopt;
+        const auto [test, lo, hi] = *node;
+        if (test.kind != Atom::Lane && test.kind != Atom::Uniform) return std::nullopt;
+        const u32 var = reordered_.rank(test);
+        vars.emplace(var, test);
+        if (vars.size() > 24) return std::nullopt;
+        const auto a = self(self, lo, depth + 1);
+        if (!a) return std::nullopt;
+        const auto z = self(self, hi, depth + 1);
+        if (!z) return std::nullopt;
+        const u32 id = static_cast<u32>(plan.nodes.size());
+        plan.nodes.push_back({var, *a, *z});
+        seen.emplace(cur.id, id);
+        return id;
+      };
+      if (const auto root = gather(gather, *r, 0); root && seen.size() >= 48) {
+        --sift_left_;
+        plan.root = *root;
+        plan.sift();
+        if ((plan.nodes.size() - 2) * 2 < seen.size()) {
+          std::vector<V> values{s_.m.bool_const(false), s_.m.bool_const(true)};
+          for (usize i = 2; i < plan.nodes.size(); ++i) {
+            const auto [var, lo, hi] = plan.nodes[i];
+            const V a = atom(vars.at(var), at);
+            values.push_back(lo == 0 && hi == 1 ? a : s_.m.select(at, a, values[hi], values[lo]));
+          }
+          const V result = values[plan.root];
+          bools_.emplace(key, result);
+          return result;
+        }
+      }
+    }
+    return lowered(*r, true, at);
+  }
   return lowered(b, false, at);
 }
 
@@ -542,6 +734,22 @@ std::optional<V> Lower::wave_base() {
   if (wave_base_) return wave_base_;
   const usize e = s_.entry;
   const bitcode::Ty i32t = s_.t.i32;
+  // A full group of one or two waves needs no counter. Elect the
+  // wave containing flat thread zero, regardless of physical lane order.
+  const u32 count = group_size(s_.threads);
+  if ((emit::shader_opt() & kOptWaves) && s_.wave_size == 32u && (count == 32 || count == 64)) {
+    const V zero = s_.m.i32_const(0);
+    if (count == 32) {
+      wave_base_ = zero;
+      return wave_base_;
+    }
+    const V flat = s_.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, {});
+    const V first = s_.m.cmp(e, pred::kEq, flat, zero);
+    const V lower = s_.op(e, "waveAnyTrue", Attr::NoUnwind, s_.t.i1, 113, {first});
+    s_.flags |= flags::kWaveOps;
+    wave_base_ = s_.m.select(e, lower, zero, s_.m.i32_const(32));
+    return wave_base_;
+  }
   const V lds = s_.lds();
   const V k = s_.m.i32_const(slot);
   V ptr = s_.m.element(e, lds, k);
@@ -590,11 +798,11 @@ V Lower::console_lane() {
 }
 
 // A group barrier with an LDS fence in `block`.
-void Lower::group_sync(usize block) {
+V Lower::group_sync(usize block) {
   meets_.push_back(ir_block(block));
   const V mode = s_.m.i32_const(kMeetingMode);
   const bitcode::Ty void_ = s_.t.void_;
-  s_.op(block, "barrier", Attr::NoDuplicate, void_, 80, {mode});
+  return s_.op(block, "barrier", Attr::NoDuplicate, void_, 80, {mode});
 }
 
 // The IR block whose lowering made DXIL block `block`: the block being lowered, or an
@@ -631,7 +839,27 @@ std::pair<V, V> Lower::exchange_halves(usize at, V mine) {
     return {lo, hi};
   }
   // the pair of dwords of this thread's console wave: its half's, then both
-  const V pair = exchange_pair(slot);
+  // Each dynamic entry to a straight-line block starts with a rendezvous.
+  // This protects the first write even on a loop back edge or after a
+  // predecessor with a different number of exchanges. Within the block
+  // the store barrier for exchange i+1 separates all reads of i from the
+  // next write to that pair at i+2. No other operation uses these words.
+  const V pair = [&]() -> V {
+    if (!alternating_base_) return exchange_pair(slot);
+    if (emit::shader_opt() & kOptWaves) {
+      auto& site = exchanges_[at];
+      if (site.pairs.empty()) site.fence = group_sync(at);
+      // A private definition per exchange lets the scheduler switch
+      // pairs without changing any shared literal. Folding removes it.
+      const u32 start = *alternating_base_ + (site.pairs.size() % 2 ? 2u : 0u);
+      const V slot_id = s_.m.bin(at, Bin::Add, s_.m.i32_const(start), s_.m.i32_const(0));
+      site.pairs.push_back(slot_id);
+      return slot_id;
+    }
+    const usize ordinal = exchanges_in_block_[at]++;
+    if (ordinal == 0) group_sync(at);
+    return s_.m.i32_const(*alternating_base_ + ((ordinal & 1) ? 2u : 0u));
+  }();
   const V cl = console_lane();
   const V five = s_.m.i32_const(5);
   const V half = s_.m.bin(at, Bin::LShr, cl, five);
@@ -646,8 +874,8 @@ std::pair<V, V> Lower::exchange_halves(usize at, V mine) {
   const V p1 = s_.m.element(at, lds, k1);
   const V lo = s_.m.load(at, p0);
   const V hi = s_.m.load(at, p1);
-  // the slots are written again only after every thread read them
-  group_sync(at);
+  // The ordinary pair is shared with other operations.
+  if (!alternating_base_) group_sync(at);
   return {lo, hi};
 }
 

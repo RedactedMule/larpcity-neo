@@ -9,6 +9,8 @@
 #include "larp/core/log.h"
 #include "larp/gpu/frame.h"
 #include "larp/gpu/mips.h"
+#include "larp/gpu/neo_advisor.h"
+#include "larp/gpu/neo_card.h"
 #include "larp/gpu/texheap.h"
 
 namespace larp::gpu::cardmem {
@@ -66,6 +68,11 @@ std::pair<std::optional<Figures>, u64> look() {
   l.figures.reset();
   if (std::array<u64, 4> v{}; g_hooks.host_video_memory != nullptr && g_hooks.host_video_memory(&v))
     l.figures = detail::figures_of(v[0], v[1], asked);
+  if (l.figures) {
+    // LarpCity Neo: the reservation (LARP_NEO_CARD_RESERVE, common/0002) and the advisor's line (common/0003).
+    neo::card::looked(l.figures->system, l.figures->target());
+    neo::advisor::looked(l.figures->system, l.figures->used);
+  }
   l.heaps = 0;
   if (const auto b = texheap::bytes()) l.heaps = (*b)[0];
   g_placed_since.store(0, std::memory_order_relaxed);
@@ -173,8 +180,13 @@ std::string line_text(const std::optional<Figures>& figures, const hostmem::Acco
   std::string heaps;
   if (blocks) {
     const auto& [count, pooled, all] = *blocks;
-    heaps = std::format("; the streamed textures' heaps: {} of {} MB, {} MB in heaps of one texture", count,
-                        mb(texheap::kBlock), mb(all > pooled ? all - pooled : 0));
+    if (pooled != count * texheap::kBlock) {
+      heaps = std::format("; the streamed textures' heaps: {} totaling {} MB, {} MB in heaps of one texture", count,
+                          mb(pooled), mb(all > pooled ? all - pooled : 0));
+    } else {
+      heaps = std::format("; the streamed textures' heaps: {} of {} MB, {} MB in heaps of one texture", count,
+                          mb(texheap::kBlock), mb(all > pooled ? all - pooled : 0));
+    }
   }
   const u64 target = f.target();
   return std::format(

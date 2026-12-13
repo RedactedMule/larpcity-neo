@@ -3,6 +3,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <iterator>
+#include <string_view>
 #include <format>
 #include <limits>
 #include <utility>
@@ -171,6 +174,17 @@ void Meter::intervals_line() {
     steps.reserve(times.size() - 1);
     for (usize i = 0; i + 1 < times.size(); ++i)
       steps.push_back(times[i] > times[i + 1] ? times[i] - times[i + 1] : times[i + 1] - times[i]);
+    // Batch the original intervals once per report, outside the per-frame path.
+    static const bool trace_intervals = [] {
+      const char* value = std::getenv("LARP_FRAME_INTERVALS");
+      return value && std::string_view(value) == "1";
+    }();
+    if (trace_intervals) {
+      std::string line = "present intervals us:";
+      line.reserve(line.size() + times.size() * 8);
+      for (const u32 us : times) std::format_to(std::back_inserter(line), " {}", us);
+      say(Level::Info, line);
+    }
     std::sort(times.begin(), times.end());
     std::sort(steps.begin(), steps.end());
     const auto at = [](const std::vector<u32>& sorted, f64 share) {
@@ -206,6 +220,12 @@ void Meter::frame_at(void* hwnd, i64 now) {
   const f64 fps = fr / secs_f64(elapsed);
   const f64 ms = secs_f64(elapsed) * 1000.0 / fr;
   const f64 draws = static_cast<f64>(drawn_now - drawn) / fr;
+  // (upstream-open/0208) The pipeline maker learns whether these frames were of play.
+  if (draws >= 500.0) {
+    side(Side::PipelineGameplayFrames, fr);
+  } else {
+    side(Side::PipelineNonGameplayWindow, 0);
+  }
   since = now;
   frames = 0;
   drawn = drawn_now;
@@ -378,6 +398,8 @@ void Meter::frame_at(void* hwnd, i64 now) {
     if (table().video_memory_groups)
       if (const auto groups = table().video_memory_groups()) say(Level::Info, card_memory_line(*groups));
     side(Side::ReflexLine, 0);
+    // (upstream-open/0207)
+    side(Side::RecordPriorityLine, 0);
     side(Side::CardzonesReport, 0);
     side(Side::MemoryLine, 0);
     side(Side::EveryReport, 0);

@@ -24,6 +24,8 @@
 #include "larp/gpu/host_device.h"
 #include "larp/gpu/host_list.h"
 #include "larp/gpu/host_present.h"
+#include "larp/gpu/hudless.h"
+#include "larp/gpu/barriers.h"
 #include "larp/gpu/host_report.h"
 #include "larp/gpu/hostmem.h"
 #include "larp/gpu/list.h"
@@ -33,6 +35,7 @@
 #include "larp/gpu/queues.h"
 #include "larp/gpu/residency.h"
 #include "larp/gpu/resource.h"
+#include "larp/gpu/slfg.h"
 
 namespace larp::gpu::dlssfg {
 
@@ -256,7 +259,10 @@ void add_presenting_calls(DlssfgCalls& c) {
   c.overlay_shown = [] { return overlay::shown(); };
   c.overlay_record = real_overlay_record;
   c.present = [](void* swap_chain, u32 flags) -> i32 {
-    return static_cast<i32>(static_cast<IDXGISwapChain3*>(swap_chain)->Present(0, flags));
+    host::graphics_present(true);
+    const HRESULT result = static_cast<IDXGISwapChain3*>(swap_chain)->Present(0, flags);
+    host::graphics_present(false);
+    return static_cast<i32>(result);
   };
   c.presented = [](i32 result) { host::presented(result); };
   c.now = [] { return std::chrono::steady_clock::now(); };
@@ -298,22 +304,6 @@ std::expected<MvfgContext, std::string> real_mvfg_make(std::array<u32, 2> size, 
   return context;
 }
 
-void add_present_calls(DlssfgCalls& c) {
-  c.hudless_presented = [](ID3D12Resource* shown) { return hudless::presented(shown); };
-  c.bracket = [](const resource::HostTexture& texture, u32 access) { return barriers::bracket(texture, access); };
-  c.record_textures = [](ID3D12GraphicsCommandList* list, std::span<const barriers::Texture> textures) {
-    barriers::record_textures(list, textures);
-  };
-  c.zones_mark = [](cardzones::OwnerLanded& zones, ID3D12GraphicsCommandList* list, const char* name) {
-    zones.mark(list, name);
-  };
-  c.frames_generated = [] { host::frames_generated(); };
-  c.mvfg_interface_ready = [] { return mvfg::interface_ready(); };
-  c.mvfg_interface_back = [](ID3D12GraphicsCommandList* list, ID3D12Resource* picture, ID3D12Resource* hudless,
-                             std::span<ID3D12Resource* const> outputs, std::array<u32, 2> size, i32 format) {
-    return mvfg::interface_back(list, picture, hudless, outputs, size, format);
-  };
-}
 
 // Part 3d1's: the pacer's thread and the host it needs.
 void add_pacer_calls(DlssfgCalls& c) {
@@ -328,6 +318,32 @@ void add_pacer_calls(DlssfgCalls& c) {
   };
   c.frame_thread = [] { host::frame_thread(); };
   c.has_host = [] { return host::host() != nullptr; };
+}
+
+void add_present_calls(DlssfgCalls& c) {
+  c.hudless_presented = [](ID3D12Resource* shown) { return hudless::presented(shown); };
+  c.bracket = [](const resource::HostTexture& texture, u32 access) { return barriers::bracket(texture, access); };
+  c.record_textures = [](ID3D12GraphicsCommandList* list, std::span<const barriers::Texture> textures) {
+    barriers::record_textures(list, textures);
+  };
+  c.zones_mark = [](cardzones::OwnerLanded& zones, ID3D12GraphicsCommandList* list, const char* name) {
+    zones.mark(list, name);
+  };
+  c.mvfg_interface_ready = [] { return mvfg::interface_ready(); };
+  c.mvfg_interface_back = [](ID3D12GraphicsCommandList* list, ID3D12Resource* picture, ID3D12Resource* hudless,
+                             std::span<ID3D12Resource* const> outputs, std::array<u32, 2> size, i32 format) {
+    return mvfg::interface_back(list, picture, hudless, outputs, size, format);
+  };
+  c.barriers = [](ID3D12GraphicsCommandList* list, std::span<const Transition> b) {
+    std::vector<D3D12_RESOURCE_BARRIER> all;
+    all.reserve(b.size());
+    for (const Transition& t : b) {
+      all.push_back(host::transition(
+          host::Transition{t.resource, static_cast<u32>(t.before), static_cast<u32>(t.after)}));
+    }
+    list->ResourceBarrier(static_cast<UINT>(all.size()), all.data());
+  };
+  c.frames_generated = [] { host::frames_generated(); };
 }
 
 }  // namespace
@@ -368,7 +384,8 @@ DlssfgCalls real_dlssfg_calls() noexcept {
   add_presenting_calls(c);
   add_present_calls(c);
   add_pacer_calls(c);
-  // slfg_status (slfg's words of its own are f6b), i18n and log: their fallbacks (none, the key, core log).
+  c.slfg_status = [] { return slfg::status(); };
+  // i18n and log: their fallbacks (the key, core log).
   return c;
 }
 

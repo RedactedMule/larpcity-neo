@@ -1,4 +1,5 @@
 #include "larp/gpu/descriptor_host.h"
+#include "larp/shader/emit/emit.h"
 
 #include <windows.h>
 #include <d3d12.h>
@@ -1529,7 +1530,11 @@ std::unique_ptr<HostHeap> HostHeap::make(bool sampler, u32 count) {
   const u32 slots_end = sampler ? fitted : hh.dynamic_base_ + kSingles + kStaged;
   // The dynamic slots that are never handed out. (A view heap's first
   // dynamic slot is the heap view's for good: heap_view.)
-  constexpr u32 kFixed = 1;
+  namespace pages = shader::emit::constant_pages;
+  static_assert(pages::kFirst + pages::kCount < kSingles);
+  const u32 kFixed = !sampler && (shader::emit::shader_opt() & shader::emit::kOptPages)
+                         ? pages::kFirst + pages::kCount : 1u;
+  if (kFixed > 1) hh.next_ = kFixed;
   u8 mode = 0;
   {
     char value[8];
@@ -1658,10 +1663,13 @@ std::optional<u32> HostHeap::dynamic(u32 n) const {
 // stands for the run. Memory outside it has no offset (none), nor has any
 // memory before the card buffer is made, when the heap is not fed, or when
 // the slot is not the one shaders know.
-std::optional<u32> HostHeap::heap_view(u64 address, u32 size) const {
+std::optional<u32> HostHeap::heap_view(u64 address, u32 size, bool constants) const {
+  namespace pages = shader::emit::constant_pages;
   const auto within = [&](u64 first, u64 last) -> std::optional<u32> {
-    if (address >= first && address + u64{size} <= last && (address - first) % 16 == 0)
-      return static_cast<u32>((address - first) / 16);
+    if (address >= first && address <= last && size <= last - address && (address - first) % 16 == 0) {
+      const u32 units = static_cast<u32>((address - first) / 16);
+      return constants ? pages::mark(units, heap_page_count_) : units;
+    }
     return std::nullopt;
   };
   // (The end is stored last: with it, the start is there.)
@@ -1698,6 +1706,17 @@ std::optional<u32> HostHeap::heap_view(u64 address, u32 size) const {
   heap_view_tried_ = true;
   len = std::min(len, kConstantsReach);
   raw_at(dynamic_base_, buffer.get(), 0, len);
+  if ((shader::emit::shader_opt() & shader::emit::kOptPages) && card != nullptr) {
+    ID3D12Device* const dev = device();
+    const u64 gpu = card->GetGPUVirtualAddress();
+    if (dev && gpu && gpu % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT == 0) {
+      heap_page_count_ = pages::count(std::min<u64>(len, card->GetDesc().Width));
+      for (u32 i = 0; i < heap_page_count_; ++i) {
+        const D3D12_CONSTANT_BUFFER_VIEW_DESC desc{gpu + u64{i} * pages::kStep, pages::kWidth};
+        dev->CreateConstantBufferView(&desc, cpu_handle(cpu(dynamic_base_ + pages::kFirst + i)));
+      }
+    }
+  }
   LARP_LOG(Debug, "gpu",
            "heap view: a raw view of the title's graphics heap fed in the card's memory at a view heap slot; tables' "
            "constants there are read through it by offset",
@@ -1826,8 +1845,10 @@ void HostHeap::note_buffer(u32 index, const View* v) const {
   std::lock_guard lock(buffers_mu_);
   bool was;
   if (stride) {
-    if (word != nullptr) word->fetch_or(bit, std::memory_order_relaxed);
-    buffers_.insert(index);
+    // The bit and `buffers_` change together, under buffers_mu_ only: a bit
+    // already set means the slot is in `buffers_` (no tree insert to find so).
+    const bool had = word != nullptr && (word->fetch_or(bit, std::memory_order_relaxed) & bit) != 0;
+    if (!had) buffers_.insert(index);
     was = true;
   } else {
     if (word != nullptr) word->fetch_and(~bit, std::memory_order_relaxed);

@@ -1,5 +1,5 @@
 // rt.rs's memory: the real PoolCalls (gpu/rt_memory.h); ready/made and buffer are rt_ready.h's, end_at, ended_in
-// and gone_at rt_map.h's. arrays_end stays null until rt-7 fills it.
+// and gone_at rt_map.h's, arrays_end rt_record.h's.
 #include <windows.h>
 #include <d3d12.h>
 
@@ -16,6 +16,7 @@
 #include "larp/gpu/rt_map.h"
 #include "larp/gpu/rt_memory.h"
 #include "larp/gpu/rt_ready.h"
+#include "larp/gpu/rt_record.h"
 #include "larp/gpu/sparse.h"
 
 namespace larp::gpu::rt {
@@ -35,6 +36,7 @@ PoolCalls real_pool_calls() noexcept {
   c.end_at = [](u64 at) { rt::end_at(at); };
   c.ended_in = [](u64 at, u64 len) { rt::ended_in(at, len); };
   c.gone_at = [](u64 dest) { rt::gone_at(dest); };
+  c.arrays_end = [](u64 at, u64 len) { rt::arrays_end(at, len); };
   c.sparse_make = [](u64 size, u64 chunk, u32 state, sparse::Class k) -> Reserved {
     return sparse::Sparse::make(size, chunk, state, k);
   };

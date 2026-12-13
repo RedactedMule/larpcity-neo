@@ -208,13 +208,6 @@ void line(f64 frames);
 // (each table read, its slfg entries set, put back). Nothing calls it before host-21.
 void install();
 
-// Frames shown for each of the title's, as DLSS-G last said (1: none generated).
-[[nodiscard]] u32 shown_per_frame() noexcept;
-// For the layer's menu: what Streamline does, or why it does not (none: the backend was not asked for).
-[[nodiscard]] std::optional<std::string> status();
-// A line for the frame-rate report.
-void line(f64 frames);
-
 namespace detail {
 // DLSS-G's error callback of a present.
 void present_error(const i32* error);

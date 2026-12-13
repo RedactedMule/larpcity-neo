@@ -111,7 +111,7 @@ void page_play(Build& b, const State& s, const Result<LaunchPlan>& plan) {
                                                        : "Not ready to play");
   hero.note = wide(s.game_dir ? std::format("Game folder: {}", utf8(*s.game_dir))
                               : std::string("Choose the game folder below first."));
-  hero.options = {wide(s.flavor == Flavor::Amd ? "AMD build" : "NVIDIA build"),
+  hero.options = {wide(s.flavor != Flavor::Nvidia ? "AMD build" : "NVIDIA build"),
                   wide(s.console == Console::SeriesS ? "Series S" : "Series X"),
                   wide(std::format("Graphics mode: {}", mode.empty() ? std::string("default") : mode)),
                   wide(kInputNames[static_cast<usize>(s.input)])};
@@ -374,7 +374,7 @@ void page_tools(Build& b, const State& s) {
 void page_updates(Build& b, const State& s) {
   b.heading("Updates");
   b.fact("Installed", std::format("{} ({})", s.build.empty() ? std::string("unknown build") : s.build,
-                                  s.flavor == Flavor::Amd ? "Windows AMD" : "Windows NVIDIA"));
+                                  s.flavor != Flavor::Nvidia ? "Windows AMD" : "Windows NVIDIA"));
   b.text("The launcher never looks for updates by itself and never downloads or installs anything.");
   b.dim("The button makes one request to api.github.com for the public list of LarpCity Neo releases. It sends the "
         "name \"LarpNeo-Launcher\" and nothing about you, this PC or your game.");
@@ -568,7 +568,7 @@ ui::View App::view() const {
   ui::View v;
   v.brand = L"LarpCity Neo";
   v.brand_note = wide(std::format("{}{}", s.build.empty() ? std::string("C++ edition") : s.build,
-                                  s.flavor == Flavor::Amd ? " · AMD" : " · NVIDIA"));
+                                  s.flavor != Flavor::Nvidia ? " · AMD" : " · NVIDIA"));
   v.nav = {L"Play", L"This PC", L"Settings", L"Tools", L"Updates"};
   v.page = static_cast<int>(s.page);
   Build b{v.items};

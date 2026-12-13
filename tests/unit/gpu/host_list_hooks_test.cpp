@@ -93,3 +93,16 @@ TEST(gpu_host_list_fill_list_hooks) {
   gpu::draw::set_draw_hooks(draw_saved);
   gpu::shadow::set_copy_hooks(copy_saved);
 }
+
+// The scratch view's HostRef (gpu-mods-c-h30's form): shared_ptr's aliasing constructor over an empty one points
+// at the buffer, tests true, compares and hashes by the buffer, and owns nothing, so none of it allocates.
+TEST(gpu_host_list_scratch_view_ref_owns_nothing) {
+  int buffer = 0;
+  const gpu::draw::HostRef ref(gpu::draw::HostRef{}, static_cast<void*>(&buffer));
+  CK(ref.get() == &buffer);
+  CK(static_cast<bool>(ref));
+  CK(ref.use_count() == 0);
+  const gpu::draw::HostRef copy = ref;
+  CK(copy == ref && copy.use_count() == 0);
+  CK(std::hash<gpu::draw::HostRef>{}(copy) == std::hash<void*>{}(&buffer));
+}

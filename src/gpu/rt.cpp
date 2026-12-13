@@ -6,6 +6,7 @@
 
 #include "larp/gpu/bvh.h"
 #include "larp/gpu/rt_jobs.h"
+#include "larp/gpu/rt_record.h"
 #include "larp/gpu/rt_map.h"
 #include "larp/gpu/rt_memory.h"
 #include "larp/gpu/rt_show.h"
@@ -217,6 +218,7 @@ void install() noexcept {
   install_map();
   install_show();
   install_jobs();
+  install_record();
 }
 
 }  // namespace larp::gpu::rt

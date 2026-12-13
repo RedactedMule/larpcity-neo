@@ -177,3 +177,27 @@ TEST(gpu_host_scratch_budget_and_indirect) {
   }
   put_back();
 }
+
+// The budget's step goes through the list's own defer_host, which takes the list's deferred lock: budget() must not
+// hold it then (a std::mutex locked twice on one thread throws).
+TEST(gpu_host_scratch_budget_real_defer_host) {
+  install();
+  ho::ScratchCalls c = ho::scratch_calls();
+  c.defer_host = [](const ls::HostList& list, std::function<void()> step) { list.defer_host(std::move(step)); };
+  ho::set_scratch_calls(c);
+  {
+    ls::HostList l;
+    l.list = reinterpret_cast<ID3D12GraphicsCommandList*>(usize{0x10});
+    bool threw = false;
+    std::optional<u64> at;
+    try {
+      at = l.budget();
+    } catch (...) {
+      threw = true;
+    }
+    CK(!threw && at.has_value());
+    CK(l.deferred.copies.size() == 1);
+    CK(l.budget() == at && l.deferred.copies.size() == 1);
+  }
+  put_back();
+}

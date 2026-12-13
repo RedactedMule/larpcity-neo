@@ -86,6 +86,7 @@ enum class Cast : u8 {
   FpToSi = 4,
   UiToFp = 5,
   SiToFp = 6,
+  FpTrunc = 7,
   Bitcast = 11,
 };
 
@@ -154,7 +155,7 @@ struct Md {
 
 // The module's own records; the passes over a module (opt, pairs) read them.
 struct TypeDef {
-  enum Kind : u8 { Void, Int, Float, Double, Ptr, Struct, Array, Func };
+  enum Kind : u8 { Void, Int, Float, Double, Ptr, Struct, Array, Func, Half };
   Kind kind = Void;
   // Int: bits. Ptr: address space. Array: length.
   u32 n = 0;
@@ -280,6 +281,7 @@ struct Usage {
   bool heap_samplers = false;
   // A 64-bit atomic.
   bool atomic64 = false;
+  bool native16 = false;
   friend constexpr bool operator==(const Usage&, const Usage&) = default;
 };
 }  // namespace opt
@@ -390,6 +392,7 @@ class Module {
   Ty void_ty();
   Ty int_ty(u32 bits);
   Ty float_ty();
+  Ty half_ty();
   Ty double_ty();
   Ty ptr(Ty to);
   Ty ptr_in(Ty to, u32 space);
@@ -438,6 +441,12 @@ class Module {
   V select(usize block, V c, V t, V f);
   V extract(usize block, V agg, u32 index);
   V call(usize block, V f, std::vector<V> args);
+
+  // Consecutive scalar SRV reads emitted for ONE s_buffer_load. The
+  // unshifted base becomes easier to bound after phi and cast folding.
+  void note_smem(V base, u32 lane, V load, V value) {
+    smem_.push_back({base, lane, load, value});
+  }
   // A phi at the top of `block`; incoming values come with set_phi.
   V phi(usize block, Ty ty);
   // The address of element `index` of the array `ptr` points to.
@@ -499,6 +508,12 @@ class Module {
   // panics (an index out of range) the module fails, left as far as the
   // passes came.
   void optimise(u32 passes);
+
+  struct Exchanges {
+    V fence{};
+    std::vector<V> pairs;
+  };
+  void schedule_exchanges(u32 base, const std::map<usize, Exchanges>& sites);
   // See opt::Usage: over the blocks reached from the entry.
   [[nodiscard]] opt::Usage usage() const;
   // An integer constant's width and value (the bits of that width).
@@ -552,6 +567,8 @@ class Module {
   std::vector<Func> funcs_;
   std::map<std::string, u32, std::less<>> func_ids_;
   std::vector<Inst> insts_;
+  struct SmemWord { V base; u32 lane; V load, value; };
+  std::vector<SmemWord> smem_;
   std::vector<Block> blocks_;
   std::vector<MdDef> mds_;
   std::vector<std::pair<std::string, std::vector<Md>>> named_;

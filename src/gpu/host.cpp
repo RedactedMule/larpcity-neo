@@ -1,8 +1,11 @@
+#include "larp/gpu/scatter.h"
 // host.rs's Host: struct Host (68-131), HOST/host()/host_if_initialized/host_cell (2516-2548) and create()
 // (3085-3241). The calls outside are `CreateCalls` (host_win.cpp), D3D12's objects released through DeviceCalls.
 #include "larp/gpu/host.h"
 
 #include <format>
+#include <cstdlib>
+#include "larp/gpu/queues.h"
 #include <string>
 #include <utility>
 
@@ -111,6 +114,7 @@ void set_create_calls(const CreateCalls& calls) noexcept {
   take(m.rtv_size, calls.rtv_size);
   take(m.factory4, calls.factory4);
   take(m.adapter_by_luid, calls.adapter_by_luid);
+  take(m.adapter_found, calls.adapter_found);
   take(m.pipeline_identity, calls.pipeline_identity);
   take(m.set_windows_identity, calls.set_windows_identity);
   take(m.require_shader_caps, calls.require_shader_caps);
@@ -193,7 +197,8 @@ std::expected<std::unique_ptr<Host>, WinError> create() {
     }
   }
   // Streamline, only on explicit opt-in, loaded before the device.
-  if (c.streamline()) c.slfg_init();
+  const bool streamline = c.streamline();
+  if (streamline) c.slfg_init();
   const std::string_view build = c.build_name();
   say(Level::Info, std::format("LarpCity (github.com/larpcity/larp): larp build {} build={}", build, debug_str(build)));
   const bool native = !c.on_wine();
@@ -234,7 +239,7 @@ std::expected<std::unique_ptr<Host>, WinError> create() {
   Ref compute_fence;
   if (const i32 hr = c.create_fence(dev, 0, &compute_fence.p); hr < 0) return std::unexpected(error_from_thread(hr));
   Ref copy_queue;
-  if (const i32 hr = c.create_queue(dev, kListCopy, &copy_queue.p); hr < 0) return std::unexpected(error_from_thread(hr));
+  if (const i32 hr = c.create_queue(dev, scatter::enabled() ? 2 : kListCopy, &copy_queue.p); hr < 0) return std::unexpected(error_from_thread(hr));
   Ref copy_fence;
   if (const i32 hr = c.create_fence(dev, 0, &copy_fence.p); hr < 0) return std::unexpected(error_from_thread(hr));
   Ref tiles_fence;
@@ -256,11 +261,21 @@ std::expected<std::unique_ptr<Host>, WinError> create() {
       factory.p = nullptr;
     }
   }  // The factory goes here, as the Rust's closure drops it.
+  if (c.adapter_found != nullptr) c.adapter_found(adapter.p);
   if (native) c.set_windows_identity(adapter.p == nullptr ? nullptr : c.pipeline_identity(adapter.p, pix));
   say(Level::Info, "host device: D3D12 device made");
   auto host = std::make_unique<Host>();
   host->device = static_cast<ID3D12Device*>(device.take());
   host->queues = {queue.take(), compute.take()};
+#ifdef _WIN32
+  const char* mode = std::getenv("LARP_COMPUTE_LANE");
+  if (native && !pix && mode && std::string_view(mode) == "1" && !queues::one() && !streamline &&
+      c.create_queue == real_create_calls().create_queue) {
+    host->async = async_lane::create(dev, host->queues[queues::kCompute]);
+    if (host->async) say(Level::Info, "host queues: dedicated compute with ordered direct fallback");
+    else say(Level::Warn, "host queues: dedicated compute unavailable, keeping direct queues");
+  }
+#endif
   host->fences = {fence.take(), compute_fence.take()};
   host->copy_queue = copy_queue.take();
   host->copy_fence = copy_fence.take();

@@ -32,6 +32,7 @@
 #include "larp/core/hash.h"
 #include "larp/core/log.h"
 #include "larp/core/prof.h"
+#include "larp/gpu/neo_blobs.h"
 #include "larp/gpu/pipeline_parts.h"
 
 namespace larp::gpu::pipeline::blobs {
@@ -165,6 +166,7 @@ State& state() {
 }
 
 std::atomic<u64> g_made{0}, g_loaded{0}, g_passed_over{0};
+std::atomic<u64> g_shared{0};
 
 // The pipeline this thread is making (its shaders), for the calls' list.
 thread_local std::string t_label;
@@ -404,6 +406,8 @@ bool send(Job job) {
               next = std::move(s.jobs.front());
               s.jobs.pop_front();
             }
+            // LarpCity Neo (common/0005): the writer's priority for its queue.
+            neo::blobs::writer_pace(s.counts.queue.load(std::memory_order_relaxed));
             if (next.blob != nullptr) {
               write(next.dir, next.name, *next.blob, next.replace);
               forget(*next.pending, next.name, next.blob);
@@ -865,6 +869,11 @@ Hresult detail::pipeline_in(const Store* run, std::string_view entry, std::strin
 
 u64 made() noexcept { return g_made.load(std::memory_order_relaxed); }
 u64 loaded() noexcept { return g_loaded.load(std::memory_order_relaxed); }
+u64 shared_count() noexcept { return g_shared.load(std::memory_order_relaxed); }
+void note_shared(std::string_view entry) {
+  t_last_name = std::string(entry);
+  g_shared.fetch_add(1, std::memory_order_relaxed);
+}
 u64 passed_over_count() noexcept { return g_passed_over.load(std::memory_order_relaxed); }
 void count_passed_over() noexcept { g_passed_over.fetch_add(1, std::memory_order_relaxed); }
 
@@ -899,8 +908,11 @@ void save_soon() {
 
 void end() {
   const auto began = Clock::now();
-  while (state().counts.queue.load(std::memory_order_relaxed) > 0 && Clock::now() - began < std::chrono::seconds(2))
-    Sleep(10);
+  // LarpCity Neo (common/0005): up to LARP_NEO_BLOB_FLUSH_S with the switch on, 2 s as the release without.
+  const auto limit = std::chrono::seconds(neo::blobs::end_wait(state().counts.queue.load(std::memory_order_relaxed)));
+  while (state().counts.queue.load(std::memory_order_relaxed) > 0 && Clock::now() - began < limit) Sleep(10);
+  neo::blobs::ended(state().counts.queue.load(std::memory_order_relaxed),
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - began));
   say("the end");
 }
 

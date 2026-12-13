@@ -50,9 +50,9 @@ struct ReadBack {
 // A plane laid over the picture: its host texture and the format it is read in.
 using Laid = std::pair<const resource::HostTexture*, i32>;
 
-// barriers::ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE.
+// barriers::ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE (D3D12_BARRIER_ACCESS_*; host_show_win.cpp checks them).
 inline constexpr u32 kAccessCopySource = 0x800;
-inline constexpr u32 kAccessShaderResource = 0x8;
+inline constexpr u32 kAccessShaderResource = 0x80;
 
 struct ShowCalls {
   ShownDesc (*desc)(ID3D12Resource* texture) = nullptr;  // GetDesc

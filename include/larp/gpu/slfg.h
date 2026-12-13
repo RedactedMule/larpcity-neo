@@ -10,11 +10,14 @@
 //
 // Part 1 (frame generation f6a): the backend's choice, the folder and its files, the load and slInit with the
 // adapter checks, the device hand-over and its proxies, frame tokens and Reflex. Part 2 (f6b): the present side.
-// Every call outside the module is a `SlfgCalls` entry (unset: the real one, set by install()).
+// Every call outside the module is a `SlfgCalls` entry (unset: nothing, or the real one where noted; install() sets
+// the real ones).
 #pragma once
 
 #include <array>
 #include <expected>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -58,6 +61,21 @@ struct AdapterDesc {
   Luid luid{};
 };
 
+// What dlssfg gives a present for Streamline (dlssfg::for_streamline): its input copies of the frame's depth and
+// motion vectors (ID3D12Resource*, borrowed: `keep` holds them alive), in their state of rest; the render and the
+// motion vectors' sizes; the frame's constants (reset_history: the sizes changed since the last frame tagged).
+struct Frame {
+  void* depth = nullptr;
+  void* vectors = nullptr;
+  std::array<u32, 2> render{};
+  std::array<u32, 2> vectors_size{};
+  std::function<abi::Constants(bool reset_history)> constants;
+  // Kept until a later present (the Rust's Box<dyn Any + Send>).
+  std::shared_ptr<void> keep;
+  // Whether the constants are of the title's camera (dlssfg's ForStreamline::has_camera, 0110).
+  bool has_camera = false;
+};
+
 // Paths are WTF-8 text (Rust's OsStr on Windows), as shader_replace::wpath takes them.
 struct SlfgCalls {
   // std::env::var_os (nullopt: unset).
@@ -95,6 +113,15 @@ struct SlfgCalls {
   // The module's lines: level 0 debug, 1 info, 2 warn, 3 error; target "" (the module's) or "streamline"
   // (Streamline's own messages). Unset: core log.
   void (*log)(int level, std::string_view target, const std::string& text) = nullptr;
+  // --- part 2 (the present) ---
+  // dlssfg::asked_count (unset: 0) and dlssfg::for_streamline(enabled) (unset: none): dlssfg's, set when it is wired.
+  u32 (*asked_count)() = nullptr;
+  std::optional<Frame> (*for_streamline)(bool enabled) = nullptr;
+  // mfg's try_unlock_loaded_providers, effective_max_generated, gate_patched, status_note (unset: mfg's own).
+  void (*try_unlock_loaded_providers)() = nullptr;
+  u32 (*effective_max_generated)(u32 native_most) = nullptr;
+  bool (*gate_patched)() = nullptr;
+  std::optional<std::string> (*status_note)() = nullptr;
 };
 [[nodiscard]] const SlfgCalls& slfg_calls() noexcept;
 void set_slfg_calls(const SlfgCalls& calls) noexcept;
@@ -143,7 +170,29 @@ void swap_chain_made(bool proxied, const WinError* error);
 [[nodiscard]] i32 reflex_sleep(u64 frame);
 [[nodiscard]] i32 pcl_marker(u64 frame, u32 kind);
 
+// --- part 2 (frame generation f6b): frame generation at the present ---
+// Before the present of frame `frame` (its Reflex number) of a picture of `size` (the back buffer's): the frame's
+// constants and tags, and frame generation switched as the layer's setting asks. Only on Streamline's swap chain.
+void before_present(u64 frame, std::array<u32, 2> size);
+// After the present: what DLSS-G says it showed.
+void after_present();
+// Before the swap chain's buffers are made again: frame generation off (asked on again at the next present).
+void resizing();
+// Frames shown for each of the title's, as DLSS-G last said (1: none generated).
+[[nodiscard]] u32 shown_per_frame() noexcept;
+// For the layer's menu: what Streamline does, or why it does not (none without the Streamline backend).
+[[nodiscard]] std::optional<std::string> status();
+// A line for the frame-rate report (debug).
+void line(f64 frames);
+// The real SlfgCalls entries, and slfg's entries in PresentHooks, host's CreateCalls, PresentCalls and ShowCalls
+// (each table read, its slfg entries set, put back). Nothing calls it before host-21.
+void install();
+
 namespace detail {
+// DLSS-G's error callback of a present.
+void present_error(const i32* error);
+// Rust's {:?} of an f32.
+[[nodiscard]] std::string f32_debug(f32 v);
 // Frame numbers given to Streamline are 32-bit and never 0.
 [[nodiscard]] constexpr u32 index(u64 frame) noexcept {
   const u32 low = static_cast<u32>(frame);
@@ -160,7 +209,8 @@ namespace detail {
 [[nodiscard]] bool same_path(const std::string& a, const std::string& b);
 // Streamline's log callback.
 void log_message(u32 kind, const char* message);
-// The process-once state forgotten (tests, refdiff): the library is not freed (the Rust's statics never are).
+// The process-once state forgotten (tests, refdiff): the library is not freed (the Rust's statics never are); the
+// present's state dropped (its kept inputs let go in order) and its counts and once-only lines forgotten.
 void reset_for_tests();
 }  // namespace detail
 

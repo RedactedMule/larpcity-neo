@@ -17,6 +17,7 @@
 #include "larp/gpu/draw_tables.h"
 #include "larp/gpu/list.h"
 #include "larp/gpu/pipeline.h"
+#include "larp/shader/emit/shader.h"
 
 namespace larp::gpu::draw {
 
@@ -97,6 +98,28 @@ struct BindReal {
   static void sampler_tables(const State& st, const HostList* list, std::span<const shader::UsedResource> used,
                              bool compute) {
     draw::sampler_tables(st, list, used, compute);
+  }
+  static u32 table_word(const State& st, bool compute, u8 slot, u32 dword,
+                        std::span<const std::pair<u8, u32>> made) {
+    if (const auto word = direct_table_word(st, compute, slot, dword, made)) return *word;
+    static std::once_flag flag;
+    warn_once(flag, "draw: unbound direct table entry, using the null view");
+    return shader::emit::shader::view_title_limit();
+  }
+  static std::optional<TableRoot> table_root(State& st, const HostList* list, bool compute,
+                                             const shader::resource::TableCbv& view,
+                                             std::span<const std::pair<u8, u32>> made) {
+    const auto& slots = st.table_slots[compute ? 1 : 0];
+    if (view.slot < slots.size() && std::ranges::any_of(made, [&](auto m) { return m.first == view.slot; })) {
+      const auto& d = slots[view.slot].described;
+      const At at = d.kind == Described::Kind::Persistent ? At{true, static_cast<u32>(d.value)} : At{false, view.slot};
+      const Built& b = built_ref(st, compute, at);
+      const u32 k = view.dword / 8;
+      if (const auto it = b.constants.find(k); it != b.constants.end() && k < b.words.size())
+        return draw::root_view(list, b.words[k], it->second, view);
+    }
+    // Null view or an entry beyond the table.
+    return draw::root_view(list, 0, TableConstants{}, view);
   }
   static u32 view_bias(State& st, bool compute, u8 slot) {
     return draw::view_bias(st.roots_ref(compute), st.upload_blocks, slot,

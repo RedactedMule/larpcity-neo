@@ -162,11 +162,10 @@ std::optional<Feature> make_feature(ID3D12GraphicsCommandList* list, const Made&
     }
     case Generator::Fsr:
     case Generator::Ditto: {
-      std::expected<FsrfgContext, std::string> c =
-          calls().fsrfg_make
-              ? calls().fsrfg_make(library(generator), {picture.width, picture.height}, picture.format, render,
-                                   made.flags)
-              : std::expected<FsrfgContext, std::string>(std::unexpected(std::string(kNotInThisBuild)));
+      const std::array<u32, 2> size{picture.width, picture.height};
+      std::expected<fsrfg::Context, std::string> c =
+          calls().fsrfg_make ? calls().fsrfg_make(library(generator), size, picture.format, render, made.flags)
+                             : fsrfg::Context::make(library(generator), size, picture.format, render, made.flags);
       if (c) {
         of.emplace(std::in_place_index<1>, std::move(*c));
       } else {
@@ -177,9 +176,10 @@ std::optional<Feature> make_feature(ID3D12GraphicsCommandList* list, const Made&
       break;
     }
     case Generator::Mvfg: {
-      std::expected<MvfgContext, std::string> c =
-          calls().mvfg_make ? calls().mvfg_make({picture.width, picture.height}, picture.format, render)
-                            : std::expected<MvfgContext, std::string>(std::unexpected(std::string(kNotInThisBuild)));
+      const std::array<u32, 2> size{picture.width, picture.height};
+      std::expected<mvfg::Context, std::string> c =
+          calls().mvfg_make ? calls().mvfg_make(size, picture.format, render)
+                            : mvfg::Context::make(size, picture.format, render);
       if (c) {
         of.emplace(std::in_place_index<2>, std::move(*c));
       } else {
@@ -196,7 +196,7 @@ std::optional<Feature> make_feature(ID3D12GraphicsCommandList* list, const Made&
     say(1, std::format("DLSS frame generation: feature made picture={} render={} generated_each={}", picture_text(picture),
                        render_text(render), generated_each()));
   } else if (of->index() == 1) {
-    const FsrfgContext& context = std::get<1>(*of);
+    const fsrfg::Context& context = std::get<1>(*of);
     if (generator == Generator::Fsr) {
       detail::State& s = detail::state();
       const std::lock_guard<std::mutex> g(s.fsr_runs_lock);
@@ -206,7 +206,7 @@ std::optional<Feature> make_feature(ID3D12GraphicsCommandList* list, const Made&
                        name(generator), picture_text(picture), render_text(render), made.flags, context.provider,
                        context.memory / (u64{1} << 20)));
   } else {
-    const MvfgContext& context = std::get<2>(*of);
+    const mvfg::Context& context = std::get<2>(*of);
     say(1, std::format("MVFG frame generation: context made picture={} render={} card_memory_mb={} generated_each={}",
                        picture_text(picture), render_text(render), context.memory / (u64{1} << 20), generated_each()));
   }

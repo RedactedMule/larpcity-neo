@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "check.h"
+#include "larp/gpu/safecopy.h"
 #include "larp/gpu/host_defer.h"
 #include "larp/gpu/host_flights.h"
 #include "larp/gpu/host_list.h"
@@ -139,6 +140,9 @@ TEST(gpu_host_hand_back_late_line) {
   CK(g_said.empty());
   f.timing_on = [] { return false; };
   ho::set_flight_calls(f);
+  // The kernel-read and arena lines (h38) are said only with reads.
+  for (auto& n : larp::gpu::safecopy::arena_counts()) n.store(0);
+  for (auto& r : larp::gpu::safecopy::not_in_place_counts()) for (auto& n : r) n.store(0);
   ho::late_line(2.0);
   CK(g_said.size() == 6);
   CK(g_said[0].starts_with("submissions sent ahead per frame: 0.0 in 3.0 settles,"));

@@ -1,7 +1,8 @@
 // host.rs's threads of the line of flights (gpu-host-14b; host.rs 7099-7201 lander, late_helper, late_threads,
 // relay_wait, 7203-7287 RelayFetch, relay_worker): the lander resets the host lists of landed flights, the helper looks
 // at what queues hold after a landing, the relay lands flights as soon as the card has run them, and relay_wait has a
-// caller wait for the line until something is true of it.
+// caller wait for the line until something is true of it. Beside them, not the Rust's: the copy feeder, which sends
+// the fed heap's copies between submissions (host_sends.h's feed_copies).
 //
 // Not here: Host::relay_land (gpu-host-16b; a LandCalls entry until then); copystat's own_thread (diagnostics only);
 // the profiler zone of the helper.
@@ -88,6 +89,11 @@ struct LandCalls {
   // Host::relay_land: lands `items` taken from the front of the line (gpu-host-16b's; the real one until then says
   // so once and lets the items go).
   void (*relay_land)(std::vector<Late> items, std::optional<RelayFetchList>& fetch) = nullptr;
+  // perf_flags::opt_copy_feeder; the feeder's wait between rounds (kFeedEveryUs on a high-resolution timer of the
+  // thread's own); one round of it (feed_copies on host(), where there is one).
+  bool (*copy_feeder)() = nullptr;
+  void (*feed_wait)() = nullptr;
+  void (*feed_copies)() = nullptr;
 };
 [[nodiscard]] const LandCalls& land_calls() noexcept;
 // Sets the table: the entries given over the real ones (an unset entry: the real one).
@@ -104,8 +110,9 @@ void lander_step();
 void late_helper_step();
 [[noreturn]] void late_helper();
 
-// Starts the helper, the lander and the relay, once (after fill_land_hooks(); before: nothing). A thread that cannot
-// start: the helper's said, the others' a failure.
+// Starts the helper, the lander and the relay, once (after fill_land_hooks(); before: nothing), and the copy feeder
+// where LARP_OPT_COPY_FEEDER leaves it on. A thread that cannot start: the helper's and the feeder's said (without
+// the feeder each submission sends the copies, as without the switch), the others' a failure.
 void late_threads();
 
 // Waits until `done` says so of the line, looked at each time flights have landed. Counted as a settle for `why`, and
@@ -117,6 +124,15 @@ void relay_wait(usize why, const std::function<bool(const Line&)>& done);
 // fetch; relay_worker() makes those and runs steps forever (it returns at once without a host, or after fail).
 void relay_step(void* event, std::optional<RelayFetchList>& fetch);
 void relay_worker();
+
+// Microseconds between the copy feeder's rounds: a frame's copies go up in many small batches, and an idle round is
+// one atomic load.
+inline constexpr u64 kFeedEveryUs = 500;
+// The copy feeder: waits, then sends what of the fed heap's copies it may (feed_copies). One step; copy_feeder()
+// runs steps forever, as the relay (it returns at once without a host; a device lost ends the process at the
+// failure of a send, its own or another thread's).
+void copy_feeder_step();
+void copy_feeder();
 
 // Lets late_threads start the threads (host-21's install calls it; nothing else does).
 void fill_land_hooks() noexcept;

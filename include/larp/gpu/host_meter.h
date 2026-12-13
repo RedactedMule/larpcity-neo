@@ -1,4 +1,5 @@
-// host.rs's frame meter (larp-gpu at 06c7b857, host.rs 14549-15150): the profiler's plots at each present
+// host.rs's frame meter (larp-gpu at 06c7b857, host.rs 14549-15150, with the release patches upstream-open/0207
+// and 0208 of its report: rs-patched host.rs 14558-15154): the profiler's plots at each present
 // (Plots), the logged frame line's figures summed over every second since it was last said (Headline), and the
 // Meter counting presented frames: the one-second figures, the lines of the five-second report, the window's
 // caption. Pure text and arithmetic: every counter, other module's line, clock, log and window call is a
@@ -37,10 +38,14 @@ enum class Gauge : u16 {
 };
 [[nodiscard]] constexpr Gauge gauge_at(Gauge first, usize i) { return static_cast<Gauge>(static_cast<usize>(first) + i); }
 
-// The other modules' lines and per-frame calls the meter makes, in no order of their own.
+// The other modules' lines and per-frame calls the meter makes, in no order of their own. The last three are the
+// release patches': list::record_priority_line (upstream-open/0207, a report line), pipeline::
+// note_gameplay_frames(frames) and note_non_gameplay_window() (upstream-open/0208, each second: 500 or more draws
+// a frame, or fewer). host-21 maps them once list.rs's and pipeline.rs's parts are ported.
 enum class Side : u8 {
   OverlayFrame, CardzonesFrame, LateLine, HostmemSecond, HeapfeedLine, CopyLine, PresentsAheadLine, BackLine,
-  PagerLine, MipsLine, SlotfreeLine, MadeLog, AllocatorsLog, ReflexLine, CardzonesReport, MemoryLine, EveryReport
+  PagerLine, MipsLine, SlotfreeLine, MadeLog, AllocatorsLog, ReflexLine, CardzonesReport, MemoryLine, EveryReport,
+  RecordPriorityLine, PipelineGameplayFrames, PipelineNonGameplayWindow
 };
 
 // Times as nanoseconds of one monotonic clock (the Rust's Instant).

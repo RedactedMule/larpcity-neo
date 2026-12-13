@@ -1590,6 +1590,7 @@ int gpu_lookup_run(int argc, char** argv);
 int gpu_host_runs_run(int argc, char** argv);
 // tools/refdiff_gpu_host_pure.cpp: host.rs's pure helpers; -1 where the mode is not its.
 int gpu_host_pure_run(int argc, char** argv);
+int gpu_host_clock_run(int argc, char** argv);
 // tools/refdiff_gpu_host_retire.cpp: host.rs's retirement; -1 where the mode is not its.
 int gpu_host_retire_run(int argc, char** argv);
 // tools/refdiff_gpu_host_report.cpp: host.rs's report lines; -1 where the mode is not its.
@@ -1619,6 +1620,8 @@ int gpu_host_list_run(int argc, char** argv);
 int gpu_host_list2_run(int argc, char** argv);
 // tools/refdiff_gpu_dlssfg_switch.cpp: dlssfg.rs's switch and pacer; -1 where the mode is not its.
 int gpu_dlssfg_switch_run(int argc, char** argv);
+int gpu_dlssfg_streamline_run(int argc, char** argv);
+int gpu_dlssfg_present_run(int argc, char** argv);
 // tools/refdiff_gpu_dlssfg_presenting.cpp: dlssfg.rs's presenting side; -1 where the mode is not its.
 int gpu_dlssfg_presenting_run(int argc, char** argv);
 // tools/refdiff_gpu_dlssfg_feature.cpp: dlssfg.rs's feature; -1 where the mode is not its.
@@ -1665,10 +1668,47 @@ int gpu_host_cardwork_run(int argc, char** argv);
 // tools/refdiff_gpu_host_relay.cpp: host's card work before and after a submission; -1 where the mode is not
 // its.
 int gpu_host_relay_run(int argc, char** argv);
+// tools/refdiff_gpu_host_relayback.cpp: host's relay fetches and read_now; -1 where the mode is not its.
+int gpu_host_relayback_run(int argc, char** argv);
+// tools/refdiff_gpu_host_relayland.cpp: host's landing of flights and card_back; -1 where the mode is not its.
+int gpu_host_relayland_run(int argc, char** argv);
+// tools/refdiff_gpu_host_order.cpp: host's ordering of its queues and its sends; -1 where the mode is not its.
+int gpu_host_order_run(int argc, char** argv);
+// tools/refdiff_gpu_host_execute.cpp: host's submissions up to Host::submit; -1 where the mode is not its.
+int gpu_host_execute_run(int argc, char** argv);
+// tools/refdiff_gpu_host_pix.cpp: the PIX event stack and host's PIX events; -1 where the mode is not its.
+int gpu_host_pix_run(int argc, char** argv);
+// tools/refdiff_gpu_host_removal.cpp: host's device-removed report and target views; -1 where the mode is not its.
+int gpu_host_removal_run(int argc, char** argv);
+// tools/refdiff_gpu_host_submit.cpp: host's submissions (Host::submit); -1 where the mode is not its.
+int gpu_host_submit_run(int argc, char** argv);
 // tools/refdiff_gpu_host_late.cpp: host's landing of what flights did; -1 where the mode is not its.
 int gpu_host_late_run(int argc, char** argv);
 // tools/refdiff_gpu_host_lists.cpp: host's lists; -1 where the mode is not its.
 int gpu_host_lists_run(int argc, char** argv);
+// tools/refdiff_gpu_host_sends.cpp: host's sends ahead of a submission; -1 where the mode is not its.
+int gpu_host_sends_run(int argc, char** argv);
+// tools/refdiff_gpu_i18n.cpp: larp-core i18n.rs (English); -1 where the mode is not its.
+int gpu_i18n_run(int argc, char** argv);
+// tools/refdiff_gpu_copyline.cpp: host.rs's copy_line; -1 where the mode is not its.
+int gpu_copyline_run(int argc, char** argv);
+// tools/refdiff_gpu_halves.cpp, _rootsize.cpp, _byteviews.cpp: halves.rs, rootsize.rs, byteviews.rs; -1
+// where the mode is not theirs.
+int gpu_halves_run(int argc, char** argv);
+int gpu_rootsize_run(int argc, char** argv);
+int gpu_byteviews_run(int argc, char** argv);
+// tools/refdiff_gpu_made.cpp: made.rs; -1 where the mode is not its.
+int gpu_made_run(int argc, char** argv);
+// tools/refdiff_gpu_stall.cpp: stall.rs; -1 where the mode is not its.
+int gpu_stall_run(int argc, char** argv);
+// tools/refdiff_gpu_wcdemand.cpp: wcdemand.rs; -1 where the mode is not its.
+int gpu_wcdemand_run(int argc, char** argv);
+// tools/refdiff_gpu_queries.cpp: query.rs's recording half; -1 where the mode is not its.
+int gpu_queries_run(int argc, char** argv);
+// tools/refdiff_gpu_memory.cpp: memory.rs's title memory by address; -1 where the mode is not its.
+int gpu_memory_run(int argc, char** argv);
+// tools/refdiff_gpu_host_texsends.cpp: host's texture sends ahead of a submission; -1 where the mode is not its.
+int gpu_host_texsends_run(int argc, char** argv);
 // tools/refdiff_gpu_host_meter.cpp: host.rs's frame meter; -1 where the mode is not its.
 int gpu_host_meter_run(int argc, char** argv);
 // tools/refdiff_gpu_host_planes.cpp: host.rs's plane pass and twin copies; -1 where the mode is not its.
@@ -1715,6 +1755,20 @@ int gpu_rt_map_run(int argc, char** argv);
 int gpu_rt_show_run(int argc, char** argv);
 // tools/refdiff_gpu_rt_jobs.cpp: rt.rs's calls in place of the builder's; -1 where the mode is not its.
 int gpu_rt_jobs_run(int argc, char** argv);
+// tools/refdiff_gpu_rt_record.cpp: rt.rs's recording of host structure builds; -1 where the mode is not its.
+int gpu_rt_record_run(int argc, char** argv);
+// tools/refdiff_gpu_neo_card.cpp: Neo's common/0002 and 0003; -1 where the mode is not its.
+int gpu_neo_card_run(int argc, char** argv);
+// tools/refdiff_gpu_manifest_neo.cpp: Neo's common/0006; -1 where the mode is not its.
+int gpu_manifest_neo_run(int argc, char** argv);
+// tools/refdiff_gpu_samplers_places.cpp: Neo's upstream/0102; -1 where the mode is not its.
+int gpu_samplers_places_run(int argc, char** argv);
+// tools/refdiff_gpu_neo_blobs.cpp: Neo's common/0005; -1 where the mode is not its.
+int gpu_neo_blobs_run(int argc, char** argv);
+// tools/refdiff_gpu_pipeline_async.cpp: upstream-open/0208 in make.rs's `ready`; -1 where the mode is not its.
+int gpu_pipeline_async_run(int argc, char** argv);
+// tools/refdiff_gpu_pipeline_ahead.cpp: Neo common/0001 (pipeline/make/ahead.rs); -1 where the mode is not its.
+int gpu_pipeline_ahead_run(int argc, char** argv);
 // tools/refdiff_gpu_indirect.cpp: indirect.rs's clamp; -1 where the mode is not its.
 int gpu_indirect_run(int argc, char** argv);
 // tools/refdiff_gpu_draw.cpp: draw.rs; -1 where the mode is not its.
@@ -1771,6 +1825,10 @@ int gpu_sharpen_pass_run(int argc, char** argv);
 int gpu_mvfg_run(int argc, char** argv);
 // tools/refdiff_gpu_slfg_init.cpp: slfg.rs part 1; -1 where the mode is not its.
 int gpu_slfg_init_run(int argc, char** argv);
+// The same file: slfg.rs part 2; -1 where the mode is not its.
+int gpu_slfg_present_run(int argc, char** argv);
+// tools/refdiff_gpu_pix.cpp: pix/'s decoding and texevents.rs's placed_in; -1 where the mode is not its.
+int gpu_pix_run(int argc, char** argv);
 // tools/refdiff_gpu_draw_indirect.cpp: draw.rs's State::execute_indirect; -1 where the mode is not its.
 int gpu_draw_indirect_run(int argc, char** argv);
 
@@ -1781,6 +1839,7 @@ int gpu_run(int argc, char** argv) {
   if (const int lookup = gpu_lookup_run(argc, argv); lookup >= 0) return lookup;
   if (const int host_runs = gpu_host_runs_run(argc, argv); host_runs >= 0) return host_runs;
   if (const int host_pure = gpu_host_pure_run(argc, argv); host_pure >= 0) return host_pure;
+  if (const int host_clock = gpu_host_clock_run(argc, argv); host_clock >= 0) return host_clock;
   if (const int host_retire = gpu_host_retire_run(argc, argv); host_retire >= 0) return host_retire;
   if (const int host_report = gpu_host_report_run(argc, argv); host_report >= 0) return host_report;
   if (const int host_device = gpu_host_device_run(argc, argv); host_device >= 0) return host_device;
@@ -1804,8 +1863,27 @@ int gpu_run(int argc, char** argv) {
   if (const int host_settle = gpu_host_settle_run(argc, argv); host_settle >= 0) return host_settle;
   if (const int host_cardwork = gpu_host_cardwork_run(argc, argv); host_cardwork >= 0) return host_cardwork;
   if (const int host_relay = gpu_host_relay_run(argc, argv); host_relay >= 0) return host_relay;
+  if (const int host_relayback = gpu_host_relayback_run(argc, argv); host_relayback >= 0) return host_relayback;
+  if (const int host_relayland = gpu_host_relayland_run(argc, argv); host_relayland >= 0) return host_relayland;
+  if (const int host_order = gpu_host_order_run(argc, argv); host_order >= 0) return host_order;
+  if (const int host_execute = gpu_host_execute_run(argc, argv); host_execute >= 0) return host_execute;
+  if (const int host_pix = gpu_host_pix_run(argc, argv); host_pix >= 0) return host_pix;
+  if (const int host_removal = gpu_host_removal_run(argc, argv); host_removal >= 0) return host_removal;
+  if (const int host_submit = gpu_host_submit_run(argc, argv); host_submit >= 0) return host_submit;
   if (const int host_late = gpu_host_late_run(argc, argv); host_late >= 0) return host_late;
   if (const int host_lists = gpu_host_lists_run(argc, argv); host_lists >= 0) return host_lists;
+  if (const int host_sends = gpu_host_sends_run(argc, argv); host_sends >= 0) return host_sends;
+  if (const int i18n = gpu_i18n_run(argc, argv); i18n >= 0) return i18n;
+  if (const int copyline = gpu_copyline_run(argc, argv); copyline >= 0) return copyline;
+  if (const int halves = gpu_halves_run(argc, argv); halves >= 0) return halves;
+  if (const int rootsize = gpu_rootsize_run(argc, argv); rootsize >= 0) return rootsize;
+  if (const int byteviews = gpu_byteviews_run(argc, argv); byteviews >= 0) return byteviews;
+  if (const int made = gpu_made_run(argc, argv); made >= 0) return made;
+  if (const int stall = gpu_stall_run(argc, argv); stall >= 0) return stall;
+  if (const int wcdemand = gpu_wcdemand_run(argc, argv); wcdemand >= 0) return wcdemand;
+  if (const int queries = gpu_queries_run(argc, argv); queries >= 0) return queries;
+  if (const int memory = gpu_memory_run(argc, argv); memory >= 0) return memory;
+  if (const int host_texsends = gpu_host_texsends_run(argc, argv); host_texsends >= 0) return host_texsends;
   if (const int host_meter = gpu_host_meter_run(argc, argv); host_meter >= 0) return host_meter;
   if (const int host_planes = gpu_host_planes_run(argc, argv); host_planes >= 0) return host_planes;
   if (const int host_present = gpu_host_present_run(argc, argv); host_present >= 0) return host_present;
@@ -1813,6 +1891,8 @@ int gpu_run(int argc, char** argv) {
   if (const int host_window = gpu_host_window_run(argc, argv); host_window >= 0) return host_window;
   if (const int host_gone = gpu_host_gone_run(argc, argv); host_gone >= 0) return host_gone;
   if (const int dlssfg_switch = gpu_dlssfg_switch_run(argc, argv); dlssfg_switch >= 0) return dlssfg_switch;
+  if (const int dlssfg_streamline = gpu_dlssfg_streamline_run(argc, argv); dlssfg_streamline >= 0) return dlssfg_streamline;
+  if (const int dlssfg_switch = gpu_dlssfg_present_run(argc, argv); dlssfg_switch >= 0) return dlssfg_switch;
   if (const int dlssfg_presenting = gpu_dlssfg_presenting_run(argc, argv); dlssfg_presenting >= 0) {
     return dlssfg_presenting;
   }
@@ -1855,6 +1935,8 @@ int gpu_run(int argc, char** argv) {
   if (const int sharpen2 = gpu_sharpen_pass_run(argc, argv); sharpen2 >= 0) return sharpen2;
   if (const int mvfg = gpu_mvfg_run(argc, argv); mvfg >= 0) return mvfg;
   if (const int slfg1 = gpu_slfg_init_run(argc, argv); slfg1 >= 0) return slfg1;
+  if (const int slfg2 = gpu_slfg_present_run(argc, argv); slfg2 >= 0) return slfg2;
+  if (const int pix = gpu_pix_run(argc, argv); pix >= 0) return pix;
   if (const int indirect9 = gpu_draw_indirect_run(argc, argv); indirect9 >= 0) return indirect9;
   if (const int safecopy_a2 = gpu_safecopy_run(argc, argv); safecopy_a2 >= 0) return safecopy_a2;
   if (const int texture_a3 = gpu_texture_run(argc, argv); texture_a3 >= 0) return texture_a3;
@@ -1873,6 +1955,13 @@ int gpu_run(int argc, char** argv) {
   if (const int rt_a11 = gpu_rt_map_run(argc, argv); rt_a11 >= 0) return rt_a11;
   if (const int rt_a12 = gpu_rt_show_run(argc, argv); rt_a12 >= 0) return rt_a12;
   if (const int rt_a13 = gpu_rt_jobs_run(argc, argv); rt_a13 >= 0) return rt_a13;
+  if (const int rt_a14 = gpu_rt_record_run(argc, argv); rt_a14 >= 0) return rt_a14;
+  if (const int neo_cm = gpu_neo_card_run(argc, argv); neo_cm >= 0) return neo_cm;
+  if (const int neo_n6 = gpu_manifest_neo_run(argc, argv); neo_n6 >= 0) return neo_n6;
+  if (const int neo_n2 = gpu_samplers_places_run(argc, argv); neo_n2 >= 0) return neo_n2;
+  if (const int neo_n5 = gpu_neo_blobs_run(argc, argv); neo_n5 >= 0) return neo_n5;
+  if (const int async_n8 = gpu_pipeline_async_run(argc, argv); async_n8 >= 0) return async_n8;
+  if (const int ahead_n1 = gpu_pipeline_ahead_run(argc, argv); ahead_n1 >= 0) return ahead_n1;
   if (const int indirect_a1 = gpu_indirect_run(argc, argv); indirect_a1 >= 0) return indirect_a1;
   if (argc >= 3 && std::strcmp(argv[1], "gpu-leaves") == 0) return gpu_leaves_cases(std::strtoull(argv[2], nullptr, 10));
   if (argc >= 3 && std::strcmp(argv[1], "gpu-barriers") == 0)

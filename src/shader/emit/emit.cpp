@@ -12,6 +12,7 @@ namespace larp::shader::emit {
 
 namespace detail {
 thread_local bool lane_pairs = false;
+thread_local std::optional<u32> table_cbv_limit;
 }
 
 namespace {
@@ -101,7 +102,30 @@ bool host_uses_wave32() noexcept {
   return g_host_max_wave.load(std::memory_order_relaxed) == 32;
 }
 
+// lower.rs HOST_NVIDIA (Neo patch upstream/0105).
+namespace {
+std::atomic<bool> g_host_nvidia{false};
+std::atomic<bool> g_host_native_f16{false};
+}
+
+void set_host_nvidia(bool nvidia) noexcept { g_host_nvidia.store(nvidia, std::memory_order_relaxed); }
+
+bool host_nvidia() noexcept { return g_host_nvidia.load(std::memory_order_relaxed); }
+
 u32 parse_shader_opt(std::optional<std::string_view> value) noexcept {
+  if (value == "direct") return kOptAll | kOptFuse | kOptSift | kOptDirectWords;
+  if (value == "ping") return kOptAll | kOptFuse | kOptSift | kOptPing;
+  if (value == "sift") return kOptAll | kOptFuse | kOptSift;
+  if (value == "address") return kOptAll | kOptFuse | kOptSift | kOptAddress;
+  if (value == "combined") return kOptAll | kOptFuse | kOptSift | kOptAddress | kOptZeroPair | kOptPing;
+  if (value == "looptables") return parse_shader_opt("combined") | kOptLoopTables;
+  if (value == "dynamic") return parse_shader_opt("combined") | kOptDynamicSmem;
+  if (value == "defer") return parse_shader_opt("dynamic") | kOptDefer;
+  if (value == "pages") return parse_shader_opt("combined") | kOptPages;
+  if (value == "waves") return parse_shader_opt("combined") | kOptWaves;
+  if (value == "zeropair") return kOptAll | kOptFuse | kOptSift | kOptZeroPair;
+  if (value == "guards") return kOptAll | kOptFuse | kOptGuards;
+  if (value == "fuse") return kOptAll | kOptFuse;
   const auto n = parsed(value);
   return n ? *n & kOptAll : kOptAll;
 }
@@ -135,6 +159,39 @@ u32 shader_opt() {
     return parse_shader_opt(v ? std::optional<std::string_view>(*v) : std::nullopt);
   }();
   return passes;
+}
+
+void set_host_native_f16(bool supported) noexcept {
+  g_host_native_f16.store(supported, std::memory_order_relaxed);
+}
+
+TranslationOptions translation_options() {
+  static const bool convert = env("LARP_NATIVE_F16") == "convert";
+  static const TranslationOptions requested = {
+      env("LARP_FAST_MINMAX") == "1", env("LARP_MESH_COUNTS") == "1", convert || env("LARP_NATIVE_F16") == "1"};
+  TranslationOptions result = requested;
+  static const bool sdk = env("LARP_DXIL_LAYOUT") == "sdk";
+  result.sdk_layout = sdk;
+  result.convert_half = convert;
+  result.supports_f16 = requested.native_f16 && g_host_native_f16.load(std::memory_order_relaxed);
+  static const bool compact = env("LARP_COMPACT_HALF") == "1";
+  static const bool wide = env("LARP_WIDE_SMEM") == "1";
+  static const bool bounds = env("LARP_TABLE_BOUNDS") == "1";
+  result.table_bounds = bounds;
+  result.wide_smem = wide;
+  result.compact_half = compact;
+  static const bool fixed = env("LARP_ROOT_CBV") == "fixed";
+  result.fixed_cbv = fixed;
+  // Explicit root-budget retries and replacement shaders need the original
+  // interface. Do not stack the two independent root promotions.
+  result.direct_words = (shader_opt() & kOptDirectWords) && !detail::table_cbv_limit && !table_cbv_limit();
+  return result;
+}
+
+u32 table_cbv_limit() {
+  static const auto mode = env("LARP_ROOT_CBV");
+  static const bool on = mode == "1" || mode == "fixed";
+  return detail::table_cbv_limit.value_or(on ? resource::kTableCbvLimit : 0u);
 }
 
 u32 corner_index_mask() {

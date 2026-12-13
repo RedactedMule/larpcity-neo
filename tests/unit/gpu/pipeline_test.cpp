@@ -7,6 +7,8 @@
 #include <d3d12.h>
 
 #include <atomic>
+#include <barrier>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -16,7 +18,10 @@
 #include <vector>
 
 #include "check.h"
+#include "larp/gpu/pipeline_neighbors.h"
+#include "larp/gpu/live_pipeline.h"
 #include "larp/core/hash.h"
+#include "larp/gpu/mesh_pair.h"
 #include "larp/gpu/device.h"
 #include "larp/gpu/pipeline_parts.h"
 #include "larp/gpu/pipeline_state.h"
@@ -304,6 +309,30 @@ TEST(gpu_pipeline_queue_takes_the_asked_for_first) {
   detail::forget_shared();
 }
 
+TEST(gpu_direct_word_plan_without_list_srv) {
+  pl::Translated t;
+  t.host.user_data.push_back({12, 3, static_cast<shader::RootType>(shader::resource::kUserTableWord), 8});
+  const auto plan = pl::Plan::of(t);
+  CHECK(plan.lists && plan.tables.size() == 1 && plan.tables.front().slot == 3);
+  CHECK(pl::root_dwords(t.host, nullptr) == 16);
+}
+
+TEST(gpu_table_cbv_plan_and_root_budget) {
+  pl::Translated t;
+  t.host.table_cbvs.push_back({3, 8, 64, 0});
+  t.host.user_data.push_back({55, 3, static_cast<shader::RootType>(shader::resource::kUserTableBias), 8});
+  const auto plan = pl::Plan::of(t);
+  CHECK(plan.lists && plan.tables.size() == 1 && plan.tables.front().slot == 3);
+  t.host.root_cbvs = {1, 2};
+  t.host.root_srvs = {gpu::kSlotTables};
+  t.host.root_uavs = {3};
+  CHECK(pl::root_dwords(t.host, nullptr) == 64);
+  t.host.table_cbvs.push_back({4, 0, 8, 0});
+  CHECK(pl::root_dwords(t.host, nullptr) == 66);
+  t.host.user_data.front().index = 56;
+  CHECK(pl::root_dwords(t.host, nullptr) == 70);
+}
+
 TEST(gpu_shader_cache_entries_round_trip) {
   gpu::HostShader s;
   s.stage = shader::HwStage::Ps;
@@ -323,12 +352,14 @@ TEST(gpu_shader_cache_entries_round_trip) {
   s.half_views.emplace_back(u8{5}, 77u);
   s.half_accesses = 3;
   s.constant_reads.push_back({2, 4, 6, 8});
+  s.table_cbvs.push_back({2, 4, 6, 8});
   s.slot_views.emplace_back(u8{6}, 99u);
   const std::vector<u8> bytes = sc::detail::encode(s);
   CHECK(std::memcmp(bytes.data(), "VSH1", 4) == 0 && bytes[4] == 5);
   const auto back = sc::detail::decode(bytes);
   REQUIRE(back.has_value());
   CHECK(sc::detail::encode(*back) == bytes);
+  CHECK(back->table_cbvs == s.table_cbvs);
   CHECK(back->stage == s.stage && back->dxil == s.dxil && back->user_data.size() == 2);
   CHECK(static_cast<u32>(back->user_data[0].root) == 3 && static_cast<u32>(back->user_data[1].root) == 9);
   CHECK(back->static_samplers[0].mip_lod_bias == -0.5f && back->root_uavs == s.root_uavs);
@@ -373,7 +404,7 @@ TEST(gpu_shader_cache_is_in_front_of_the_translator) {
   // One that does not translate: the translator's words, and nothing kept.
   const auto bad = sc::host_shader(container(0x0300'0000));
   REQUIRE(!bad.has_value());
-  CHECK(bad.error() == "converter shader.dxil v2: no such program");
+  CHECK(bad.error() == "converter shader.dxil v" + std::to_string(sc::kVersion) + ": no such program");
   CHECK(!sc::host_shader(container(0x0300'0000)).has_value() && g_translations == 8);
 }
 
@@ -502,6 +533,44 @@ TEST(gpu_pipeline_objects_through_the_device) {
   CHECK(counts.created_compute >= 3 && counts.created_graphics >= 1 && counts.workers >= 2);
 }
 
+TEST(gpu_pipeline_live_ownership_and_retry) {
+  struct Fake {
+    std::atomic<unsigned>& released;
+    void Release() { ++released; delete this; }
+  };
+  std::atomic<unsigned> made{0}, released{0};
+  pl::detail::LivePipelines<unsigned, Fake> cache;
+  const auto create = [&] {
+    ++made;
+    return new Fake{released};
+  };
+  CHECK(!cache.acquire(7, []() -> Fake* { return nullptr; }));
+  std::array<std::shared_ptr<Fake>, 12> owners{};
+  std::barrier start(12);
+  {
+    std::vector<std::jthread> threads;
+    for (usize i = 0; i < owners.size(); ++i) {
+      threads.emplace_back([&, i] {
+        start.arrive_and_wait();
+        owners[i] = cache.acquire(7, create);
+      });
+    }
+  }
+  CHECK(made == 1);
+  for (const auto& p : owners) CHECK(p && p == owners[0]);
+  auto other = cache.acquire(8, create);
+  CHECK(other && other != owners[0]);
+  auto last = owners[0];
+  owners.fill(nullptr);
+  CHECK(released == 0);
+  last.reset();
+  CHECK(released == 1);
+  CHECK(cache.acquire(7, create) != other);
+  CHECK(made == 3 && released == 2);
+  other.reset();
+  CHECK(released == 3);
+}
+
 TEST(gpu_pipeline_host_pipelines_by_the_workers) {
   if (!host_device()) {
     std::printf("  (no host D3D12 device: host pipelines not tested)\n");
@@ -545,12 +614,21 @@ TEST(gpu_pipeline_host_pipelines_by_the_workers) {
   CHECK(host->compute && host->pso != nullptr && host->root != nullptr && host->stages.size() == 1);
   CHECK(host->name == pl::named(pl::shaders_of(compute)) && !host->stages[0].user_data);
   CHECK(pl::blobs::made() == made + 1 && pl::quad_pipeline(compute) == nullptr);
-  // Its blob goes to disk, and the same pipeline made again is loaded from it.
+  // A second owner takes either a fresh driver object from disk or the
+  // resident one. Blob accounting must reflect only actual driver calls.
+  const bool sharing = pl::detail::env("LARP_SHARE_LIVE_PSO") == "1";
+  const u64 shared = pl::blobs::shared_count();
+  const u64 reloads = sharing ? 0u : 1u;
   REQUIRE(until([] { return pl::blobs::detail::counts().written >= 1 && pl::blobs::detail::counts().queue == 0; }));
   {
     const auto again = pl::HostPipeline::make(pl::shaders_of(compute), nullptr, false);
     REQUIRE(again != nullptr);
-    CHECK(pl::blobs::loaded() == loaded + 1 && pl::blobs::made() == made + 1);
+    CHECK(pl::blobs::loaded() == loaded + reloads && pl::blobs::made() == made + 1);
+    CHECK(pl::blobs::shared_count() == shared + (sharing ? 1u : 0u));
+    if (sharing) {
+      CHECK(again->pso == host->pso && again->shared_pso && again->root == host->root);
+      CHECK(pl::blobs::take_last_name().has_value());
+    }
   }
 
   // A graphics pipeline nothing asks for is made for its blob and released;
@@ -567,7 +645,7 @@ TEST(gpu_pipeline_host_pipelines_by_the_workers) {
   REQUIRE(drawn != nullptr);
   CHECK(!drawn->compute && drawn->stages.size() == 2 && drawn->samples == 1 && !drawn->rects);
   CHECK(drawn->state.starts_with("depth false write 0 func 8; stencil false"));
-  CHECK(pl::blobs::loaded() == loaded + 2 && pl::blobs::made() == made + 2);
+  CHECK(pl::blobs::loaded() == loaded + reloads + 1 && pl::blobs::made() == made + 2);
   CHECK(pl::make::detail::counts().kept_for_draws == before.kept_for_draws + 1);
   CHECK(pl::host_pipeline(graphics) == drawn);
   // The same creation again is the same pipeline, made already.
@@ -1701,6 +1779,73 @@ TEST(gpu_pipeline_make_queue_lanes_and_makers) {
     CHECK(!d::boost_maker_in(*p, locks, marks, raise) && raised.size() == 1);
   }
   {
+    using larp::gpu::pipeline::neighbors::Ranked;
+    const std::string id(32, 'a');
+    const auto line = "B " + id + "\n";
+    const auto both = line + "Q " + id + "\n";
+    auto plan = Ranked::parse(both);
+    CHECK(!plan.take("unknown", {}, true).drawn);
+    CHECK(plan.take(id, {}, false).drawn);
+    CHECK(!plan.take(id, {}, false).quad);
+    CHECK(plan.take(id, {}, true).quad);
+    CHECK(!plan.take(id, {}, true).drawn && !plan.take(id, {}, true).quad);
+    const auto prior = Ranked::parse(both).take(id, {true, true}, true);
+    CHECK(!prior.drawn && !prior.quad);
+    CHECK(Ranked::parse(line + line).bases.empty());
+    CHECK(Ranked::parse(both + "B ").variants.empty());
+    CHECK(Ranked::parse("B " + std::string(32, 'z') + "\n").bases.empty());
+    CHECK(Ranked::parse("X " + id + "\n").bases.empty());
+    std::string full;
+    for (unsigned i = 0; i < 65; ++i) {
+      const auto number = std::to_string(i);
+      full += "B " + std::string(32 - number.size(), 'a') + number + "\n";
+      if (i == 63) CHECK(Ranked::parse(full).bases.size() == 64);
+    }
+    CHECK(Ranked::parse(full).bases.empty());
+  }
+  {
+    larp::gpu::pipeline::neighbors::NeighborBudget budget{1, 1};
+    std::array<larp::gpu::pipeline::neighbors::PriorDraw, 10> history{};
+    CHECK(!budget.select(history, 0, true).drawn);
+    history[0] = {true, true};
+    history[2] = {true, false};
+    CHECK(!budget.select(history, 0, true).quad);
+    larp::gpu::pipeline::neighbors::StateUse state;
+    CHECK(!state.frequent());
+    state.note(true);
+    for (int i = 0; i < 24; ++i) state.note(false);
+    CHECK(state.frequent());
+    state.note(false);
+    CHECK(!state.frequent());
+    auto filtered = budget;
+    const auto masked = filtered.select(history, 1, true, state.frequent());
+    CHECK(!masked.drawn && masked.quad && filtered.bases == 1 && filtered.variants == 0);
+    state.note(true);
+    CHECK(state.frequent());
+    CHECK(filtered.select(history, 1, true, state.frequent()).drawn);
+    const auto picked = budget.select(history, 1, true);
+    CHECK(picked.drawn && picked.quad);
+    const auto capped = budget.select(history, 1, true);
+    CHECK(!capped.drawn && !capped.quad);
+    budget = {};
+    CHECK(!budget.select(history, 1, false).quad);
+    history[1] = {true, true};
+    CHECK(!budget.select(history, 1, true).quad);
+    history.fill({true, false});
+    history[0] = history[2] = {};
+    CHECK(budget.select(history, 0, false).drawn);
+    CHECK(budget.select(history, 0, false, false).drawn);
+    history[3] = {};
+    CHECK(!budget.select(history, 0, false).drawn);
+    CHECK(!budget.select(history, history.size(), true).quad);
+  }
+  {
+    CHECK(d::can_defer_warmup(false, false, false, 1, false));
+    CHECK(!d::can_defer_warmup(false, false, false, 0, false));
+    CHECK(!d::can_defer_warmup(false, false, false, 1, true));
+    CHECK(!d::can_defer_warmup(true, false, false, 1, false));
+    CHECK(!d::can_defer_warmup(false, true, false, 1, false));
+    CHECK(!d::can_defer_warmup(false, false, true, 1, false));
     // A pipeline the manifest passes over is made if a draw asks meanwhile.
     using Made = std::optional<int>;
     const auto never = []() -> std::pair<Made, bool> {
@@ -1756,4 +1901,26 @@ TEST(gpu_pipeline_make_queue_lanes_and_makers) {
     CHECK(w->needs_blob_only(pressed) &&
           pl::manifest::warm_decision(pl::manifest::Mode::On, true, true, true) == pl::manifest::Warm::Skip);
   }
+}
+
+TEST(mesh_pair_requires_both_exact_sources_and_intact_outputs) {
+  using namespace larp;
+  namespace pair = larp::gpu::mesh_pair;
+  std::array<u8, 32> a{'D','X','B','C'};
+  a[24] = 32;
+  auto b = a;
+  b[8] = 1;
+  const auto key = pair::identity(a, b);
+  auto packed = pair::encode(key, b, a);
+  auto decoded = pair::decode(packed, key);
+  REQUIRE(decoded);
+  CHECK(std::ranges::equal((*decoded)[0], b));
+  CHECK(std::ranges::equal((*decoded)[1], a));
+  CHECK(!pair::decode(packed, pair::identity(b, a)));
+  for (usize n = 0; n < packed.size(); ++n)
+    CHECK(!pair::decode(std::span(packed).first(n), key));
+  packed[48] ^= 1;
+  CHECK(!pair::decode(packed, key));
+  b[24] = 30;
+  CHECK(!pair::decode(pair::encode(key, b, a), key));
 }

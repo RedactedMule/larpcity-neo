@@ -579,6 +579,7 @@ std::optional<std::pair<V, V>> Lower::table_constants(const resource::Source& sr
 // buffer `h` (`table_constants`), as the load's result: four
 // floats to read as integers.
 V Lower::constants_row(V h, V at, u32 row) {
+  if (x_.options.table_bounds) return s_.table_row(cur_, h, at, row);
   const usize c = cur_;
   const V k = s_.m.i32_const(row << 4);
   const V byte = s_.m.bin(c, Bin::Add, at, k);
@@ -883,6 +884,11 @@ V Lower::shift_at(V index) {
 V Lower::shifted(V off, V shift) {
   const usize c = cur_;
   const V biased = s_.m.bin(c, Bin::Add, off, shift);
+  // For unsigned addition without carry the sum is >= both operands.
+  // With carry it is < both operands. Keep the original offset in that
+  // case, including for offsets that name a word before the view.
+  if (emit::shader_opt() & kOptAddress)
+    return s_.op(c, "binary.i32", Attr::ReadNone, s_.t.i32, 39, {off, biased});
   const V wrapped = s_.m.cmp(c, pred::kIult, biased, shift);
   return s_.m.select(c, wrapped, off, biased);
 }
@@ -998,6 +1004,31 @@ V Lower::heap_index(resource::Site load, u8 first, bool sampler) {
     fail("a descriptor outside the heaps");
   }
   const RootType root = x_.native.layout[a.param].root;
+  // The list lookup is (address >> 5). Only a fixed, named entry can
+  // be read once by the host. Dynamic and per-lane paths stay on the GPU.
+  if (x_.options.direct_words && !sampler && root == RootType::Table && !a.dynamic &&
+      !contains(x_.res.waterfall.loads, load)) {
+    const RootParam& rp = x_.native.layout[a.param];
+    const u32 byte = a.offset + 4u * first;
+    const u32 word = byte / 4;
+    const auto direct = static_cast<RootType>(resource::kUserTableWord);
+    if (byte % 32 == 0 && byte < 32 * 16384 &&
+        std::ranges::any_of(x_.native.used, [&](const UsedResource& u) {
+          return u.root == RootType::Table && u.slot == rp.slot && u.user_data == rp.user_data &&
+                 u.table_offset_dwords == word;
+        })) {
+      u32 count = 0;
+      for (const auto& [pos, u] : user_reads_) {
+        if (u.root != direct) continue;
+        if (u.slot == rp.slot && u.dword == word) return user_at(pos);
+        ++count;
+      }
+      // Graphics stages share a 64-word root signature. Mesh stages
+      // often carry more root views, so reserve an extra row for them.
+      const u32 limit = x_.native.stage == HwStage::Cs ? 12u : x_.native.stage == HwStage::Ms ? 4u : 8u;
+      if (count < limit) return host_word(direct, rp.slot, word);
+    }
+  }
   const ir::Inst& li = x_.p.blocks[load.first].insts[load.second];
   const auto* fields = std::get_if<gfx10::fields::Smem>(&li.fields);
   if (fields == nullptr) {
@@ -1028,6 +1059,9 @@ V Lower::heap_index(resource::Site load, u8 first, bool sampler) {
 // (`shader::view_title_limit`, a null slot).
 V Lower::heap_slot(RootType root, V addr, bool sampler) {
   const usize c = cur_;
+  if (x_.options.table_bounds && !sampler && root == RootType::Table) {
+    return as_int(s_.m.extract(c, s_.table_slot(c, addr), 0));
+  }
   const V shift = s_.m.i32_const(sampler ? 4 : 5);
   const V index = s_.m.bin(c, Bin::LShr, addr, shift);
   if (sampler) {

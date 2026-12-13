@@ -2,8 +2,10 @@
 // the line's landable front (the writes in hand, the line settling), waiting for the first flight's fence otherwise
 // (a sleep where the fence's event cannot be set), and woken on an empty line by a flight; the lander's step resetting
 // landed lists (now and once woken); the helper's step after a poke; relay_wait counting a settle and its wait, and
-// the compute queue settled; late_threads starting nothing until fill_land_hooks, then the three threads once, and a
-// lander that cannot start a failure; relay_worker without a host or an event. Every table and the line are put back.
+// the compute queue settled; late_threads starting nothing until fill_land_hooks, then the three threads once (and the
+// copy feeder where its switch is on, said where it cannot start), and a lander that cannot start a failure;
+// relay_worker without a host or an event; the copy feeder's step a wait then a round, and the feeder without a host.
+// Every table and the line are put back.
 #include "larp/gpu/shadow_copy.h"
 #include "larp/gpu/shadow_lookup.h"
 
@@ -44,6 +46,8 @@ std::atomic<int> g_settled{0};
 std::atomic<int> g_framed{0};
 bool g_spawn_fails = false;
 bool g_host = false;
+bool g_feeder = false;
+bool g_feeder_fails = false;
 
 void note(std::string s) {
   std::lock_guard lock(g_said_mu);
@@ -61,6 +65,7 @@ ho::LandCalls stand() {
   k.spawn = [](const char* name, void (*)()) -> std::string {
     note(std::format("spawn {}", name));
     if (g_spawn_fails && std::string_view(name) == "larp-land") return "no room";
+    if (g_feeder_fails && std::string_view(name) == "larp-copy-feed") return "no room";
     return {};
   };
   k.warn = [](std::string_view t) { note(std::format("W {}", t)); };
@@ -79,6 +84,9 @@ ho::LandCalls stand() {
     note(std::format("land {}", items.size()));
     g_landed.fetch_add(1);
   };
+  k.copy_feeder = [] { return g_feeder; };
+  k.feed_wait = [] { note("feed_wait"); };
+  k.feed_copies = [] { note("feed_copies"); };
   return k;
 }
 
@@ -250,6 +258,29 @@ TEST(gpu_host_land_threads) {
   CK(g_said == std::vector<std::string>{"spawn larp-late-wait", "spawn larp-land",
                                         "F no thread to reset the lists of landed submissions: no room"});
   g_spawn_fails = false;
+  // The copy feeder with its switch on: after the relay; one that cannot start is said, not a failure.
+  g_feeder = true;
+  for (const bool fails : {false, true}) {
+    g_feeder_fails = fails;
+    ho::detail::reset_land_threads_for_tests(true);
+    g_said.clear();
+    ho::late_threads();
+    CK(g_said.size() == (fails ? 6 : 5) && g_said[3] == "spawn larp-relay" && g_said[4] == "spawn larp-copy-feed");
+    if (fails) {
+      CK(g_said[5] == "W submissions: no thread to send the fed heap's copies between submissions error=no room");
+    }
+  }
+  g_feeder_fails = false;
+  g_feeder = false;
+  // The feeder's step: a wait, then a round. Without a host the feeder returns at once.
+  g_said.clear();
+  ho::copy_feeder_step();
+  CK(g_said == std::vector<std::string>{"feed_wait", "feed_copies"});
+  g_said.clear();
+  g_framed = 0;
+  g_host = false;
+  ho::copy_feeder();
+  CK(g_framed.load() == 1 && g_said.empty());
   // The relay without a host, then without an event.
   g_said.clear();
   g_framed = 0;
@@ -269,5 +300,5 @@ TEST(gpu_host_land_real_table) {
   const ho::LandCalls r = ho::real_land_calls();
   CK(r.frame_thread && r.stall_doing && r.stall_done && r.recycle && r.release_held && r.queues_settled && r.spawn &&
      r.warn && r.debug && r.fail && r.host_there && r.wide_behind && r.create_event && r.completed && r.wait_fence &&
-     r.sleep_ms && r.relay_land);
+     r.sleep_ms && r.relay_land && r.copy_feeder && r.feed_wait && r.feed_copies);
 }

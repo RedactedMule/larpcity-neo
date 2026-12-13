@@ -273,6 +273,7 @@ template <class A>
                   names_the_same(built.entries, built.before, built.records.size()) &&
                   sized_for(count, built.words.size(), built.at.size());
     if (!from_before) {
+      built.constants.clear();
       built.words.assign(std::max<u32>(count, 1), s.title_null);
       built.at.assign(built.words.size(), 0);
       built.records.assign(built.entries.size(), std::nullopt);
@@ -321,6 +322,8 @@ template <class A>
         if (!got) return false;
         entry = *got;
       }
+      if (entry.constants.size) built.constants.insert_or_assign(k, std::move(entry.constants));
+      else if (from_before) built.constants.erase(k);
       changed |= entry.word != built.words[k];
       built.words[k] = entry.word;
       built.at[k] = static_cast<u16>(i + 1);
@@ -366,6 +369,9 @@ template <class A>
         built.made = false;
         return false;
       }
+      // A kept Place reuses its allocation. Other entries replace it.
+      if (entry->constants.size) built.constants.insert_or_assign(k, entry->constants);
+      else if (!kept || kept->first != Own::Place || entry->own != Own::Place) built.constants.erase(k);
       changed |= entry->word != word;
       built.words[k] = entry->word;
       built.entries[i] = walked(e, *entry);

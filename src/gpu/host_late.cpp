@@ -15,6 +15,7 @@
 #include "larp/gpu/host_report.h"
 #include "larp/gpu/host_settle.h"
 #include "larp/gpu/queue.h"
+#include "larp/gpu/safecopy.h"
 // After shadow_copy.h and shadow_lookup.h: the <windows.h> it brings defines `small`.
 #include "larp/gpu/host_cardwork.h"
 
@@ -141,6 +142,39 @@ void late_line(f64 frames) {
         "{:.1f} ms, a wait for a memory value {:.1f}, title memory changed under shader writes {:.1f}, title memory "
         "read {:.1f}, a step of ours {:.1f}, lists in the air {:.1f}, a blocking fence wait {:.1f}",
         w[WHY_SYNC], w[WHY_VALUE], w[WHY_STALE], w[WHY_READ], w[WHY_RUN], w[WHY_MOST], w[WHY_FENCE]));
+  }
+  {
+    // safecopy's NOT_IN_PLACE, taken by this line (host.rs says it where its diagnostics are built).
+    auto& nip = ::larp::gpu::safecopy::not_in_place_counts();
+    std::array<std::array<f64, 2>, 6> k{};
+    for (usize n = 0; n < k.size(); ++n) {
+      k[n][0] = static_cast<f64>(nip[n][0].exchange(0, kRelaxed)) / frames;
+      k[n][1] = static_cast<f64>(nip[n][1].exchange(0, kRelaxed)) / 1e6 / frames;
+    }
+    // Said only when there were kernel reads (the refdiff golden has no such line; none happen there).
+    bool any = false;
+    for (const auto& r : k) any = any || r[0] != 0;
+    if (any)
+    c().debug(std::format(
+        "reads of title memory through the kernel per frame, by why not in place: into title memory {:.0f} ({:.1f} "
+        "MB), the runtime changing the mapping {:.0f} ({:.1f} MB), the guards' lock held {:.0f} ({:.1f} MB), view "
+        "memory not read-only by us now (open for writing, absent, an alias) {:.0f} ({:.1f} MB), memory the guards "
+        "do not keep (write-watched heaps, windows) {:.0f} ({:.1f} MB)",
+        k[0][0], k[0][1], k[2][0], k[2][1], k[3][0], k[3][1], k[4][0], k[4][1], k[5][0], k[5][1]));
+  }
+  {
+    // Not in host.rs: pieces' system copies read in place (safecopy::read_arena_by). Said only when there were any.
+    auto& ac = ::larp::gpu::safecopy::arena_counts();
+    const u64 reads = ac[0].exchange(0, kRelaxed);
+    const u64 bytes = ac[1].exchange(0, kRelaxed);
+    const u64 faults = ac[2].exchange(0, kRelaxed);
+    if (reads != 0 || faults != 0) {
+      c().debug(std::format(
+          "pieces' system copies in the streaming allocator's arena read in place per frame: {:.0f} ({:.2f} MB); "
+          "the copy in place faulted in {} reads since the last line, read through the kernel as before (expected "
+          "never)",
+          static_cast<f64>(reads) / frames, static_cast<f64>(bytes) / 1e6 / frames, faults));
+    }
   }
   {
     auto& rs = card_counters().relay_stats;

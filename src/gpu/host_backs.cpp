@@ -3,6 +3,7 @@
 #include "larp/gpu/host_backs.h"
 
 #include <atomic>
+#include <cstring>
 #include <mutex>
 #include <span>
 #include <utility>
@@ -110,8 +111,52 @@ std::optional<std::pair<ID3D12Resource*, u64>> HostList::card_constants_at(const
   return std::pair<ID3D12Resource*, u64>(c.buffer, at);
 }
 
+// Like card_constants_at, but copy from the resource the table already
+// selected. A second CPU fill could miss GPU writes or a deferred upload.
+std::optional<u64> HostList::padded_constants(ID3D12Resource* source, u64 offset, u64 available, u64 len) const {
+  const auto& b = host::backs_calls();
+  auto* h = b.host();
+  if (!h || !source || !available || available > len || len > 65536) return std::nullopt;
+  const u64 room = (len + 255) & ~u64{255};
+  std::lock_guard lock(card_constants_mu);
+  if (available < len && !padding_zeros_) {
+    padding_zeros_ = scratch_view(65536);
+    if (!padding_zeros_) return std::nullopt;
+    std::memset(padding_zeros_->data, 0, 65536);
+  }
+  if (padded_.empty() || padded_.back()->used + room > host::kCardConstantsSize) {
+    auto chunk = std::make_unique<host::CardConstants>();
+    chunk->buffer = b.constants_buffer(h, host::kCardConstantsSize);
+    if (!chunk->buffer) return std::nullopt;
+    padded_.push_back(std::move(chunk));
+  }
+  auto& c = *padded_.back();
+  const u64 at = c.used;
+  c.used += room;
+  const auto& lc = host::host_list_calls();
+  const auto transition = [&](ID3D12Resource* buffer, u32 before, u32 after) {
+    const host::Transition t{buffer, before, after};
+    lc.resource_barrier(list, std::span<const host::Transition>(&t, 1));
+  };
+  if (c.readable) transition(c.buffer, host::kConstantsState, host::kCopyDestState);
+  // The list's own earlier copy has an explicit read state. Upload
+  // buffers are generic read and the fed buffer promotes from COMMON.
+  constexpr u32 kCopySource = 0x800;
+  if (source == card_constants_.buffer) transition(source, host::kConstantsState, kCopySource);
+  lc.uav_barrier(list);
+  lc.copy_buffer_region(list, c.buffer, at, source, offset, available);
+  if (available < len)
+    lc.copy_buffer_region(list, c.buffer, at + available, padding_zeros_->buffer, padding_zeros_->offset, len - available);
+  if (source == card_constants_.buffer) transition(source, kCopySource, host::kConstantsState);
+  transition(c.buffer, host::kCopyDestState, host::kConstantsState);
+  c.readable = true;
+  return b.gpu_address(c.buffer) + at;
+}
+
 void HostList::card_constants_reset() const {
   std::lock_guard lock(card_constants_mu);
+  padded_.clear();
+  padding_zeros_.reset();
   // Every submission of the list has run: the buffer is free, and in the common state again.
   if (card_constants_.buffer != nullptr) {
     card_constants_.used = 0;

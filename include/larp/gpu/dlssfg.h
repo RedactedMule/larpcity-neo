@@ -34,10 +34,14 @@
 #include <vector>
 
 #include "larp/core/base.h"
+#include "larp/gpu/barriers.h"
 #include "larp/gpu/cardzones.h"
 #include "larp/gpu/ffx.h"
 #include "larp/gpu/fsr.h"
+#include "larp/gpu/fsrfg.h"
+#include "larp/gpu/mvfg.h"
 #include "larp/gpu/object.h"
+#include "larp/gpu/slfg_abi.h"
 
 struct ID3D12Resource;
 struct D3D12_RESOURCE_DESC;
@@ -78,8 +82,12 @@ inline constexpr std::string_view kNoUpscaler =
     "the layer does not answer the title's upscaler, and the frame's depth and motion vectors come from its dispatch";
 inline constexpr std::string_view kNoCameraHook = "no hook for this build (the title's viewport records): no camera";
 
-struct FsrfgContext;
-struct MvfgContext;
+// One barrier of a ResourceBarrier call: host::transition of `resource` from `before` to `after`.
+struct Transition {
+  ID3D12Resource* resource = nullptr;
+  i32 before = 0;
+  i32 after = 0;
+};
 
 struct DlssfgCalls {
   // mfg::effective_max_generated. Unset: the raw count.
@@ -142,11 +150,11 @@ struct DlssfgCalls {
   // --- part 3b, the feature ---
   // host::log_video_memory of the host's adapter, if there is a host. Unset: nothing.
   void (*log_video_memory)(const char* when) = nullptr;
-  // fsrfg::Context::make (fsrfg.rs, f4). Unset: kNotInThisBuild.
-  std::expected<FsrfgContext, std::string> (*fsrfg_make)(ffx::Library library, std::array<u32, 2> size, i32 format,
+  // fsrfg::Context::make. Unset: fsrfg::Context::make itself.
+  std::expected<fsrfg::Context, std::string> (*fsrfg_make)(ffx::Library library, std::array<u32, 2> size, i32 format,
                                                         std::array<u32, 2> render, u32 flags) = nullptr;
-  // mvfg::Context::make (mvfg.rs, f5). Unset: kNotInThisBuild.
-  std::expected<MvfgContext, std::string> (*mvfg_make)(std::array<u32, 2> size, i32 format,
+  // mvfg::Context::make. Unset: mvfg::Context::make itself.
+  std::expected<mvfg::Context, std::string> (*mvfg_make)(std::array<u32, 2> size, i32 format,
                                                       std::array<u32, 2> render) = nullptr;
   // IUnknown::Release of an object of ours (OwnList's allocator and list). Unset: nothing.
   void (*release_object)(void* object) = nullptr;
@@ -208,6 +216,20 @@ struct DlssfgCalls {
   void (*frame_thread)() = nullptr;
   // Whether there is a host (host::host()). Unset: false.
   bool (*has_host)() = nullptr;
+  // --- part 3d2, the present ---
+  // hudless::presented: the colour without the interface of the frame whose host texture is `shown` (a reference
+  // the caller owns, let go through release_object; null: none). Unset: none.
+  ID3D12Resource* (*hudless_presented)(ID3D12Resource* shown) = nullptr;
+  // barriers::bracket and barriers::record_textures. Unset: no barriers, nothing.
+  std::pair<std::vector<barriers::Texture>, std::vector<barriers::Texture>> (*bracket)(
+      const resource::HostTexture& texture, u32 access) = nullptr;
+  void (*record_textures)(ID3D12GraphicsCommandList* list, std::span<const barriers::Texture> textures) = nullptr;
+  // One ResourceBarrier on `list` of every barrier of `b`. Unset: nothing.
+  void (*barriers)(ID3D12GraphicsCommandList* list, std::span<const Transition> b) = nullptr;
+  // OwnerLanded::mark on `zones`. Unset: cardzones' own.
+  void (*zones_mark)(cardzones::OwnerLanded& zones, ID3D12GraphicsCommandList* list, const char* name) = nullptr;
+  // host::frames_generated (host_present.h). Unset: nothing.
+  void (*frames_generated)() = nullptr;
 };
 // The calls in use: those set, the rest the real ones (dlssfg_win.cpp).
 [[nodiscard]] const DlssfgCalls& dlssfg_calls() noexcept;
@@ -473,12 +495,14 @@ void submitted(std::span<const object::This> lists);
 // Fills ListHooks::dlssfg_discard_recording, QueueHooks::dlssfg_submitted and HudlessHooks::dlssfg_texture (each table
 // read, only that entry set).
 void install_inputs() noexcept;
+// Every entry of the other modules that leads into frame generation (the Rust's direct calls; each table read,
+// only dlssfg's entries set): install_inputs()'s, HudlessHooks::dlssfg_generated_each, PresentHooks::dlssfg_running/
+// dlssfg_generated_each/dlssfg_asked_count, NgxCalls and FsrCalls dlssfg_dispatched, ShowCalls dlssfg_before_resize/
+// dlssfg_present, SlfgCalls asked_count/for_streamline (dlssfg_install.cpp). Called once at the switch-on.
+void install();
 
 // ---- Part 3b (dlssfg.rs 1099-1182, 1536-1748; dlssfg_feature.cpp): the generators' features, their making and
 // NGX's evaluation.
-
-// Why a context of a generator not yet in the C++ build (fsrfg.rs, mvfg.rs) is not made.
-inline constexpr std::string_view kNotInThisBuild = "its frame generation is not in this build yet";
 
 // A list of ours and its allocator, our fence's value behind its last run, and that run's marks for the card's
 // time. Holds a reference to each (let go through DlssfgCalls::release_object: the allocator, then the list).
@@ -536,19 +560,6 @@ struct Made {
   friend bool operator==(const Made&, const Made&) = default;
 };
 
-// fsrfg.rs's Context (f4 ports it): the runtime's frame generation context (let go by its deleter), the version
-// the runtime runs for it as it names it, and the card memory it took in bytes (0: not said).
-struct FsrfgContext {
-  std::shared_ptr<void> context;
-  std::string provider;
-  u64 memory = 0;
-};
-// mvfg.rs's Context (f5 ports it): the layer's own generator's, and the card memory it took in bytes.
-struct MvfgContext {
-  std::shared_ptr<void> context;
-  u64 memory = 0;
-};
-
 // NGX's feature and the map it is evaluated with. Let go: the feature released and its map destroyed under
 // dlss::lock (every list of ours that evaluated it must have run).
 struct NgxFeature {
@@ -567,7 +578,7 @@ struct NgxFeature {
 };
 
 // A generator's feature: NGX's, or a context of FSR's (or DittoSR's) or MVFG's.
-using Of = std::variant<NgxFeature, FsrfgContext, MvfgContext>;
+using Of = std::variant<NgxFeature, fsrfg::Context, mvfg::Context>;
 struct Feature {
   Of of;
   Made made_for;
@@ -691,6 +702,22 @@ struct PresentingState {
   std::atomic<u64> dropped{0};
   // Whether switch_to has started the pacer (the Rust's `static PACER: Once`).
   std::atomic<bool> pacer_started{false};
+  // Part 3d2's counts (present): the title's frames, and why some were presented as they are, since the last
+  // report (TITLE_FRAMES, NO_INPUTS, NO_CAMERA, STEPPED_ASIDE, RESETS, FAILED); generated frames by generator
+  // (GENERATED).
+  std::atomic<u64> title_frames{0};
+  std::atomic<u64> no_inputs{0};
+  std::atomic<u64> no_camera{0};
+  std::atomic<u64> stepped_aside{0};
+  std::atomic<u64> resets{0};
+  std::array<std::atomic<u64>, 4> failed{};
+  std::array<std::atomic<u64>, 4> generated{};
+  // present's lines said once: no camera, the first frame with inputs, a generator's failure, DittoSR's
+  // interface not put back.
+  std::atomic<bool> camera_said{false};
+  std::atomic<bool> first_inputs_said{false};
+  std::array<std::atomic<bool>, 4> error_said{};
+  std::atomic<bool> interface_said{false};
 };
 [[nodiscard]] PresentingState& presenting_state() noexcept;
 // The Presenting let go, the counts zero.
@@ -720,6 +747,17 @@ void pacer(const PacerWait& wait);
 // pacer() on presenting_state()'s condition variable: DlssfgCalls::start_pacer's thread.
 void pacer_thread();
 
+// ---- Part 3d2 (dlssfg.rs 2009-2356; dlssfg_present.cpp): the title's present.
+
+// A plane the title lays over its picture: its host texture and the format (DXGI_FORMAT) it is read in.
+using Over = std::pair<const resource::HostTexture*, i32>;
+// The title presents `shown` (a title texture's host copy of `size`) with the planes `over` it, on `swap_chain` (an
+// IDXGISwapChain3) in a window of `window`; `format` is the swap chain's, which fits `shown`. True: its picture is
+// shown by us, after the frames generated before it. False: the caller presents it as it always did (`plain`: it
+// has to, the frame is read back at once), and nothing of ours waits to be shown.
+[[nodiscard]] bool present(void* swap_chain, const resource::HostTexture& shown, std::span<const Over> over,
+                           std::array<u32, 2> size, std::array<u32, 2> window, i32 format, bool plain);
+
 namespace detail {
 // Part 2's state: our copies; the inputs by the title list their dispatch was recorded into, until it is submitted,
 // and whether there are any; the inputs of the dispatch last submitted, until a present takes them; counters since
@@ -740,6 +778,85 @@ struct InputState {
 [[nodiscard]] InputState& inputs_state() noexcept;
 // Part 2's state back to the start's: copies and inputs let go (pending in order, then submitted, then the copies).
 void reset_inputs_for_tests();
+}  // namespace detail
+
+// ---- Part 3e (dlssfg.rs 2553-2842 of the release Rust with Neo patch upstream/0110, #3838;
+// dlssfg_streamline.cpp): the frame given to Streamline's frame generation (slfg), with the title's camera.
+
+inline constexpr F4 kIdentity{{{1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.0f},
+                               {0.0f, 0.0f, 0.0f, 1.0f}}};
+
+// The title's camera of a frame given to Streamline, and of the frame given before it (nullopt: none was, or that one
+// had no camera).
+struct StreamlineCamera {
+  View view;
+  std::optional<View> earlier;
+};
+
+// LARP_SLFG_NO_CAMERA (a switch, read once through DlssfgCalls::env): Streamline's frame generation is given identity
+// clip-to-clip transforms and a camera at the origin, whatever the title's camera is (said once when on).
+[[nodiscard]] bool streamline_without_camera();
+// The camera to give Streamline for a frame whose view is `now`, after a frame whose camera was `previous`
+// (detail::StreamlineState::earlier); and whether the history must start anew: the first frame, or a change between
+// the title's camera and none.
+[[nodiscard]] std::pair<std::optional<StreamlineCamera>, bool> streamline_camera(
+    std::optional<std::optional<View>> previous, std::optional<View> now);
+
+// The camera part of Streamline's constants: the projection and its inverse, the two clip-to-clip transforms, the
+// camera in the world (right, up, forward, position), near, far, field of view and aspect.
+struct StreamlineCameraConstants {
+  F4 to_clip{};
+  F4 from_clip{};
+  F4 clip_to_prev_clip{};
+  F4 prev_clip_to_clip{};
+  std::array<std::array<f32, 3>, 4> axes{};
+  f32 near_plane = 0;
+  f32 far_plane = 0;
+  f32 fov = 0;
+  f32 aspect = 0;
+  // With the title's camera (null: none): its projection and place, and the transforms between its clip space and
+  // the earlier frame's (itself where there is none), as NGX gets them in evaluate. Without a camera, or where any
+  // of those is not finite: the dispatch's projection, identities and the camera at the origin.
+  [[nodiscard]] static StreamlineCameraConstants of(const StreamlineCamera* camera,
+                                                    const StreamlineProjection& projection);
+};
+
+// A frame's inputs for Streamline's frame generation: our copies of its depth and motion vectors (borrowed: `keep`
+// holds them until a later present) and what its constants are made of.
+struct ForStreamline {
+  ID3D12Resource* depth = nullptr;
+  ID3D12Resource* vectors = nullptr;
+  std::array<u32, 2> render{};
+  std::array<u32, 2> vectors_size{};
+  StreamlineProjection projection;
+  // The title's camera of the frame and of the frame before it, when the viewport record is the dispatch's camera.
+  std::optional<StreamlineCamera> camera;
+  std::array<f32, 2> jitter{};
+  std::array<f32, 2> vectors_scale{};
+  bool reset = false;
+  bool depth_inverted = false;
+  bool vectors_jittered = false;
+  std::shared_ptr<InputCopies> keep;
+  // Whether the frame's constants are of the title's camera (else of the dispatch's projection alone).
+  [[nodiscard]] bool has_camera() const noexcept { return camera.has_value(); }
+  // Streamline's common constants of the frame (the title's vectors include the camera's motion).
+  [[nodiscard]] slfg::abi::Constants constants(bool reset_history) const;
+};
+// The inputs of the frame last submitted, taken (each frame's once; also with generation off), for Streamline's
+// frame generation; none where they do not fit their copies, are not finite or make no projection (counted as no
+// camera). Counts a title frame where one is given; where none is, the next one has no earlier camera.
+[[nodiscard]] std::optional<ForStreamline> for_streamline(bool enabled);
+
+namespace detail {
+// Part 3e's state: the camera of the last frame given to Streamline (SL_EARLIER: nullopt where the present before had
+// no usable frame, an empty one where its frame had no camera) and LARP_SLFG_NO_CAMERA's answer.
+struct StreamlineState {
+  std::mutex lock;
+  std::optional<std::optional<View>> earlier;
+  Once<bool> no_camera_switch;
+};
+[[nodiscard]] StreamlineState& streamline_state() noexcept;
+void reset_streamline_for_tests();
 }  // namespace detail
 
 namespace detail {

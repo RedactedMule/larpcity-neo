@@ -940,10 +940,4 @@ struct State {
 void reset_for_tests();
 }  // namespace detail
 
-// Fills FsrCalls' and NgxCalls' dlssfg_dispatched, HudlessHooks' dlssfg_generated_each, ShowCalls'
-// dlssfg_present and dlssfg_before_resize, and PresentHooks' dlssfg_running, dlssfg_generated_each,
-// dlssfg_asked_count and slfg_live (each table read, only those entries set), install_inputs()' entries, and
-// mvfg::install(). Nothing calls it at run time yet (host-21's startup will, like fill_host_hooks).
-void install() noexcept;
-
 }  // namespace larp::gpu::dlssfg

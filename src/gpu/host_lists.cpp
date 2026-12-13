@@ -128,6 +128,7 @@ void keep_copy(u64 number, Small copy) {
   ListPools& p = list_pools();
   std::lock_guard lock(p.copy_mu);
   CopyList kept;
+  kept.scatter = std::move(copy.scatter);
   kept.number = number;
   kept.lease = std::move(copy.lease);
   kept.list = std::move(copy.list);
@@ -175,6 +176,12 @@ ListRef closed_list(const Host& host, usize kind) {
 ListRef prelude_list(const Host& host) {
   report_counters().lists[1].fetch_add(1, std::memory_order_relaxed);
   return closed_list(host, allocators::kDirect);
+}
+
+CardClock* current_card_clock() {
+  ClockCell& cell = clock_cell();
+  std::lock_guard lock(cell.mu);
+  return cell.clock;
 }
 
 CardClock* card_clock(const Host& host) {
@@ -279,6 +286,8 @@ void fill_lists_hooks() {
   set_present_calls(p);
 
   list::ListHooks l = list::list_hooks();
+  // host::host().is_some(): without it list.rs's host_there() is false, so no title list gets a host list.
+  l.host = [] { return host() != nullptr; };
   l.host_new_list = [](std::string* error) -> list::HostList* {
     Host* const h = host();
     if (h == nullptr) return nullptr;

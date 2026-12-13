@@ -5,6 +5,8 @@
 // DeviceCalls::release). Lines go through DeviceCalls::log.
 #pragma once
 
+#include "larp/gpu/async_lane.h"
+
 #include <array>
 #include <atomic>
 #include <expected>
@@ -45,7 +47,7 @@ enum class DebugInterface : u8 { Debug, Dred };
 struct CreateCalls {
   // crate::pipeline::prepare_host (unset: pipeline::prepare_host).
   void (*prepare_host)() = nullptr;
-  // crate::pix::load, pix::capturing, pix::mark_attached (unset: nothing, false, nothing).
+  // crate::pix::load, pix::capturing, pix::mark_attached (unset: pix_module.h's).
   void (*pix_load)() = nullptr;
   bool (*pix_capturing)() = nullptr;
   void (*pix_mark_attached)() = nullptr;
@@ -91,8 +93,11 @@ struct CreateCalls {
   // CreateDXGIFactory2::<IDXGIFactory4>(0); its EnumAdapterByLuid::<IDXGIAdapter3>.
   i32 (*factory4)(void** out) = nullptr;
   i32 (*adapter_by_luid)(void* factory, Luid luid, void** out) = nullptr;
+  // Told the host's adapter once it is found (an IDXGIAdapter3; null: none), before the identity: emit's
+  // set_host_nvidia. Unset: nothing.
+  void (*adapter_found)(void* adapter) = nullptr;
   // host.rs's windows_pipeline_identity (null: none) and pipeline::blobs' set_windows_identity (null: None); unset:
-  // none and nothing until pipeline/blobs' identity is ported.
+  // none and nothing (switch_create_hooks_win.cpp fills them).
   WindowsIdentity* (*pipeline_identity)(void* adapter, bool pix) = nullptr;
   void (*set_windows_identity)(WindowsIdentity* identity) = nullptr;
   // What host() runs on a device made: require_shader_caps(device, on_wine()) and require_ray_queries(device,
@@ -133,6 +138,7 @@ struct Host {
   ID3D12Device* device = nullptr;
   // The host queues, by queues::GRAPHICS and COMPUTE, and each one's fence.
   std::array<void*, 2> queues{};
+  std::shared_ptr<async_lane::Lane> async;
   std::array<void*, 2> fences{};
   // The last value signalled on each queue's fence, behind the submission lock.
   Locked<std::array<u64, 2>> submitted;

@@ -154,8 +154,13 @@ TEST(dlssfg_feature_ngx_made_evaluated_and_let_go) {
   CK(g_said.size() == 2 && g_said[0] == "release 119" && g_said[1] == "destroy");
 }
 
-TEST(dlssfg_feature_a_context_not_in_this_build_is_not_made) {
+TEST(dlssfg_feature_a_context_without_its_runtime_is_not_made) {
   Calls calls;
+  // fsrfg's own make, without a FidelityFX runtime (fsrfg's table saved and put back).
+  const larp::gpu::fsrfg::FsrfgCalls saved = larp::gpu::fsrfg::fsrfg_calls();
+  larp::gpu::fsrfg::FsrfgCalls none = saved;
+  none.api = [](larp::gpu::ffx::Library) -> const larp::gpu::ffx::Api* { return nullptr; };
+  larp::gpu::fsrfg::set_fsrfg_calls(none);
   fg::Made made;
   made.generator = fg::Generator::Fsr;
   made.picture = fg::PictureKey{100, 50, 28};
@@ -164,8 +169,9 @@ TEST(dlssfg_feature_a_context_not_in_this_build_is_not_made) {
   CK(!fg::make_feature(nullptr, made).has_value());
   CK(fg::features_made(fg::Generator::Fsr) == 0);
   CK(g_said.size() == 3);
-  CK(g_said[1] == std::string("FSR frame generation: ") + std::string(fg::kNotInThisBuild) +
-                      "; the title's frames are presented as they are picture=100x50 format 28 render=50x25 flags=0x2c");
+  CK(g_said[1] == std::string("FSR frame generation: no FidelityFX runtime"
+                              "; the title's frames are presented as they are picture=100x50 format 28 render=50x25 flags=0x2c"));
+  larp::gpu::fsrfg::set_fsrfg_calls(saved);
 }
 
 TEST(dlssfg_feature_own_list_lets_go_allocator_then_list) {

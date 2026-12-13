@@ -8,7 +8,7 @@
 // (making, naming and retiring buffers, the reserved buffers' spans, the window and arena asks, Ready and the map of
 // records, made by later steps, and the lines said) is a `PoolCalls` entry. real_pool_calls() (rt_memory_win.cpp)
 // are the real ones (ready/made and buffer: rt_ready.h's; end_at, ended_in and gone_at: rt_map.h's, which
-// install_map() fills too); arrays_end stays null until rt-7 fills it (null: no array to end). install_memory() (called by rt::install()) fills
+// install_map() fills too); arrays_end is rt-7's (rt_record.h; null: no array to end). install_memory() (called by rt::install()) fills
 // PagerHooks::rt_window_opened and BvhCalls rt_block/rt_freed.
 #pragma once
 
@@ -120,6 +120,15 @@ auto with_pool(F&& f) {
 class Lease {
  public:
   [[nodiscard]] static std::optional<Lease> take(u64 size);
+  // A lease of nothing (gives no range back) with these fields: for the refdiff and tests.
+  [[nodiscard]] static Lease standing(HostRef resource, u64 gpu, u64 len, u64 slab) noexcept {
+    Lease l;
+    l.slab_ = slab;
+    l.len_ = len;
+    l.resource_ = std::move(resource);
+    l.gpu_ = gpu;
+    return l;
+  }
   Lease(Lease&& other) noexcept { *this = std::move(other); }
   Lease& operator=(Lease&& other) noexcept;
   Lease(const Lease&) = delete;

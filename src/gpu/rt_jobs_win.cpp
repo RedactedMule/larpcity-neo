@@ -1,7 +1,6 @@
 // rt.rs's calls: the real JobCalls (gpu/rt_jobs.h): Ready and its device's prebuild, rt-3's placed and allocate, the
 // host copies (shadow::find, Shadow::refresh), the title list's recording and the D3D12 commands on it, its scratch,
-// keep and hold, the draw state, pieces' readable copy, bvh's packed_indices and the warn lines. record_jobs stays
-// null until rt-7.
+// keep and hold, the draw state, pieces' readable copy, bvh's packed_indices, rt-7's record_jobs and the warn lines.
 #include "larp/gpu/rt_jobs.h"
 // (the copies' headers before windows.h, whose rpcndr.h defines `small`)
 #include "larp/gpu/shadow_copy.h"
@@ -21,6 +20,7 @@
 #include "larp/gpu/host_list.h"
 #include "larp/gpu/list.h"
 #include "larp/gpu/pieces.h"
+#include "larp/gpu/rt_record.h"
 
 namespace larp::gpu::rt {
 
@@ -98,6 +98,9 @@ JobCalls real_job_calls() noexcept {
   c.host_compute_lost = [](list::RecordState* state) { reinterpret_cast<draw::State*>(state)->host_compute_lost(); };
   c.pieces_readable = [](u64 at, u64 len) { return pieces::readable(at, len, pieces::Reader::Header); };
   c.packed_indices = [](u64 ib) { return bvh::packed_indices(ib); };
+  c.record_jobs = [](const Ready& ready, const list::HostList* l, std::vector<Job> jobs, bool rehydrate) {
+    return rt::record_jobs(ready, l, std::move(jobs), rehydrate);
+  };
   c.said_scratch_not_owned = [](u64 at) {
     LARP_LOG(Warn, "gpu", "host ray tracing: a build's scratch is not in memory the card owns; refused",
              log_arg("at", std::format("{:#x}", at)));

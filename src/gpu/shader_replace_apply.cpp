@@ -294,6 +294,7 @@ u64 without_count() noexcept { return g_without.load(std::memory_order_relaxed);
 
 void install() {
   pipeline::PipelineHooks p = pipeline::pipeline_hooks();
+  p.replace_present = [](std::string_view hash, std::string_view stage) { return entry(hash, stage) != nullptr; };
   p.replace_apply = [](std::string_view hash, std::string_view stage, HostShader* host) {
     return apply(hash, stage, *host) != nullptr;
   };

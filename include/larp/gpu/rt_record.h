@@ -88,6 +88,21 @@ void give_sizes(const list::HostList* l, const std::shared_ptr<PostBuild>& post,
 // The copies of the bottom levels of `writes` (the job's index, its range): kTriangles a geometry.
 void write_copies(const Copies& copies, const list::HostList* l, std::span<const Job> jobs,
                   std::span<const std::pair<usize, std::shared_ptr<Range>>> writes);
+// What an update in place must keep of the build it updates, as one number: the level, the count of instances or
+// geometries, and of each geometry its type, flags, formats, counts and whether it has a transform (not its
+// addresses, which an update may change). Upstream larp #5464.
+[[nodiscard]] u64 geometry_signature(bool top, u32 count, std::span<const GeometryDesc> geometries) noexcept;
+// Whether a build of `flags` and `geometry` (its signature) may update `s` in place: D3D12 leaves anything else
+// undefined.
+[[nodiscard]] bool update_compatible(const Structure& s, bool top, u32 flags, u64 geometry) noexcept;
+// The scratch and destination bytes the builds of a call have written since its last UAV barrier.
+struct Writing {
+  std::vector<std::pair<u64, u64>> scratch;
+  std::vector<std::pair<u64, u64>> dest;
+  // Adds a build that writes [start, end) of each. True: it meets bytes a build before it writes, and needs a UAV
+  // barrier first; what was written before that barrier is forgotten.
+  [[nodiscard]] bool needs_barrier(std::pair<u64, u64> build_scratch, std::pair<u64, u64> build_dest);
+};
 // rt.rs's record_jobs: `jobs` recorded on `l`; whether a pass of ours ran (JobCalls::record_jobs).
 bool record_jobs(const Ready& ready, const list::HostList* l, std::vector<Job> jobs, bool rehydrate);
 
@@ -116,6 +131,8 @@ struct RecordCalls {
   void (*hold_ranges)(const list::HostList* list, std::shared_ptr<std::vector<std::shared_ptr<Range>>> ranges) = nullptr;
   // rt-3's Lease::take (null: none), range_at's bytes given (none: none); rt-5b's shown_built.
   std::shared_ptr<Lease> (*lease_take)(u64 size) = nullptr;
+  // Recheck the title allocation for a queued build. Zero for an expired or replaced block.
+  u64 (*build_room)(u64 dest, const HostRef& block) = nullptr;
   std::optional<u64> (*range_given)(u64 dest) = nullptr;
   void (*shown_built)(const list::HostList* list, u64 dest, const HostRef& resource, u64 gpu, const Held& span,
                       const std::shared_ptr<Holds>& holds) = nullptr;

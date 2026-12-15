@@ -316,3 +316,117 @@ TEST(stacks_parse_times) {
   CHECK(stacks::detail::parse_times(" 1 ,x,-3,-inf,nan") == (std::vector<u64>{0, 1'000'000'000, kNever, kNever}));
   CHECK(stacks::detail::parse_times("").empty());
 }
+
+// Upstream #5548: the crash handler reads the title's memory only where it
+// is readable. A region of two pages, the first committed and the second
+// only reserved, puts pointers on or across an unreadable page.
+namespace {
+struct TwoPages {
+  u8* base = static_cast<u8*>(VirtualAlloc(nullptr, 0x2000, MEM_RESERVE, PAGE_NOACCESS));
+  TwoPages() {
+    if (base != nullptr) VirtualAlloc(base, 0x1000, MEM_COMMIT, PAGE_READWRITE);
+  }
+  ~TwoPages() {
+    if (base != nullptr) VirtualFree(base, 0, MEM_RELEASE);
+  }
+  TwoPages(const TwoPages&) = delete;
+  TwoPages& operator=(const TwoPages&) = delete;
+  [[nodiscard]] uptr at(usize offset) const { return reinterpret_cast<uptr>(base) + offset; }
+};
+}  // namespace
+
+TEST(crash_reads_of_title_memory_are_checked) {
+  TwoPages pages;
+  REQUIRE(pages.base != nullptr);
+  const u64 word = 0;
+  CHECK(cd::readable(reinterpret_cast<uptr>(&word), 8));
+  CHECK(cd::readable(pages.at(0), 0x1000));
+  CHECK(!cd::readable(pages.at(0xffc), 8));
+  CHECK(!cd::readable(pages.at(0x1000), 1));
+  CHECK(!cd::readable(0, 1));
+  CHECK(!cd::readable(~uptr{0} - 3, 8));
+  CHECK(!cd::read_u32_if_readable(pages.at(0xffe)));
+  CHECK(!cd::read_uptr_if_readable(pages.at(0x1000)));
+
+  // Strings: one at a page's very tail is read; one running into the
+  // reserved page, or past max_len, is none.
+  std::memcpy(pages.base + 0xffc, "abc", 4);
+  CHECK(cd::read_cstr_if_readable(pages.at(0xffc), 16) == std::optional<std::string>("abc"));
+  std::memset(pages.base + 0xff0, 'x', 0x10);
+  CHECK(!cd::read_cstr_if_readable(pages.at(0xff0), 64));
+  CHECK(!cd::read_cstr_if_readable(pages.at(0xff0), 8));
+
+  constexpr uptr kMagic = 0x19930520;
+  // An unreadable ThrowInfo: none, no fault.
+  const uptr unreadable[4] = {kMagic, 0, pages.at(0x1000), pages.at(0)};
+  CHECK(!cd::thrown(unreadable).has_value());
+
+  // A valid ThrowInfo at the region's start, as in crash_thrown_checks_the_throw_metadata.
+  u8* const b = pages.base;
+  std::memset(b, 0, 0x200);
+  const auto put = [&](usize at, u32 v) { std::memcpy(b + at, &v, 4); };
+  put(12, 32);
+  put(32, 1);
+  put(36, 48);
+  put(52, 64);
+  std::memcpy(b + 80, ".?AVexception@std@@", 20);
+  const uptr base = pages.at(0);
+  // The object on the reserved page: the type alone.
+  const uptr dangling[4] = {kMagic, pages.at(0x1000), base, base};
+  CHECK(cd::thrown(dangling) == std::optional<std::string>(".?AVexception@std@@"));
+  // An object whose message points at the reserved page: the type alone.
+  const uptr past = pages.at(0x1000);
+  std::memcpy(b + 0x108, &past, sizeof past);
+  const uptr bad_message[4] = {kMagic, pages.at(0x100), base, base};
+  CHECK(cd::thrown(bad_message) == std::optional<std::string>(".?AVexception@std@@"));
+  // An integer throw whose value is unreadable: the type name alone.
+  std::memcpy(b + 80, ".J", 3);
+  CHECK(cd::thrown(dangling) == std::optional<std::string>(".J"));
+
+  // The breakpoint report's TLS block: 0 unless the slot and the block's
+  // words are readable.
+  std::array<uptr, 4> tls_array{};
+  CHECK(cd::title_tls_block(0, 0) == 0);
+  CHECK(cd::title_tls_block(reinterpret_cast<uptr>(tls_array.data()), 1) == 0);
+  tls_array[1] = pages.at(0xf00);  // +0x1d0 runs into the reserved page
+  CHECK(cd::title_tls_block(reinterpret_cast<uptr>(tls_array.data()), 1) == 0);
+  tls_array[1] = pages.at(0x200);
+  CHECK(cd::title_tls_block(reinterpret_cast<uptr>(tls_array.data()), 1) == pages.at(0x200));
+}
+
+TEST(crash_reporting_takes_a_bounded_snapshot) {
+  TwoPages pages;
+  REQUIRE(pages.base != nullptr);
+  REQUIRE(cd::readable(pages.at(0), 0x1000));
+  u8 bytes[15]{};
+  std::memset(pages.base + 0xff1, 0x5a, sizeof bytes);
+  CHECK(cd::read_bytes_if_readable(pages.at(0xff1), bytes));
+  CHECK(bytes[0] == 0x5a && bytes[14] == 0x5a);
+  CHECK(!cd::read_bytes_if_readable(pages.at(0xff2), bytes));
+  CHECK(!cd::read_bytes_if_readable(~uptr{0} - 2, bytes));
+
+  // A reporter that looked up this block earlier must not rely on a stale result.
+  const uptr slot = pages.at(0);
+  const uptr block = cd::title_tls_block(reinterpret_cast<uptr>(&slot), 0);
+  REQUIRE(block == pages.at(0));
+  DWORD old = 0;
+  REQUIRE(VirtualProtect(pages.base, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old));
+  CHECK(!cd::read_bytes_if_readable(block + 0x180, bytes));
+  MEMORY_BASIC_INFORMATION info{};
+  REQUIRE(VirtualQuery(pages.base, &info, sizeof info) != 0);
+  CHECK((info.Protect & PAGE_GUARD) != 0);
+  REQUIRE(VirtualProtect(pages.base, 0x1000, PAGE_NOACCESS, &old));
+  CHECK(!cd::read_uptr_if_readable(slot));
+  REQUIRE(VirtualProtect(pages.base, 0x1000, PAGE_READONLY, &old));
+  CHECK(cd::read_uptr_if_readable(slot).has_value());
+}
+
+TEST(crash_metadata_can_cross_snapshot_boundaries) {
+  TwoPages pages;
+  REQUIRE(pages.base != nullptr && cd::readable(pages.at(0), 0x1000));
+  std::memset(pages.base + 0xf7f, 'a', 128);
+  pages.base[0xfff] = 0;
+  CHECK(cd::read_cstr_if_readable(pages.at(0xf7f), 129) == std::optional<std::string>(std::string(128, 'a')));
+  CHECK(!cd::read_cstr_if_readable(pages.at(0xf7f), 128));
+  CHECK(!cd::read_cstr_if_readable(pages.at(0xf7f), 0));
+}

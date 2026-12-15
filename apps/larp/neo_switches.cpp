@@ -8,6 +8,7 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <limits>
 
 #include "larp/core/log.h"
 
@@ -23,6 +24,8 @@ constexpr Switch kSwitches[] = {
     {"LARP_NEO_PIPELINES_AHEAD_THREADS", "2", "common/0001-pipelines-ahead.patch", "the threads that make them, 1 to 4"},
     {"LARP_NEO_PIPELINE_MISS_WORKER", "0", "common/0001-pipelines-ahead.patch",
      "a graphics pipeline not made at its first draw in play is made by an idle worker, not the title's thread"},
+    {"LARP_NEO_RT_COUNTS_ON_CARD", "automatic", "gpu/rt_ready_win.cpp",
+     "use mapped ray tracing counters on native Windows NVIDIA devices with GPU_UPLOAD, else shared memory"},
     {"LARP_NEO_CARD_RESERVE", "0", "common/0002-card-memory-reserve-trim.patch",
      "the layer reserves its share of the card's memory with the system (1: its target; a number: MB)"},
     {"LARP_NEO_CARD_TRIM", "0", "common/0002-card-memory-reserve-trim.patch",
@@ -72,7 +75,23 @@ std::optional<u64> number(std::string_view v) {
   return n;
 }
 
-std::wstring wide(std::string_view v) { return std::wstring(v.begin(), v.end()); }
+// The file's text is UTF-8; a value that is not (a file saved in the system's code page) is read in that page.
+std::wstring wide(std::string_view v) {
+  if (v.empty() || v.size() > static_cast<usize>(std::numeric_limits<int>::max())) return {};
+  const int len = static_cast<int>(v.size());
+  UINT page = CP_UTF8;
+  DWORD flags = MB_ERR_INVALID_CHARS;
+  int n = MultiByteToWideChar(page, flags, v.data(), len, nullptr, 0);
+  if (n <= 0) {
+    page = CP_ACP;
+    flags = 0;
+    n = MultiByteToWideChar(page, flags, v.data(), len, nullptr, 0);
+  }
+  if (n <= 0) return {};
+  std::wstring out(static_cast<usize>(n), L'\0');
+  if (MultiByteToWideChar(page, flags, v.data(), len, out.data(), n) != n) return {};
+  return out;
+}
 
 std::optional<std::string> process_env(std::string_view var) {
   const wchar_t* const value = _wgetenv(wide(var).c_str());
@@ -83,11 +102,8 @@ std::optional<std::string> process_env(std::string_view var) {
 }
 
 // What `read_switch_file` did, for `start_switches`' lines.
-struct FileResult {
+struct FileResult : SwitchFile {
   bool found = false;
-  std::vector<std::pair<std::string, std::string>> set;
-  std::vector<std::string> kept;  // fixed by the environment
-  std::vector<std::string> bad;
 };
 FileResult& file_result() {
   static FileResult result;
@@ -122,13 +138,31 @@ std::vector<std::pair<std::string, std::string>> switch_lines(std::string_view t
     if (line.empty()) continue;
     const usize eq = line.find('=');
     const std::string_view name = trimmed(line.substr(0, eq));
-    if (eq == std::string_view::npos || !switch_name(name)) {
+    if (eq == std::string_view::npos || !switch_name(name) || line.find('\0') != std::string_view::npos) {
       if (bad != nullptr) bad->emplace_back(line);
       continue;
     }
     out.emplace_back(std::string(name), std::string(trimmed(line.substr(eq + 1))));
   }
   return out;
+}
+
+SwitchFile set_switches(std::string_view text) {
+  SwitchFile result;
+  for (auto& [name, value] : switch_lines(text, &result.bad)) {
+    const std::wstring var = wide(name);
+    if (_wgetenv(var.c_str()) != nullptr) {
+      result.kept.push_back(name);
+      continue;
+    }
+    const std::wstring decoded = wide(value);
+    if ((!value.empty() && decoded.empty()) || _wputenv_s(var.c_str(), decoded.c_str()) != 0) {
+      result.bad.push_back(name);
+      continue;
+    }
+    result.set.emplace_back(std::move(name), std::move(value));
+  }
+  return result;
 }
 
 void read_switch_file() {
@@ -145,16 +179,8 @@ void read_switch_file() {
   const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   FileResult& result = file_result();
   result.found = true;
-  for (auto& [name, value] : switch_lines(text, &result.bad)) {
-    const std::wstring var = wide(name);
-    if (_wgetenv(var.c_str()) != nullptr) {
-      result.kept.push_back(name);
-      continue;
-    }
-    // First thing in `main`: no thread of ours reads the environment yet.
-    _wputenv_s(var.c_str(), wide(value).c_str());
-    result.set.emplace_back(std::move(name), std::move(value));
-  }
+  // First thing in `main`: no thread of ours reads the environment yet.
+  static_cast<SwitchFile&>(result) = set_switches(text);
 }
 
 std::vector<std::pair<std::string_view, std::string_view>> derived(const Env& env, const Machine& pc,
@@ -223,7 +249,7 @@ void start_switches() {
       log_text(Level::Info, "larp::neo", std::format("neo-switches.txt: {} is fixed by the environment", name));
     for (const std::string& line : file.bad)
       log_text(Level::Warn, "larp::neo",
-               std::format("neo-switches.txt: not a `LARP_NAME=value` line, ignored: {}", line));
+               std::format("neo-switches.txt: could not apply switch line, ignored: {}", line));
   }
   for (const Switch& s : kSwitches) {
     const std::optional<std::string> value = process_env(s.var);

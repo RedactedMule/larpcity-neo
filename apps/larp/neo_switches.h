@@ -7,7 +7,7 @@
 //    this file is how a measurement run gets a switch (LARP_CARD_TIMES=1, LARP_LOG=info,larp_gpu::host=debug,
 //    LARP_NEO_PIPELINES_AHEAD=1, ...) without editing a launcher. A release package has no such file.
 // 2. The table of the Neo switches, said in the log at the start with each one's value and where it came
-//    from, whether the C++ start or a patch of the Rust layer (patches/rust) reads it.
+//    from, including the launcher, native renderer and patches to the Rust layer.
 // 3. The switches the start turns into the released layer's own variables, before the layer reads them:
 //      LARP_NEO_KEEP_WORLD_LOAD=1   sets LARP_KEEP_WORLD_LOAD=1 (the layer keeps up to 256 graphics
 //                                   pipelines the title creates while its world loads; its own commit
@@ -39,7 +39,7 @@ namespace larp::app::neo {
 struct Switch {
   std::string_view var;
   std::string_view unset;
-  std::string_view reader;  // "start" (this file) or the patch of patches/rust
+  std::string_view reader;  // launcher, native source or patch under patches/rust
   std::string_view what;
 };
 [[nodiscard]] std::span<const Switch> switches() noexcept;
@@ -52,6 +52,16 @@ inline constexpr std::wstring_view kSwitchFile = L"neo-switches.txt";
 // digits and underscores are taken; every other line with text goes to `bad`.
 [[nodiscard]] std::vector<std::pair<std::string, std::string>> switch_lines(std::string_view text,
                                                                             std::vector<std::string>* bad = nullptr);
+
+// What a switch file's text did: the variables it set, those the environment sets already (left as they
+// are), and the lines not taken.
+struct SwitchFile {
+  std::vector<std::pair<std::string, std::string>> set;
+  std::vector<std::string> kept;
+  std::vector<std::string> bad;
+};
+// Sets each variable of a switch file's text (UTF-8) the environment does not set.
+SwitchFile set_switches(std::string_view text);
 
 // Reads the switch file beside the program and sets each variable the environment does not set. Call
 // first in `main`. What it did is said by `start_switches`, once the log is set up.

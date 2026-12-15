@@ -10,7 +10,6 @@ namespace larp::shader::emit::bitcode {
 
 namespace {
 constexpr usize kNone = std::numeric_limits<usize>::max();
-constexpr u32 kNoId = std::numeric_limits<u32>::max();
 
 constexpr u64 kModuleBlock = 8;
 constexpr u64 kParamattrBlock = 9;
@@ -131,17 +130,28 @@ Ty Module::ty(TypeDef def) {
   return Ty{t};
 }
 
-Ty Module::void_ty() { return ty({}); }
+// The scalar types by a small memo in front of `ty` (types_ only grows, so an id once found stays the type's):
+// the type's id is the one `ty` gives, the first call making it as before.
+Ty Module::void_ty() {
+  if (void_id_ == kNoId) void_id_ = ty({}).id;
+  return Ty{void_id_};
+}
 Ty Module::int_ty(u32 bits) {
+  if (bits < int_ids_.size() && int_ids_[bits] != kNoId) return Ty{int_ids_[bits]};
   TypeDef d;
   d.kind = TypeDef::Int;
   d.n = bits;
-  return ty(std::move(d));
+  const Ty t = ty(std::move(d));
+  if (bits < int_ids_.size()) int_ids_[bits] = t.id;
+  return t;
 }
 Ty Module::float_ty() {
+  if (float_id_ != kNoId) return Ty{float_id_};
   TypeDef d;
   d.kind = TypeDef::Float;
-  return ty(std::move(d));
+  const Ty t = ty(std::move(d));
+  float_id_ = t.id;
+  return t;
 }
 Ty Module::half_ty() {
   TypeDef d;
@@ -193,6 +203,14 @@ V Module::constant(Ty ty, Const c) {
 }
 
 V Module::int_const(Ty ty, i64 v) {
+  // (a memo in front of `constant` for the scalar constants: consts_ only grows, so the index is `constant`'s)
+  const ScalarKey key{ty.id, Const::Int, v};
+  if (const auto it = scalar_ids_.find(key); it != scalar_ids_.end()) return V::constant(it->second);
+  const V made = int_const_made(ty, v);
+  if (made.kind == V::Const) scalar_ids_.emplace(key, made.index);
+  return made;
+}
+V Module::int_const_made(Ty ty, i64 v) {
   Const c;
   c.kind = Const::Int;
   c.value = v;
@@ -212,10 +230,14 @@ V Module::bool_const(bool v) {
 }
 V Module::f32_const(u32 bits) {
   const Ty t = float_ty();
+  const ScalarKey key{t.id, Const::Float, bits};
+  if (const auto it = scalar_ids_.find(key); it != scalar_ids_.end()) return V::constant(it->second);
   Const c;
   c.kind = Const::Float;
   c.value = bits;
-  return constant(t, std::move(c));
+  const V made = constant(t, std::move(c));
+  if (made.kind == V::Const) scalar_ids_.emplace(key, made.index);
+  return made;
 }
 V Module::undef(Ty ty) { return constant(ty, {}); }
 V Module::aggregate(Ty ty, std::span<const V> fields) {
@@ -238,6 +260,29 @@ std::optional<i64> Module::int_value(V v) const {
   const Const& c = consts_[v.index].second;
   if (c.kind != Const::Int) return std::nullopt;
   return c.value;
+}
+
+std::optional<f32> Module::float_k(V v) const {
+  // Malformed bitcast chains can point back to an earlier instruction.
+  for (usize steps = 0; steps <= insts_.size(); ++steps) {
+    if (v.kind == V::Const) {
+      if (v.index >= consts_.size()) return std::nullopt;
+      const auto& [ty, c] = consts_[v.index];
+      if (c.kind == Const::Float) return std::bit_cast<f32>(static_cast<u32>(c.value));
+      if (c.kind == Const::Int && ty.id < types_.size() && types_[ty.id].kind == TypeDef::Int && types_[ty.id].n == 32)
+        return std::bit_cast<f32>(static_cast<u32>(c.value));
+      return std::nullopt;
+    }
+    if (v.kind == V::Inst && v.index < insts_.size()) {
+      const Op& op = insts_[v.index].op;
+      if (op.kind == Op::Cast && op.code == static_cast<u32>(Cast::Bitcast)) {
+        v = op.a;
+        continue;
+      }
+    }
+    return std::nullopt;
+  }
+  return std::nullopt;
 }
 
 void Module::replace_const(V old, V to) {
@@ -572,6 +617,50 @@ bool Module::live(std::vector<bool>& out) const {
     for_each_operand(insts_[i].op, mark);
   }
   return ok;
+}
+
+void Module::skip_empty_edges() {
+  if (failed_) return;
+  const usize n = blocks_.size();
+  std::vector<usize> order;
+  if (!postorder(order)) {
+    fail();
+    return;
+  }
+  std::vector<bool> reached(n, false);
+  for (const usize b : order) reached[b] = true;
+  std::vector<std::vector<usize>> preds(n);
+  for (usize b = 0; b < n; ++b) {
+    if (!reached[b]) continue;
+    for (const usize s : successors(blocks_[b].term)) preds[s].push_back(b);
+  }
+  for (usize t = 1; t < n; ++t) {
+    if (!reached[t] || !blocks_[t].phis.empty() || !blocks_[t].body.empty()) continue;
+    const std::optional<Term>& own = blocks_[t].term;
+    if (!own || own->kind != Term::Br) continue;
+    const usize target = own->taken;
+    if (preds[t].size() != 1) continue;
+    const usize p = preds[t][0];
+    if (target == t || p == t || successors(blocks_[p].term).contains(target)) continue;
+    const auto to = [&](usize x) { return x == t ? target : x; };
+    if (std::optional<Term>& before = blocks_[p].term; before && before->kind == Term::Br) {
+      before->taken = to(before->taken);
+    } else if (before && before->kind == Term::CondBr) {
+      before->taken = to(before->taken);
+      before->other = to(before->other);
+    }
+    for (const u32 id : blocks_[target].phis) {
+      Op& op = insts_[id].op;
+      if (op.kind != Op::Phi) continue;
+      for (auto& in : op.incoming) {
+        if (in.second == t) in.second = p;
+      }
+    }
+    // (no way in: not written)
+    preds[t].clear();
+    if (const auto k = std::ranges::find(preds[target], t); k != preds[target].end()) *k = p;
+    blocks_[t].term = Term::ret();
+  }
 }
 
 void Module::single_latches() {

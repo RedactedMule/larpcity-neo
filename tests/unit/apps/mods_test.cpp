@@ -157,7 +157,7 @@ TEST(mods_a_file_name_seen_in_an_earlier_folder_is_skipped) {
 }
 
 TEST(mods_with_no_host_known_a_host_folder_is_a_folder_like_any) {
-  // The AMD line's list is empty: every file is loaded, in name order.
+  // An explicitly empty host list loads every file in name order.
   const Ran ran = run({folder(kRoot, {L"HostMenu.asi", L"Host.dll", L"Alpha.asi"})}, {}, {});
   CHECK((ran.events == Events{loaded(L"C:\\Larp\\mods\\Alpha.asi"), loaded(L"C:\\Larp\\mods\\Host.dll"),
                               loaded(L"C:\\Larp\\mods\\HostMenu.asi")}));
@@ -168,6 +168,25 @@ TEST(mods_no_folder_and_empty_folders_load_nothing) {
   const Ran ran = run({{}, {}, {}}, {});
   CHECK(ran.asked.empty() && ran.events.empty());
 }
+
+#ifdef LARP_MOD_HOSTS_FALLBACK
+TEST(mods_vicehook_owns_only_local_asi_files_after_loading) {
+  const auto hosts = mods::release_hosts();
+  const auto local = folder(kRoot, {L"ViceMenu.asi", L"ViceHook.dll"});
+  const Ran ran = run({local}, {}, hosts);
+  CHECK((ran.asked == Paths{L"C:\\Larp\\mods\\ViceHook.dll"}));
+  CHECK((ran.events == Events{loaded(L"C:\\Larp\\mods\\ViceHook.dll"),
+                              left(L"C:\\Larp\\mods\\ViceMenu.asi", L"C:\\Larp\\mods\\ViceHook.dll")}));
+
+  const Ran error = run({local}, {"ViceHook.dll"}, hosts);
+  CHECK((error.events == Events{failed(L"C:\\Larp\\mods\\ViceHook.dll", 126), loaded(L"C:\\Larp\\mods\\ViceMenu.asi")}));
+  const Ran other = run({folder(kRoot, {L"ViceHook.dll"}), folder(kBin, {L"ViceMenu.asi"})}, {}, hosts);
+  CHECK((other.events ==
+         Events{loaded(L"C:\\Larp\\mods\\ViceHook.dll"), loaded(L"C:\\Larp\\bin\\mods\\ViceMenu.asi")}));
+  const Ran alone = run({folder(kRoot, {L"ViceMenu.asi"})}, {}, hosts);
+  CHECK((alone.events == Events{loaded(L"C:\\Larp\\mods\\ViceMenu.asi")}));
+}
+#endif
 
 // The release's own `load_folders` (cut out of its mods.rs, the host list replaced by `host.dll`) over 400
 // folder sets: what it asked its loader for and every event, line for line.

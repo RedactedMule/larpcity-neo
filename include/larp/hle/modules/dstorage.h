@@ -133,9 +133,12 @@ inline constexpr usize kMaxHolBypass = 4;
 // up to 32, 16 up to 64, 24 above, 8 if unknown) and `parallelism` threads.
 [[nodiscard]] usize memory_cap(std::optional<u64> ram_gib) noexcept;
 [[nodiscard]] usize workers_for(std::optional<u64> ram_gib, usize parallelism) noexcept;
-// The queue class of a priority (-1 low ... 1 high and above).
+// The queue classes: low, normal, high and real-time, as the console's.
+inline constexpr usize kPriorityClasses = 4;
+// The queue class of a priority (-1 low ... 2 real-time and above). Real-time
+// is a class of its own (upstream #4014), not one with high.
 [[nodiscard]] inline usize class_of(i8 priority) noexcept {
-  return static_cast<usize>((priority < -1 ? -1 : priority > 1 ? 1 : priority) + 1);
+  return static_cast<usize>((priority < -1 ? -1 : priority > 2 ? 2 : priority) + 1);
 }
 
 // For tests. The queue's method table; a scheduler's lanes of their own (no
@@ -197,6 +200,11 @@ u64 hold_staging_for_tests(bool hold);
 [[nodiscard]] void* open_file_for_tests(const Path& path, std::optional<bool> seeks, bool share = true);
 [[nodiscard]] void* open_file_as_the_title_for_tests(const Path& path);
 void release_file_for_tests(void* file);
+// The file object's reference count.
+[[nodiscard]] u32 file_refs_for_tests(void* file);
+// Synchronous reads sharing one worker's scratch space.
+void run_reads_for_tests(std::span<const Request> requests, bool transient, std::span<Hresult> results,
+                         std::span<usize> retained);
 // One read of a file object, as a worker reads a request's source.
 [[nodiscard]] Hresult read_for_tests(void* file, u64 offset, std::span<u8> out);
 // The handles of their own the file's reads have given back, and whether

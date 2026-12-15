@@ -142,7 +142,7 @@ void fill_switch_hooks() {
   };
   lookup.retired_waiting = [] { return u64{host::retired_waiting()}; };
   lookup.trail = [](const std::string& text) { host::trail(text); };
-  lookup.private_resident = [] { return host::private_resident(); };
+  lookup.private_resident = &host::private_resident;
   shadow::set_lookup_hooks(lookup);
   shadow::ShadowHooks table = shadow::shadow_hooks();
   table.retire = [](shadow::ShadowRef copy) { host::retire(std::move(copy)); };

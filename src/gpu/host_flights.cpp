@@ -255,14 +255,11 @@ void say_flights(std::span<const Flight* const> flights, std::string_view what, 
       if (n >= hosts.size()) continue;
       const list::HostList* list = hosts[n];
       std::string pipelines = "{";
-      {
-        const std::lock_guard lock(list->pipelines_mu);
-        bool first = true;
-        for (const std::string& p : list->pipelines) {
-          if (!first) pipelines += ", ";
-          first = false;
-          debug_str(pipelines, p);
-        }
+      bool first = true;
+      for (const std::string& p : list->pipeline_names()) {
+        if (!first) pipelines += ", ";
+        first = false;
+        debug_str(pipelines, p);
       }
       pipelines += "}";
       c().say(error, std::format("{}, submission {} ({} queue, fence {}), list {} ({} of {} as they run): pipelines {}",

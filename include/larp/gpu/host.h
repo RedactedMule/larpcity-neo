@@ -192,6 +192,29 @@ struct Host {
     bool bounds = false;
     bool blackwell = false;
     std::optional<u32> version;
+    // D3D12_OPTIONS19 belongs to the device. Unsupported runtimes keep
+    // the linear-mip fallback for this Host only.
+    std::once_flag point_mip_asked;
+    bool point_mip = false;
+    template <class Ask>
+    bool aniso_point_mip(Ask ask) {
+      std::call_once(point_mip_asked, [this, &ask] { point_mip = ask(); });
+      return point_mip;
+    }
+    // D3D12_FORMAT_SUPPORT1 belongs to this device. A failed query must not poison later requests.
+    std::array<std::atomic<u64>, 256> support_by_format{};
+    template <class Ask>
+    u32 format_support(u32 format, Ask ask) {
+      if (format >= support_by_format.size()) return ask().value_or(0);
+      constexpr u64 kKnown = u64{1} << 32;
+      auto& slot = support_by_format[format];
+      const u64 prior = slot.load(std::memory_order_relaxed);
+      if (prior & kKnown) return static_cast<u32>(prior);
+      const std::optional<u32> support = ask();
+      // Concurrent first queries return the same flags. No other state is published here.
+      if (support) slot.store(kKnown | *support, std::memory_order_relaxed);
+      return support.value_or(0);
+    }
   };
   Answers answers;
 
@@ -260,9 +283,9 @@ struct HostCell {
 [[nodiscard]] Host* host();
 
 // Fills what of the hook tables host() and Host answer (host_answers.cpp): host_report's host_present,
-// removed_reason, has_messages; hostmem's host_device, host_video_memory_groups; cardmem's host_initialized,
-// host_video_memory; texheap's host_device; draw's host_present, host_depth_bounds. Every other entry of those
-// tables is kept. Nothing of the running program calls it yet (host-21's install will).
+// removed_reason, has_messages and dred_on. The other entries are hostmem's host_device and host_video_memory_groups,
+// cardmem's host_initialized and host_video_memory, texheap's host_device, and draw's host_present and
+// host_depth_bounds. Every other entry of those tables is kept.
 void fill_host_hooks();
 
 // Fills shadow's LookupHooks shared_buffer, uav_buffer, uav_buffer_in_heap, owned_title_buffer, card_mapped_buffer,
@@ -270,6 +293,23 @@ void fill_host_hooks();
 // the copies' pool, the fed heap's for a heap of its own, card-mapped buffers shaders may write). Every other entry
 // of those tables is kept. Nothing of the running program calls it yet (host-21's install will).
 void fill_buffer_hooks();
+
+// Share the graphics queue with the frame-generation pacer (#264, upstream #5673).
+// This is the innermost lock. Hold it only for the queue operation or Present,
+// never across a CPU fence wait, command recording, logging or another host lock.
+[[nodiscard]] std::mutex& graphics_queue_lock() noexcept;
+[[nodiscard]] std::unique_lock<std::mutex> lock_if_graphics(const void* queue);
+
+// Return the raw HRESULT before inspecting thread error information. Its COM
+// callbacks may re-enter the host, so they must run outside the graphics lock.
+template <class Operation, class Check>
+[[nodiscard]] auto checked_queue_call(const void* queue, Operation operation, Check check) {
+  const auto hr = [&] {
+    const auto guard = lock_if_graphics(queue);
+    return operation();
+  }();
+  return check(hr);
+}
 
 namespace detail {
 // Empties the cell, giving back its host (tests and the refdiff; the Rust's OnceLock is never emptied).

@@ -31,9 +31,11 @@
 
 #include "larp/core/hash.h"
 #include "larp/core/log.h"
+#include "larp/core/pipeline_note.h"
 #include "larp/core/prof.h"
 #include "larp/gpu/neo_blobs.h"
 #include "larp/gpu/pipeline_parts.h"
+#include "larp/gpu/pso_pack.h"
 
 namespace larp::gpu::pipeline::blobs {
 namespace {
@@ -100,9 +102,9 @@ struct CountsState {
   Timed write, get_blob, read;
   // Creation by kind: with a blob (accepted), and without.
   std::array<Timed, 3> with_blob, without;
-  // Creation by a title thread that waited for it (in_play): with its blob,
-  // and compiled without one.
+  // Creation in play, with its blob or compiled without one.
   Timed in_play_from_blob, in_play_compiled;
+  Timed worker_from_blob, worker_compiled;
   // The bytes of the blobs pipelines were created with, by kind.
   std::array<std::atomic<u64>, 3> blob_bytes{};
 };
@@ -122,6 +124,7 @@ struct Job {
   // title's creations, and the counts' line after it.
   Path dir;
   std::shared_ptr<Pending> pending;
+  std::shared_ptr<pso_pack::PsoPack> pack;
   std::string name;
   Blob blob;
   bool replace = false;
@@ -133,6 +136,7 @@ struct Running {
   std::string_view what;
   std::string name;
   u64 since;
+  u64 serial;
 };
 
 struct State {
@@ -150,6 +154,7 @@ struct State {
   CountsState counts;
   std::mutex calls_mu;
   std::vector<Running> calls;
+  u64 calls_started = 0;
   // Blobs the host refused at creation, by result code.
   std::mutex refused_mu;
   std::map<i32, u64> refused;
@@ -173,8 +178,10 @@ thread_local std::string t_label;
 // This thread makes a pipeline only for its blob (`unless_on_disk`), and
 // whether `pipeline` passed one over because it had one.
 thread_local std::pair<bool, bool> t_warming{false, false};
-// This thread is making a pipeline a title thread waited for (in_play).
-thread_local bool t_in_play = false;
+thread_local bool t_cached_only = false;
+// An engaged scope counts pipeline creations in play. A non-null sample
+// also records the calls for the title thread's wait log.
+thread_local std::optional<detail::PlayScope> t_in_play;
 // The name of the pipeline `pipeline` was last asked for on this thread
 // (take_last_name).
 thread_local std::optional<std::string> t_last_name;
@@ -187,18 +194,27 @@ void trail(const std::string& what) {
 struct Call {
   u32 thread;
   u64 since;
-  Call(std::string_view what, std::string_view entry) : thread(thread::current_id()), since(now_us()) {
+  u64 serial;
+  u64* overlaps;
+  Call(std::string_view what, std::string_view entry, u64* others = nullptr)
+      : thread(thread::current_id()), since(now_us()), overlaps(others) {
     std::string text(entry);
     text += ' ';
     text += t_label;
     State& s = state();
     std::lock_guard lock(s.calls_mu);
-    s.calls.push_back(Running{thread, what, std::move(text), since});
+    serial = ++s.calls_started;
+    if (overlaps) *overlaps = s.calls.size();
+    s.calls.push_back(Running{thread, what, std::move(text), since, serial});
   }
   ~Call() {
     State& s = state();
     std::lock_guard lock(s.calls_mu);
-    std::erase_if(s.calls, [&](const Running& c) { return c.thread == thread && c.since == since; });
+    // Include calls that started and ended entirely inside this one.
+    // Overlap of registered scopes cannot establish driver serialization.
+    if (overlaps) *overlaps += s.calls_started - serial;
+    // Nested calls on one thread can share a microsecond timestamp.
+    std::erase_if(s.calls, [&](const Running& c) { return c.serial == serial; });
   }
 };
 
@@ -256,21 +272,41 @@ std::optional<std::string> vkd3d_host() {
   return *s.vkd3d_host;
 }
 
-// The entry's file for the pipeline named `name` (32 hex digits).
+// `path` in the form Windows opens past MAX_PATH, as Rust's std::fs makes it
+// (std's sys/path/windows.rs, get_long_path): from 248 characters on (a
+// folder's limit, MAX_PATH - 12), the absolute path behind \\?\ (\\?\UNC\ for
+// a share). Shorter paths, and ones already behind \\?\, are kept.
+Path long_path(const Path& path) {
+  constexpr usize kLegacy = MAX_PATH - 12;
+  const std::wstring& given = path.native();
+  if (given.size() < kLegacy || given.starts_with(L"\\\\?\\")) return path;
+  std::error_code ec;
+  const Path full = std::filesystem::absolute(path, ec);
+  if (ec) return path;
+  std::wstring text = full.lexically_normal().make_preferred().native();
+  if (text.starts_with(L"\\\\?\\")) return Path(std::move(text));
+  if (text.starts_with(L"\\\\")) return Path(L"\\\\?\\UNC\\" + text.substr(2));
+  return Path(L"\\\\?\\" + text);
+}
+
+// The entry's file for the pipeline named `name` (32 hex digits), behind
+// \\?\ when it is long (long_path): the writer's folders, its temporary file
+// and the rename, and the reads, all go through it.
 Path path_of(const Path& folder, std::string_view entry) {
   const usize split = std::min<usize>(entry.size(), 2);
-  return folder / entry.substr(0, split) / entry.substr(split);
+  return long_path(folder / entry.substr(0, split) / entry.substr(split));
 }
 
 // What `read` found for a pipeline: the host's blob; no entry; or an entry
 // that is short, of another tag or whose hash does not match.
 struct Found {
-  enum Kind : u8 { Has, Absent, Damaged } kind = Absent;
+  enum Kind : u8 { Memory, File, Absent, Damaged } kind = Absent;
   Blob blob;
 };
 
 // The entry named `name`: still in the writer's queue, or on disk.
 Found read(const detail::Store& store, std::string_view entry);
+std::shared_ptr<pso_pack::PsoPack> pack_of(const detail::Store& store) noexcept;
 
 // Removes a completed job's blob if a later job has not replaced it.
 void forget(Pending& pending, const std::string& entry, const Blob& blob) {
@@ -278,7 +314,7 @@ void forget(Pending& pending, const std::string& entry, const Blob& blob) {
     std::lock_guard lock(pending.mu);
     if (const auto it = pending.map.find(entry); it != pending.map.end() && it->second == blob) pending.map.erase(it);
   }
-  state().counts.queue.fetch_sub(1, std::memory_order_relaxed);
+  state().counts.queue.fetch_sub(1, std::memory_order_release);
 }
 
 // Writes the entry named `name` (the writer's thread): to a temporary name
@@ -290,9 +326,12 @@ void write(const Path& folder, const std::string& entry, std::span<const u8> blo
   std::error_code ec;
   if (!replace && std::filesystem::is_regular_file(path, ec)) return;
   const auto began = Clock::now();
-  // (a name of this process's own: two instances sharing the folder)
-  Path tmp = path;
-  tmp.replace_extension(std::to_string(GetCurrentProcessId()) + ".tmp");
+  // A writer finishes one file before taking another. The process and
+  // thread IDs distinguish concurrent writers, even across instances.
+  // At most 25 characters, shorter than the 30-digit final name. Appending
+  // a suffix to the entry could exceed MAX_PATH even when the entry fits.
+  const Path tmp = path.parent_path() / (std::to_wstring(GetCurrentProcessId()) + L"-" +
+                                        std::to_wstring(GetCurrentThreadId()) + L".tmp");
   std::filesystem::create_directories(path.parent_path(), ec);
   DWORD why = ec ? static_cast<DWORD>(ec.value()) : ERROR_SUCCESS;
   bool ok = !ec;
@@ -307,7 +346,7 @@ void write(const Path& folder, const std::string& entry, std::span<const u8> blo
       usize at = 0;
       while (ok && at < blob.size()) {
         ok = WriteFile(file, blob.data() + at, static_cast<DWORD>(std::min<usize>(blob.size() - at, usize{1} << 30)),
-                       &wrote, nullptr) != 0;
+                       &wrote, nullptr) != 0 && wrote != 0;
         at += wrote;
       }
       if (!ok) why = GetLastError();
@@ -400,18 +439,57 @@ bool send(Job job) {
         [&s] {
           for (;;) {
             Job next;
+            std::vector<Job> batch;
             {
               std::unique_lock lock(s.jobs_mu);
               s.jobs_cv.wait(lock, [&] { return !s.jobs.empty(); });
               next = std::move(s.jobs.front());
               s.jobs.pop_front();
+              if (next.blob != nullptr && next.pack != nullptr && key_from_hex(next.name).has_value()) {
+                batch.push_back(std::move(next));
+                while (batch.size() < 256 && !s.jobs.empty() && s.jobs.front().blob != nullptr &&
+                       s.jobs.front().pack == batch.front().pack &&
+                       key_from_hex(s.jobs.front().name).has_value()) {
+                  batch.push_back(std::move(s.jobs.front()));
+                  s.jobs.pop_front();
+                }
+              }
             }
             // LarpCity Neo (common/0005): the writer's priority for its queue.
             neo::blobs::writer_pace(s.counts.queue.load(std::memory_order_relaxed));
-            if (next.blob != nullptr) {
+            if (!batch.empty()) {
+              std::vector<pso_pack::BatchItem> items;
+              items.reserve(batch.size());
+              for (const Job& j : batch) {
+                items.push_back(pso_pack::BatchItem{*key_from_hex(j.name), *j.blob, j.replace});
+              }
+              const auto began = Clock::now();
+              u64 wrote_bytes = 0;
+              bool io_ok = true;
+              const usize wrote_n = batch.front().pack->append_batch(items, false, &wrote_bytes, &io_ok);
+              s.counts.write.add(Clock::now() - began);
+              if (io_ok) {
+                s.counts.written.fetch_add(wrote_n, std::memory_order_relaxed);
+                s.counts.written_bytes.fetch_add(wrote_bytes, std::memory_order_relaxed);
+              } else {
+                // Do not drop queued entries if the archive or its checkpoint failed.
+                // Keep them visible in pending until the loose write has finished.
+                for (const Job& j : batch) write(j.dir, j.name, *j.blob, j.replace);
+              }
+              for (Job& j : batch) {
+                j.pack.reset();
+                forget(*j.pending, j.name, j.blob);
+              }
+            } else if (next.blob != nullptr) {
               write(next.dir, next.name, *next.blob, next.replace);
               forget(*next.pending, next.name, next.blob);
             } else {
+              std::shared_ptr<pso_pack::PsoPack> active_pack;
+              {
+                std::lock_guard lock(s.dir_mu);
+                if (s.store != nullptr) active_pack = pack_of(*s.store);
+              }
+              if (active_pack != nullptr) (void)active_pack->flush_index();
               save_created();
               say("a save of the list");
             }
@@ -457,9 +535,14 @@ class Store {
     } else {
       entries = root / "blobs";
     }
+    if (entries && pso_pack::enabled()) {
+      pack = pso_pack::PsoPack::open(*entries);
+    }
   }
 
   std::optional<Path> entries;
+  std::shared_ptr<pso_pack::PsoPack> pack;
+  mutable pso_pack::SingleFlight single_flight;
   const std::shared_ptr<Pending> pending = std::make_shared<Pending>();
   // What `pending` retains for this process, with no `entries` (retain):
   // untouched while there is a writer. Always locked after `pending`.
@@ -476,6 +559,12 @@ class Store {
       if (pending->map.contains(std::string(entry))) return true;
     }
     if (!entries) return false;
+    if (pack != nullptr) {
+      if (const auto key = key_from_hex(entry)) {
+        if (pack->contains(*key)) return true;
+        // A second Store or a failed append can create loose entries after open.
+      }
+    }
     std::error_code ec;
     const Path path = path_of(*entries, entry);
     if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
@@ -548,21 +637,35 @@ u64 store_retained_bytes(const Store& store) {
 
 namespace {
 
+std::shared_ptr<pso_pack::PsoPack> pack_of(const detail::Store& store) noexcept { return store.pack; }
+
 Found read(const detail::Store& store, std::string_view entry) {
   State& s = state();
   {
     std::lock_guard lock(store.pending->mu);
     if (const auto it = store.pending->map.find(std::string(entry)); it != store.pending->map.end())
-      return {Found::Has, it->second};
+      return {Found::Memory, it->second};
   }
   if (!store.entries) return {Found::Absent, nullptr};
   LARP_ZONE("pipeline blob: read");
   const auto began = Clock::now();
+  bool damaged_pack = false;
+  if (store.pack != nullptr) {
+    if (const auto key = key_from_hex(entry)) {
+      const pso_pack::ReadResult res = store.pack->read(*key);
+      if (res.kind == pso_pack::ReadResult::Has) {
+        s.counts.read.add(Clock::now() - began);
+        return {Found::File, res.blob};
+      }
+      // A valid loose blob can also rescue a damaged pack record.
+      damaged_pack = res.kind == pso_pack::ReadResult::Damaged;
+    }
+  }
   bool missing = false;
   auto bytes = pipeline::detail::read_file(path_of(*store.entries, entry), &missing);
   Found found;
   if (!bytes) {
-    found.kind = missing ? Found::Absent : Found::Damaged;
+    found.kind = missing && !damaged_pack ? Found::Absent : Found::Damaged;
   } else {
     bool whole = bytes->size() > kHeader && std::memcmp(bytes->data(), kTag.data(), 8) == 0;
     if (whole) {
@@ -572,7 +675,7 @@ Found read(const detail::Store& store, std::string_view entry) {
       whole = length == rest.size() && std::memcmp(bytes->data() + 16, blake3_256(rest).data(), 16) == 0;
     }
     if (whole) {
-      found.kind = Found::Has;
+      found.kind = Found::File;
       found.blob = std::make_shared<const std::vector<u8>>(bytes->begin() + kHeader, bytes->end());
     } else {
       found.kind = Found::Damaged;
@@ -597,7 +700,7 @@ void keep(const detail::Store& store, std::string_view entry, Blob blob, bool re
   u64 peak = s.counts.queue_peak.load(std::memory_order_relaxed);
   while (peak < now && !s.counts.queue_peak.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {
   }
-  if (!send(Job{*store.entries, store.pending, std::string(entry), std::move(blob), replace})) {
+  if (!send(Job{*store.entries, store.pending, store.pack, std::string(entry), std::move(blob), replace})) {
     store.pending->map.erase(std::string(entry));
     s.counts.queue.fetch_sub(1, std::memory_order_relaxed);
   }
@@ -610,6 +713,17 @@ void note_in_play(bool from_blob, Clock::duration driver) {
   if (!t_in_play) return;
   CountsState& c = state().counts;
   (from_blob ? c.in_play_from_blob : c.in_play_compiled).add(driver);
+  if (t_in_play->maker == Maker::Worker) (from_blob ? c.worker_from_blob : c.worker_compiled).add(driver);
+  WaitCreations* const sample = t_in_play->sample;
+  if (!sample) return;
+  const u64 us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(driver).count());
+  if (from_blob) {
+    ++sample->loaded;
+    sample->loaded_us += us;
+  } else {
+    ++sample->compiled;
+    sample->compiled_us += us;
+  }
 }
 
 // Whether compiled pipelines are kept on disk and loaded from there
@@ -725,14 +839,20 @@ bool on_disk(std::string_view entry) {
   return run != nullptr && run->on_disk(entry);
 }
 
+static InPlay snapshot_play(const Timed& timed) noexcept {
+  return InPlay{timed.n.load(std::memory_order_relaxed),
+                static_cast<f64>(timed.total.load(std::memory_order_relaxed)) / 1e3,
+                static_cast<f64>(timed.longest.load(std::memory_order_relaxed)) / 1e3};
+}
+
 std::pair<InPlay, InPlay> in_play_counts() noexcept {
-  const auto one = [](const Timed& timed) {
-    return InPlay{timed.n.load(std::memory_order_relaxed),
-                  static_cast<f64>(timed.total.load(std::memory_order_relaxed)) / 1e3,
-                  static_cast<f64>(timed.longest.load(std::memory_order_relaxed)) / 1e3};
-  };
   const CountsState& c = state().counts;
-  return {one(c.in_play_from_blob), one(c.in_play_compiled)};
+  return {snapshot_play(c.in_play_from_blob), snapshot_play(c.in_play_compiled)};
+}
+
+std::pair<InPlay, InPlay> worker_in_play_counts() noexcept {
+  const CountsState& c = state().counts;
+  return {snapshot_play(c.worker_from_blob), snapshot_play(c.worker_compiled)};
 }
 
 u64 queued_writes() noexcept { return state().counts.queue.load(std::memory_order_relaxed); }
@@ -776,20 +896,70 @@ Hresult detail::pipeline_in(const Store* run, std::string_view entry, std::strin
   const auto began = Clock::now();
   std::string found;
   bool replace = false;
-  const Found on_file = run != nullptr ? read(*run, entry) : Found{};
+  Found on_file = run != nullptr ? read(*run, entry) : Found{};
+  std::optional<Key128> sf_key;
+  pso_pack::SingleFlight::Ticket sf_ticket;
+  if (on_file.kind == Found::Absent && run != nullptr && run->pack != nullptr && !t_cached_only) {
+    sf_key = key_from_hex(entry);
+    if (sf_key) {
+      sf_ticket = run->single_flight.acquire(*sf_key);
+      if (sf_ticket.leader) {
+        // Close the TOCTOU window where an earlier leader finished and published
+        // to pending/pack right between our initial read() and acquire().
+        on_file = read(*run, entry);
+      } else {
+        // Route followers through the normal load path, including the crash
+        // scope, driver refusal handling and per-frame timing counters.
+        const Blob shared_blob = pso_pack::SingleFlight::wait(sf_ticket.slot);
+        if (shared_blob != nullptr && !shared_blob->empty()) on_file = {Found::Memory, shared_blob};
+      }
+    }
+  }
+  const bool has_on_file = on_file.kind == Found::Memory || on_file.kind == Found::File;
+  struct LeaderGuard {
+    const Store* run = nullptr;
+    Key128 key{};
+    std::shared_ptr<pso_pack::SingleFlight::Slot> slot;
+    Blob published;
+    ~LeaderGuard() {
+      if (run != nullptr && slot != nullptr) run->single_flight.finish(key, slot, std::move(published));
+    }
+  } sf_leader{sf_ticket.leader ? run : nullptr, sf_key.value_or(Key128{}), sf_ticket.slot,
+              (sf_ticket.leader && has_on_file) ? on_file.blob : nullptr};
+  if (has_on_file && run != nullptr && run->pack != nullptr && t_warming.first && kind_name != "compute") {
+    t_warming = {true, true};
+    return kAbort;
+  }
   switch (on_file.kind) {
-    case Found::Has: {
+    case Found::Memory:
+    case Found::File: {
       const auto created = Clock::now();
+      WaitCreations* const sample = t_in_play ? t_in_play->sample : nullptr;
+      Clock::duration callback{};
+      u64 overlaps = 0;
       Hresult hr;
       {
-        const Call call("load", entry);
+        const Call call("load", entry, sample ? &overlaps : nullptr);
         LARP_ZONE("pipeline: load");
+        const crash::PipelineScope scope(kind_name == "compute" ? "compute cached" :
+                                         kind_name == "mesh" ? "mesh cached" : "graphics cached", t_label);
+        const auto started = sample ? Clock::now() : Clock::time_point{};
         hr = create(on_file.blob.get(), out);
+        if (sample) callback = Clock::now() - started;
       }
       if (hr >= 0 && *out != nullptr) {
         const auto driver = Clock::now() - created;
         c.with_blob[kind].add(driver);
         note_in_play(true, driver);
+        if (sample) {
+          const auto micros = [](Clock::duration d) {
+            return static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(d).count());
+          };
+          if (on_file.kind == Found::File) ++sample->file_loads;
+          sample->lookup_us += micros(created - began);
+          sample->callback_us += micros(callback);
+          sample->other_scopes += overlaps;
+        }
         c.blob_bytes[kind].fetch_add(on_file.blob->size(), std::memory_order_relaxed);
         g_loaded.fetch_add(1, std::memory_order_relaxed);
         if (pipeline_hooks().host_trail != nullptr) {
@@ -800,6 +970,7 @@ Hresult detail::pipeline_in(const Store* run, std::string_view entry, std::strin
         return object::kOk;
       }
       *out = nullptr;
+      sf_leader.published.reset();
       bool first;
       {
         std::lock_guard lock(s.refused_mu);
@@ -809,8 +980,7 @@ Hresult detail::pipeline_in(const Store* run, std::string_view entry, std::strin
       if (first)
         LARP_LOG(Debug, "gpu",
                  "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton build, or a "
-                 "damaged blob), the pipeline is made without it and its entry replaced; the counts line has them by "
-                 "code",
+                 "damaged blob), a normal request can replace it. The counts line has refusals by code",
                  log_arg("error", hresult_text(hr)));
       found = "its blob refused: " + hresult_text(hr);
       replace = true;
@@ -826,11 +996,20 @@ Hresult detail::pipeline_in(const Store* run, std::string_view entry, std::strin
       replace = true;
       break;
   }
+  // Only a successful driver load above can satisfy an ahead request.
+  // Do not repair, compile a different variant or advertise a manifest hit.
+  if (t_cached_only) {
+    t_last_name.reset();
+    t_warming.second = true;
+    return kAbort;
+  }
   const auto created = Clock::now();
   Hresult hr;
   {
     const Call call("make", entry);
     LARP_ZONE("pipeline: create");
+    const crash::PipelineScope scope(kind_name == "compute" ? "compute fresh" :
+                                     kind_name == "mesh" ? "mesh fresh" : "graphics fresh", t_label);
     hr = create(nullptr, out);
   }
   if (hr < 0 || *out == nullptr) {
@@ -857,6 +1036,7 @@ Hresult detail::pipeline_in(const Store* run, std::string_view entry, std::strin
   }
   c.get_blob.add(Clock::now() - asked);
   if (blob != nullptr && !blob->empty()) {
+    sf_leader.published = blob;
     keep(*run, entry, std::move(blob), replace);
   } else if (blob != nullptr) {
     c.blob_failed.fetch_add(1, std::memory_order_relaxed);
@@ -896,21 +1076,25 @@ void save_created() {
 }
 
 void save_soon() {
-  static std::atomic<u64> last{0}, last_written{0};
-  const u64 now = now_ms();
-  if (now < last.load(std::memory_order_relaxed) + 20'000) return;
-  const u64 written = state().counts.written.load(std::memory_order_relaxed);
-  if (!created::waiting() && last_written.load(std::memory_order_relaxed) == written) return;
-  last.store(now, std::memory_order_relaxed);
-  last_written.store(written, std::memory_order_relaxed);
-  (void)send(Job{});
+  static detail::SaveInterval interval;
+  interval.request(now_ms(), state().counts.written.load(std::memory_order_relaxed),
+                   [] { return created::waiting(); }, [] { return send(Job{}); });
 }
 
 void end() {
   const auto began = Clock::now();
   // LarpCity Neo (common/0005): up to LARP_NEO_BLOB_FLUSH_S with the switch on, 2 s as the release without.
-  const auto limit = std::chrono::seconds(neo::blobs::end_wait(state().counts.queue.load(std::memory_order_relaxed)));
-  while (state().counts.queue.load(std::memory_order_relaxed) > 0 && Clock::now() - began < limit) Sleep(10);
+  const auto limit = std::chrono::seconds(neo::blobs::end_wait(state().counts.queue.load(std::memory_order_acquire)));
+  while (state().counts.queue.load(std::memory_order_acquire) > 0 && Clock::now() - began < limit) Sleep(10);
+  {
+    State& s = state();
+    std::shared_ptr<pso_pack::PsoPack> active_pack;
+    {
+      std::lock_guard lock(s.dir_mu);
+      if (s.store != nullptr) active_pack = s.store->pack;
+    }
+    if (active_pack != nullptr) (void)active_pack->flush_index();
+  }
   neo::blobs::ended(state().counts.queue.load(std::memory_order_relaxed),
                     std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - began));
   say("the end");
@@ -950,9 +1134,20 @@ void prepare_host() {
 
 namespace detail {
 
+CachedOnly::CachedOnly() noexcept : warming_(t_warming), previous_(std::exchange(t_cached_only, true)) {
+  t_warming = {false, false};  // a live shared PSO is eligible too
+}
+
+CachedOnly::~CachedOnly() {
+  t_warming = warming_;
+  t_cached_only = previous_;
+}
+
 void set_warming(bool warming_now, bool passed) { t_warming = {warming_now, passed}; }
 std::pair<bool, bool> warming() { return t_warming; }
-bool set_in_play(bool now) noexcept { return std::exchange(t_in_play, now); }
+std::optional<PlayScope> set_in_play(std::optional<PlayScope> now) noexcept {
+  return std::exchange(t_in_play, now);
+}
 
 std::optional<Path> entries() { return entries_dir(); }
 
@@ -990,6 +1185,7 @@ void reset() {
   s.blobs_on.reset();
   s.retained_cap.reset();
   s.vkd3d_host.reset();
+  pso_pack::detail::reset();
 }
 
 }  // namespace detail

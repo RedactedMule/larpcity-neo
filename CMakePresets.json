@@ -2,15 +2,18 @@
   "version": 6,
   "configurePresets": [
     { "name": "msvc-debug", "generator": "Ninja", "binaryDir": "${sourceDir}/../larpcity-neo-build/msvc-debug",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "CMAKE_CXX_COMPILER": "cl" } },
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "CMAKE_CXX_COMPILER": "cl",
+                          "LARP_CPP_GPU": "ON", "LARP_RUST_GPU": "OFF", "NEO_RELEASE": "OFF" } },
     { "name": "msvc-release", "generator": "Ninja", "binaryDir": "${sourceDir}/../larpcity-neo-build/msvc-release",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_CXX_COMPILER": "cl" } }
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_CXX_COMPILER": "cl",
+                          "LARP_CPP_GPU": "ON", "LARP_RUST_GPU": "OFF", "NEO_RELEASE": "OFF" } }
   ],
   "buildPresets": [
     { "name": "msvc-debug", "configurePreset": "msvc-debug" },
     { "name": "msvc-release", "configurePreset": "msvc-release" }
   ],
   "testPresets": [
-    { "name": "msvc-debug", "configurePreset": "msvc-debug", "output": { "outputOnFailure": true } }
+    { "name": "msvc-debug", "configurePreset": "msvc-debug", "output": { "outputOnFailure": true } },
+    { "name": "msvc-release", "configurePreset": "msvc-release", "output": { "outputOnFailure": true } }
   ]
 }

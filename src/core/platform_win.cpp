@@ -115,6 +115,17 @@ Result<void> protect(void* at, usize size, Prot prot, Prot* old) noexcept {
   return {};
 }
 
+Result<void> patch_code(void* at, usize len, FunctionRef<void()> write, std::optional<Prot> after) noexcept {
+  if (len == 0) return {};
+  DWORD was = 0;
+  if (VirtualProtect(at, len, PAGE_EXECUTE_READWRITE, &was) == 0) return std::unexpected(last_error());
+  write();
+  DWORD ignored = 0;
+  VirtualProtect(at, len, after ? win_prot(*after) : was, &ignored);
+  FlushInstructionCache(GetCurrentProcess(), at, len);
+  return {};
+}
+
 void decommit(void* at, usize size) noexcept {
 #pragma warning(suppress : 6250)  // decommit without release is intended
   VirtualFree(at, size, MEM_DECOMMIT);

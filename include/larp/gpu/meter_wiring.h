@@ -5,9 +5,8 @@
 // fill_meter_calls() sets MeterCalls load, take, side, tracy_on, plot, overlay_second and video_memory_groups (the
 // meter's other entries stay the real ones). Every Gauge is its C++ counter: load reads it, take swaps it to 0;
 // CardStats0..9 are shadow::card_stats()'s array, taken whole at CardStats0 (the meter takes them in order on one
-// thread) as the Rust takes it. The sides call each module's line; RecordPriorityLine (release patch 0207) and
-// PipelineGameplayFrames/PipelineNonGameplayWindow (0208, async pipelines) stay no-ops until list.rs's and
-// pipeline.rs's parts of those patches are ported. tracy_on is the build's LARP_TRACY and plot LARP_PLOT.
+// thread) as the Rust takes it. RecordPriorityLine advances the opt-in recording trial. The two pipeline
+// sides pass gameplay frames and menu windows to the pipeline maker. tracy_on is the build's LARP_TRACY and plot LARP_PLOT.
 //
 // fill_lookup_say() sets shadow::LookupHooks::say: the memory lines at info, the taken-buffer warning at warn, as the
 // Rust says them (shadow.rs: tracing::info!/warn!).

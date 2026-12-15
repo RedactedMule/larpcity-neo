@@ -38,10 +38,11 @@ std::vector<u8> translate(Words words, Options options, bool mesh = false, u32 t
   native.vgprs = 8;
   std::vector<em::container::SigElement> inputs, outputs;
   if (mesh) {
-    native.io = sh::MeshIo{.threads = threads, .max_vertices = 128, .max_primitives = 128, .topology = 2};
+    native.io = sh::MeshIo{.outputs = {}, .threads = threads, .max_vertices = 128,
+                           .max_primitives = 128, .topology = 2};
     outputs.push_back({"SV_Position", 0, 3, 9, 0, 0, 0, 4});
   } else {
-    native.io = sh::PsIo{.input_addr = 0x300};
+    native.io = sh::PsIo{.inputs = {}, .input_addr = 0x300, .patches = {}};
     inputs.push_back({"SV_Position", 0, 3, 9, 4, 0, 0, 4});
     outputs.push_back({"SV_Target", 0, 16, 9, 0, 0, 0, 1});
     words.insert(words.end(), {0xf800'1801, 2});  // exp mrt0, v2
@@ -135,8 +136,8 @@ TEST(translation_table_bounds) {
 
 TEST(translation_minmax) {
   struct Restore {
-    bool nvidia = em::host_nvidia();
-    ~Restore() { em::set_host_nvidia(nvidia); }
+    em::HostVendor vendor = em::host_vendor();
+    ~Restore() { em::set_host_vendor(vendor); }
   } restore;
   const auto digest = [] {
     return em::by_hash::detail::rules_digest(nullptr, {}, 0, false, em::by_hash::scoped_digests(), nullptr, &kFast);
@@ -247,6 +248,23 @@ TEST(translation_compact_half) {
         REQUIRE(narrow(top | 0x7f800001u | (i << 13), rtz) == (sign | 0x7e00u | i));
     }
   }
+  // Count emitted operations before the optimizer. No separate exponent
+  // shift or add is needed, and only truncation has a separate infinity test.
+  for (bool rtz : {false, true}) {
+    unsigned shifts = 0, adds = 0, selects = 0;
+    (void)em::lower::compact_half_bits(0u, rtz, [](u32 x) { return x; },
+        [&](Bin op, u32, u32) {
+          shifts += op == Bin::Shl;
+          adds += op == Bin::Add;
+          return 0u;
+        }, [&](u32, u32, u32, u32) {
+          ++selects;
+          return 0u;
+        });
+    CHECK(shifts <= (rtz ? 0u : 1u));
+    CHECK(adds <= (rtz ? 0u : 2u));
+    CHECK(selects <= (rtz ? 6u : 5u));
+  }
   for (const Words& program : {Words{0x6404'0300}, Words{0xbfa4'000c, 0x6404'0300}}) {
     const auto standard = translate(program, {});
     const auto compact = translate(program, kCompact);
@@ -256,8 +274,8 @@ TEST(translation_compact_half) {
 
 TEST(translation_convert_half) {
   struct Restore {
-    bool nvidia = em::host_nvidia();
-    ~Restore() { em::set_host_nvidia(nvidia); }
+    em::HostVendor vendor = em::host_vendor();
+    ~Restore() { em::set_host_vendor(vendor); }
   } restore;
   for (const Words& op : {Words{0x6404'0300}, Words{0xcc0e'4002, 0x1c02'0300}}) {
     for (const bool zero : {false, true}) {

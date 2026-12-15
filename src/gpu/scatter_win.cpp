@@ -140,4 +140,18 @@ bool scatter_heap(ID3D12Device* device, Small& list, std::span<const CopyRef> co
   bytes = total;
   return true;
 }
+
+void scatter_tail(Small& list, std::span<const CopyRef> tail) {
+  // A buffer promoted to UAV needs an explicit transition for the native
+  // copies. It decays to COMMON at the end of ExecuteCommandLists.
+  auto* cmd = list.list.get();
+  D3D12_RESOURCE_BARRIER transition{};
+  transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  transition.Transition.pResource = tail.front().to;
+  transition.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+  transition.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  transition.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+  cmd->ResourceBarrier(1, &transition);
+  for (const auto& x : tail) cmd->CopyBufferRegion(x.to, x.at, x.from, x.offset, x.len);
+}
 }  // namespace larp::gpu::host

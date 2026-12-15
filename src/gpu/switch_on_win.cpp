@@ -73,6 +73,7 @@
 #include "larp/gpu/list.h"
 #include "larp/gpu/memory.h"
 #include "larp/gpu/meter_wiring.h"
+#include "larp/gpu/mesh_pair.h"
 #include "larp/gpu/mips.h"
 #include "larp/gpu/mvfg.h"
 #include "larp/gpu/neo_blobs.h"
@@ -112,6 +113,7 @@
 #include "larp/gpu/made.h"
 #include "larp/hle/gpu_hooks.h"
 #include "larp/shader/emit/emit.h"
+#include "larp/shader/emit/mesh_link.h"
 #include "larp/shader/emit/rect.h"
 #include "larp/shader/emit/shader.h"
 #include "larp/shader/emit/sites.h"
@@ -199,13 +201,50 @@ mips::Destination destination_of(hle::MipDestination into) {
 
 }  // namespace
 
+std::optional<mesh_pair::Fitted> mesh_pair::fit(Bytes mesh, Bytes pixel, bool quad,
+                                                  const HostShader& ms, const HostShader& ps) {
+  if (ms.stage != shader::HwStage::Ms || ps.stage != shader::HwStage::Ps || mesh.empty() || pixel.empty())
+    return std::nullopt;
+  // Omit only whole fields whose matching pixel declaration has no reads.
+  // Never pack columns or change group size for this compatibility path.
+  auto pair = em::link_mesh(mesh, pixel, false, quad);
+  if (!pair || !pair->removed) return std::nullopt;
+  const auto bytes = em::declared_mesh_bytes(pair->mesh.dxil);
+  if (!bytes || *bytes > em::container::kMeshOutputLimit) return std::nullopt;
+  Fitted out{std::exchange(pair->mesh.dxil, std::vector<u8>{}), std::exchange(pair->pixel.dxil, std::vector<u8>{}),
+             pair->removed};
+  // Compare every binding exactly as the host sees it, including dynamic
+  // table views, static samplers, user data and the variant's quad word.
+  const auto same = [](const HostShader& original, const em::HostShader& candidate) {
+    HostShader live = original;
+    live.dxil.clear();
+    return live == as_kept(candidate);
+  };
+  if (!same(ms, pair->mesh) || !same(ps, pair->pixel)) return std::nullopt;
+  return out;
+}
+
 bool cpp_gpu_selected() noexcept {
   const char* v = std::getenv("LARP_GPU");  // NOLINT(concurrency-mt-unsafe): read before any thread of the layer
   return v != nullptr && std::string_view(v) == "cpp";
 }
 
 std::array<u8, 32> switch_on_detail::build_digest() {
-  static const std::array<u8, 32> id = [] {
+  // Probing the view heap may create the first device. Resolve the adapter
+  // before selecting a digest slot, including on the very first request.
+  static std::once_flag probed;
+  std::call_once(probed, descriptor::host::probe_view_limit);
+  const auto vendor = em::host_vendor();
+  const auto options = em::translation_options();
+  struct Target {
+    em::HostVendor vendor;
+    u32 wave, heap, title;
+    bool wave32, supports_f16, rdna2_heap_fix;
+    bool operator==(const Target&) const = default;
+  };
+  const Target target{vendor, em::host_max_wave(), em::shader::view_heap_limit(), em::shader::view_title_limit(),
+                      em::host_uses_wave32(), options.supports_f16, options.rdna2_heap_fix};
+  const auto build = [&] {
     if (em::table_cbv_limit() != 0) {
       LARP_LOG(Info, "gpu", "LARP_ROOT_CBV: table constant views as root CBVs", log_arg("limit", em::table_cbv_limit()));
     }
@@ -213,19 +252,24 @@ std::array<u8, 32> switch_on_detail::build_digest() {
     if (limit != em::kDefaultLoopLimit) {
       LARP_LOG(Info, "gpu", "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner", log_arg("limit", limit));
     }
-    Blake3 hash;
-    // (The Rust adds its shader_cache.rs, the entries' encoding, as one more source; here the encoding's changes
-    // go with shader_cache::kVersion, which is in every key.)
-    for (const shader::Source& source : shader::sources()) {
-      hash.pod(u64{source.text.size()});
-      hash.update(source.text.data(), source.text.size());
-    }
+    // Source text is independent of the adapter. Reuse the prefix if the
+    // device supplies its capabilities after the first cache query.
+    static const Blake3 sources = [] {
+      Blake3 prefix;
+      for (const shader::Source& source : shader::sources()) {
+        prefix.pod(u64{source.text.size()});
+        prefix.update(source.text.data(), source.text.size());
+      }
+      return prefix;
+    }();
+    Blake3 hash = sources;
     hash.pod(limit);
-    descriptor::host::probe_view_limit();
-    hash.pod(em::shader::view_heap_limit());
-    hash.pod(em::shader::view_title_limit());
-    hash.pod(static_cast<u8>(em::host_uses_wave32()));
-    hash.pod(static_cast<u8>(em::host_nvidia()));
+    hash.pod(target.heap);
+    hash.pod(target.title);
+    hash.pod(static_cast<u8>(target.wave32));
+    hash.pod(static_cast<u8>(vendor));
+    em::hash_wave_profile(hash, vendor, target.wave);
+    em::hash_join_edges(hash, em::join_edges());
     for (const std::string_view name : shader::kSwitches) {
       hash.update(name.data(), name.size());
       hash.update("=", 1);
@@ -233,18 +277,36 @@ std::array<u8, 32> switch_on_detail::build_digest() {
       if (const char* value = std::getenv(std::string(name).c_str())) hash.update(value, std::strlen(value));
       hash.pod(u8{0});
     }
-    const auto options = em::translation_options();
+    if (options.sdk_layout) LARP_LOG(Info, "gpu", "shader containers use SDK layout");
+    if (const auto& q = em::no_live_quads(); q.all || !q.named.empty())
+      LARP_LOG(Info, "gpu", "LARP_NO_LIVE_QUADS: early pixel discard", log_arg("all", q.all),
+               log_arg("named", q.named.size()));
     if (options.compact_half) LARP_LOG(Info, "gpu", "LARP_COMPACT_HALF enabled");
     if (options.fast_minmax) LARP_LOG(Info, "gpu", "LARP_FAST_MINMAX enabled");
     if (options.mesh_counts) LARP_LOG(Info, "gpu", "LARP_MESH_COUNTS enabled");
+    if (em::host_amd())
+      LARP_LOG(Info, "gpu", "LARP_HEAP_FIRST_LANE: uniform pixel shader heap indices",
+               log_arg("on", options.heap_first_lane), log_arg("rdna2_compute_nonuniform", options.rdna2_heap_fix));
     if (options.native_f16) {
       LARP_LOG(Info, "gpu", "LARP_NATIVE_F16 requested", log_arg("supported", options.supports_f16));
       hash.pod(static_cast<u8>(options.supports_f16));
     }
+    em::hash_intel_forms(hash, em::intel_forms_for(vendor));
     hash.pod(em::shader_opt());
     return hash.finish256();
-  }();
-  return id;
+  };
+  // The normal single-device case shares one immutable digest. A later
+  // probe can change wave width or heap limits without changing PCI vendor.
+  // Keep at most one alternate target per thread, with no shared mutation.
+  struct Digest {
+    Target target;
+    std::array<u8, 32> id;
+  };
+  static const Digest first{target, build()};
+  if (first.target == target) return first.id;
+  static thread_local std::optional<Digest> alternate;
+  if (!alternate || !(alternate->target == target)) alternate = Digest{target, build()};
+  return alternate->id;
 }
 
 void fill_translator_hooks() {

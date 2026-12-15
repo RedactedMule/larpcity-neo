@@ -11,6 +11,16 @@ constexpr std::array<std::string_view, 4> kRustOnly = {"census", "lib-exports", 
 
 std::unexpected<std::string> fail(std::string text) { return std::unexpected<std::string>(std::move(text)); }
 
+// All supported commands share the same help text. Leave everything
+// following the argument separator to the title or inspect's file parser.
+bool asks_help(std::span<const std::string> args) noexcept {
+  for (const std::string& arg : args) {
+    if (arg == "--") return false;
+    if (arg == "--help" || arg == "-h") return true;
+  }
+  return false;
+}
+
 std::expected<u64, std::string> megabytes(std::string_view flag, std::string_view value) {
   if (const std::optional<u64> mb = parse_budget_mb(value)) return *mb;
   return fail("error: invalid value '" + std::string(value) + "' for '" + std::string(flag) +
@@ -94,6 +104,24 @@ std::expected<InspectArgs, std::string> inspect(std::span<const std::string> arg
 
 }  // namespace
 
+Level parse_log_level(std::string_view rest) noexcept {
+  while (!rest.empty()) {
+    const usize comma = rest.find(',');
+    std::string_view part = rest.substr(0, comma);
+    rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+    // cmd keeps the space before `&&` (`set LARP_LOG=debug && larp`): a
+    // level with spaces around it is still that level (upstream #5312).
+    while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) part.remove_prefix(1);
+    while (!part.empty() && (part.back() == ' ' || part.back() == '\t')) part.remove_suffix(1);
+    if (part == "error") return Level::Error;
+    if (part == "warn") return Level::Warn;
+    if (part == "info") return Level::Info;
+    if (part == "debug") return Level::Debug;
+    if (part == "trace") return Level::Trace;
+  }
+  return Level::Info;
+}
+
 std::optional<u64> parse_budget_mb(std::string_view value) noexcept {
   // As Rust's `u64::from_str`: digits, with one `+` allowed before them.
   if (value.starts_with('+')) value.remove_prefix(1);
@@ -124,7 +152,7 @@ std::string_view usage() noexcept {
          "            larp nv-profile [--mb <MB>] [--remove] [--exe <EXE>]...\n"
          "              --mb <MB>    Set the shader heap to 1024 or 2048 MiB (requires Administrator)\n"
          "              --remove     Remove the \"Larp (shader heap)\" profile (requires Administrator)\n"
-         "              --exe <EXE>  Extra executable names to include alongside larp.exe\n"
+         "              --exe <EXE>  Check a name or full path. --mb uses the file name only.\n"
          "  inspect   Summarise one PE image: headers, sections, imports, TLS, build id\n"
          "            larp inspect <FILE> [--imports] [--exports]\n"
          "              --imports  List every imported function\n"
@@ -164,13 +192,15 @@ std::expected<Cli, std::string> parse(std::span<const std::string> args) {
     cli.command = Command::Version;
     return cli;
   }
+  const bool help = asks_help(args.subspan(1));
   if (command == "config" || command == "zip-logs") {
+    if (help) return cli;
     if (args.size() > 1) return fail("error: unexpected argument '" + args[1] + "' found");
     cli.command = command == "config" ? Command::Config : Command::ZipLogs;
     return cli;
   }
   if (command == "nv-profile") {
-    if (args.size() > 1 && (args[1] == "--help" || args[1] == "-h")) return cli;
+    if (help) return cli;
     auto parsed = nv_profile(args.subspan(1));
     if (!parsed) return fail(std::move(parsed.error()));
     cli.command = Command::NvProfile;
@@ -178,10 +208,7 @@ std::expected<Cli, std::string> parse(std::span<const std::string> args) {
     return cli;
   }
   if (command == "inspect") {
-    // (`-h` or `--help` before a `--`: the help, which this build has as one text)
-    for (usize i = 1; i < args.size() && args[i] != "--"; ++i) {
-      if (args[i] == "--help" || args[i] == "-h") return cli;
-    }
+    if (help) return cli;
     auto parsed = inspect(args.subspan(1));
     if (!parsed) return fail(std::move(parsed.error()));
     cli.command = Command::Inspect;
@@ -196,6 +223,7 @@ std::expected<Cli, std::string> parse(std::span<const std::string> args) {
     }
   }
   if (command != "run") return fail("error: unrecognized subcommand '" + std::string(command) + "'");
+  if (help) return cli;
 
   cli.command = Command::Run;
   RunArgs& run = cli.run;
@@ -262,7 +290,9 @@ std::expected<Cli, std::string> parse(std::span<const std::string> args) {
       }
       continue;
     }
-    if (have_exe) return fail("error: unexpected argument '" + std::string(arg) + "' found");
+    // A single dash is a positional value. No short options remain here.
+    if (have_exe || (arg.size() > 1 && arg.starts_with('-')))
+      return fail("error: unexpected argument '" + std::string(arg) + "' found");
     run.exe = std::string(arg);
     have_exe = true;
   }

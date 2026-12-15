@@ -104,6 +104,9 @@ void persistent_tables(usize array, usize count, usize made, usize layout_at, us
 void written(u64 dst, u64 len);
 // Counts `by` of `n`.
 void add(N n, u64 by);
+inline void draw_add(u32 counter, u64 by) {
+  if (counter < kCounts) add(static_cast<N>(counter), by);
+}
 // Behind the report of the card's time (LARP_CARD_TIMES): the counts since the last report, per frame of `frames`.
 void report(f64 frames);
 

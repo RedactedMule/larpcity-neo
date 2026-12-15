@@ -123,10 +123,13 @@ struct ZipSizes {
 
 // The controls file larp reads, the first of its places that is a file:
 // `LARP_CONTROLS_INI` (`explicit_path`, trimmed), `<root>\controls.ini`,
-// `<root>\data\7952987A\controls.ini`, `<bin>\controls.ini`, then the working
-// folder's (`cwd`).
+// `<root>\data\7952987A\controls.ini`, `<bin>\controls.ini`, the working
+// folder's (`cwd`), then the folder of the title's `settings.ini`
+// (`settings_dir`: `<data>\7952987A` of the data folder larp uses), as the
+// game's loader tries them (upstream larp #3593).
 [[nodiscard]] std::optional<Path> controls_file(std::optional<std::wstring_view> explicit_path, const Path& root,
-                                                const Path& bin_dir, const Path* cwd);
+                                                const Path& bin_dir, const Path* cwd,
+                                                const Path* settings_dir = nullptr);
 
 // A data folder to take each title's `crashes.log` and `settings.ini` from,
 // with the folder name it gets in the zip.

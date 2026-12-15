@@ -10,10 +10,20 @@
 #include "larp/formats/texture.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
+#include <format>
 #include <limits>
+#include <mutex>
+#include <string_view>
+#include <thread>
 #include <utility>
+
+#include "larp/core/log.h"
+#include "larp/core/platform.h"
+#include "larp/core/switch.h"
 
 namespace larp::tex {
 
@@ -86,35 +96,69 @@ constexpr char kMicro[3][5][17] = {
     },
 };
 
-// For each axis, the address bit each coordinate bit lands on.
-// `kind` is below 3 and `element_log2` below 5 (the callers' tables).
-std::array<std::vector<u32>, 3> pattern(usize kind, u32 element_log2, u32 block_log2) {
-  std::array<std::vector<u32>, 3> axes;
+struct AxisPattern {
+  std::array<std::array<u8, 8>, 3> bits{};
+  std::array<u8, 3> len{};
+};
+
+// Each coordinate bit maps to one byte-address bit. The low element
+// bits and X/Y/Z bits must cover the whole block without overlap.
+consteval AxisPattern build_pattern(usize kind, u32 element_log2, u32 block_log2) {
+  if (kind >= 3 || element_log2 >= 5 || (block_log2 != 8 && block_log2 != 12 && block_log2 != 16))
+    throw "invalid swizzle pattern parameters";
+  AxisPattern p{};
+  std::array<u16, 3> assigned_idx_mask{};
   const char* micro = kMicro[kind][element_log2];
   for (u32 bit = 0; bit < 8; ++bit) {
     const char axis_name = micro[2 * bit];
-    if (axis_name != 'x' && axis_name != 'y' && axis_name != 'z') continue;
+    const char idx_char = micro[2 * bit + 1];
+    if (bit < element_log2) {
+      if (axis_name != '-' || idx_char != '-') throw "intra-element bit must be '--'";
+      continue;
+    }
+    if (axis_name != 'x' && axis_name != 'y' && axis_name != 'z') throw "missing coordinate bit in micro pattern";
+    if (idx_char < '0' || idx_char > '7') throw "invalid coordinate bit index";
     const usize axis = static_cast<usize>(axis_name - 'x');
-    const usize index = static_cast<usize>(micro[2 * bit + 1] - '0');
-    std::vector<u32>& to = axes[axis];
-    if (to.size() <= index) to.resize(index + 1, 0);
-    to[index] = bit;
+    const u8 index = static_cast<u8>(idx_char - '0');
+    if ((assigned_idx_mask[axis] & (u16{1} << index)) != 0) throw "duplicate axis coordinate bit index";
+    assigned_idx_mask[axis] |= static_cast<u16>(u16{1} << index);
+    p.bits[axis][index] = static_cast<u8>(bit);
+    if (index + 1 > p.len[axis]) p.len[axis] = static_cast<u8>(index + 1);
   }
-  static constexpr usize kOrder[3] = {1, 0, 2};
+  for (usize axis = 0; axis < 3; ++axis) {
+    if (assigned_idx_mask[axis] != (u16{1} << p.len[axis]) - 1)
+      throw "non-contiguous coordinate bit indices in micro pattern";
+  }
+  constexpr usize kOrder[3] = {1, 0, 2};
   const usize order_len = kind == 2 ? 3 : 2;
   usize k = 0;
-  for (u32 bit = 8; bit < block_log2; ++bit, ++k) axes[kOrder[k % order_len]].push_back(bit);
-  return axes;
+  for (u32 bit = 8; bit < block_log2; ++bit, ++k) {
+    const usize axis = kOrder[k % order_len];
+    if (p.len[axis] >= 8) throw "axis exceeds 8 coordinate bits";
+    p.bits[axis][p.len[axis]++] = static_cast<u8>(bit);
+  }
+
+  u32 used_mask = (u32{1} << element_log2) - 1;
+  for (usize axis = 0; axis < 3; ++axis) {
+    for (u8 i = 0; i < p.len[axis]; ++i) {
+      const u32 bit_mask = u32{1} << p.bits[axis][i];
+      if ((used_mask & bit_mask) != 0) throw "swizzle address bit reused";
+      used_mask |= bit_mask;
+    }
+  }
+  if (used_mask != (u32{1} << block_log2) - 1) throw "incomplete swizzle address";
+  return p;
 }
 
-// Byte offsets inside a block for coordinates 0..2^bits of one axis.
-std::vector<u32> spread(const std::vector<u32>& bits) {
-  const u32 count = u32{1} << bits.size();  // at most 8 + 8 bits
-  std::vector<u32> out(count);
-  for (u32 c = 0; c < count; ++c) {
-    u32 sum = 0;
-    for (usize i = 0; i < bits.size(); ++i) sum += ((c >> i) & 1) << bits[i];
-    out[c] = sum;
+// Doubling the coordinate range adds one new address bit. A block is
+// at most 64 KiB, so even its last byte fits a u16 offset.
+template <u8 Bits>
+consteval auto spread_axis(const std::array<u8, 8>& bits) {
+  std::array<u16, (usize{1} << Bits)> out{};
+  for (u8 i = 0; i < Bits; ++i) {
+    const u32 bit = u32{1} << bits[i];
+    const usize step = usize{1} << i;
+    for (usize c = 0; c < step; ++c) out[step + c] = static_cast<u16>(out[c] | bit);
   }
   return out;
 }
@@ -169,23 +213,270 @@ enum class StripKind : u8 {
   SingleRow,
 };
 
-// Precomputed per-axis byte offsets and macro-tile copy plan for one
-// (kind, element_log2, block_log2) combination.
+// Every span refers to immutable, exactly sized arrays in SwizzleData.
 struct SwizzleTable {
-  // Byte offsets inside a block for coordinates along X, Y, and Z.
-  std::array<std::vector<u32>, 3> axes;
-  // Contiguous X run length in bytes (4, 8, 16 or 32; the element size
-  // where the runs are not regular).
-  usize run_bytes = 0;
-  // Elements per contiguous X run.
-  usize run_elems = 0;
-  // Aligned X run byte offsets inside a macro-tile divided by `run_bytes`.
-  std::vector<u16> col_runs;
-  // Aligned X run byte offsets inside a macro-tile divided by 64 (Rows4x16,
-  // Rows2x32) or 32 (Rows2x16); empty for SingleRow.
-  std::vector<u16> col_strips;
-  StripKind strip = StripKind::SingleRow;
+  std::array<std::span<const u16>, 3> axes;
+  // Byte offsets of contiguous X runs, shared by single rows and strips.
+  std::span<const u16> col_bytes;
+  usize run_bytes;
+  u8 run_elems_log2;
+  u8 block_log2;
+  StripKind strip;
 };
+
+struct DetileBandsStats {
+  u64 banded_calls = 0;
+  u64 helper_tasks = 0;
+  u64 inline_calls = 0;
+  usize max_active_helpers = 0;
+};
+
+[[nodiscard]] bool detile_bands_enabled() noexcept;
+void reset_detile_bands_for_tests() noexcept;
+[[nodiscard]] DetileBandsStats detile_bands_stats() noexcept;
+[[nodiscard]] u32 claim_detile_helpers_for_tests(usize want) noexcept;
+void release_detile_helpers_for_tests(u32 mask) noexcept;
+[[nodiscard]] usize active_detile_helpers_for_tests() noexcept;
+[[nodiscard]] Result<void> detile_with_bands(const Layout& layout, std::span<const u8> tiled, u32 mip, u32 slice,
+                                             std::span<u8> linear, usize row_pitch, usize depth_pitch, usize max_bands);
+
+}  // namespace detail
+
+namespace {
+
+constexpr usize kMaxDetileHelpers = 3;
+constexpr u32 kAllDetileHelpersMask = (u32{1} << kMaxDetileHelpers) - 1u;
+constexpr usize kMaxDetileBands = 1 + kMaxDetileHelpers;
+constexpr usize kParallelMinBytes = usize{1} << 20;   // 1 MiB surface floor
+constexpr usize kMinBytesPerBand = usize{256} << 10;  // 256 KiB floor per band
+
+std::atomic<u8> g_detile_bands_switch{0};  // 0: unread, 1: off, 2: on
+std::mutex g_detile_bands_switch_mu;
+std::atomic<u64> g_banded_calls{0};
+std::atomic<u64> g_helper_tasks{0};
+std::atomic<u64> g_inline_calls{0};
+std::atomic<usize> g_max_active_helpers{0};
+thread_local usize t_max_bands_override = 0;
+
+bool same_ascii_case(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) return false;
+  const auto lower = [](char c) noexcept { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c; };
+  for (usize i = 0; i < a.size(); ++i) {
+    if (lower(a[i]) != lower(b[i])) return false;
+  }
+  return true;
+}
+
+void note_active_helpers(u32 free_after) noexcept {
+  const usize active = static_cast<usize>(std::popcount(kAllDetileHelpersMask & ~free_after));
+  usize prev = g_max_active_helpers.load(std::memory_order_relaxed);
+  while (active > prev && !g_max_active_helpers.compare_exchange_weak(prev, active, std::memory_order_relaxed,
+                                                                      std::memory_order_relaxed)) {
+  }
+}
+
+enum SlotState : u32 {
+  kSlotIdle = 0,
+  kSlotWork = 1,
+  kSlotStop = 2,
+};
+
+struct alignas(64) DetileWorkerSlot {
+  std::mutex init_mu;
+  std::atomic<bool> started{false};
+  std::thread worker;
+  std::atomic<u32> state{kSlotIdle};
+  const void* ctx = nullptr;
+  bool (*fn)(const void* ctx, usize band_idx) noexcept = nullptr;
+  usize band_idx = 0;
+  bool ok = false;
+};
+
+class DetilePool {
+ public:
+  DetilePool() noexcept = default;
+  DetilePool(const DetilePool&) = delete;
+  DetilePool& operator=(const DetilePool&) = delete;
+
+  ~DetilePool() {
+    for (DetileWorkerSlot& slot : slots_) {
+      std::lock_guard<std::mutex> lk(slot.init_mu);
+      if (!slot.started.load(std::memory_order_relaxed)) continue;
+      while (slot.state.load(std::memory_order_acquire) == kSlotWork) {
+        thread::wait_on(slot.state, kSlotWork, 50);
+      }
+      slot.state.store(kSlotStop, std::memory_order_release);
+      thread::wake_all(slot.state);
+      if (slot.worker.joinable()) slot.worker.join();
+      slot.started.store(false, std::memory_order_relaxed);
+    }
+  }
+
+  [[nodiscard]] u32 claim(usize want) noexcept {
+    if (want == 0) return 0;
+    u32 avail = free_mask_.load(std::memory_order_relaxed);
+    for (;;) {
+      u32 take = 0;
+      u32 rem = avail;
+      for (usize k = 0; k < want && rem != 0; ++k) {
+        const u32 bit = rem & (~rem + 1u);
+        take |= bit;
+        rem ^= bit;
+      }
+      if (take == 0) return 0;
+      const u32 next = avail & ~take;
+      if (free_mask_.compare_exchange_weak(avail, next, std::memory_order_acquire, std::memory_order_relaxed)) {
+        note_active_helpers(next);
+        return take;
+      }
+    }
+  }
+
+  void release(u32 mask) noexcept {
+    if (mask == 0) return;
+    free_mask_.fetch_or(mask & kAllDetileHelpersMask, std::memory_order_release);
+  }
+
+  [[nodiscard]] u32 free_mask() const noexcept { return free_mask_.load(std::memory_order_acquire); }
+
+  // Finish every potentially throwing thread creation before publishing a
+  // pointer to the caller's stack. An unavailable worker means an inline copy.
+  [[nodiscard]] u32 ready_helpers(usize want) noexcept {
+    const u32 mask = claim(want);
+    try {
+      for (u32 bits = mask; bits != 0; bits &= bits - 1) {
+        const usize i = static_cast<usize>(std::countr_zero(bits));
+        DetileWorkerSlot& slot = slots_[i];
+        if (slot.started.load(std::memory_order_acquire)) continue;
+        const std::lock_guard<std::mutex> lk(slot.init_mu);
+        slot.worker = std::thread([this, i]() noexcept { worker_loop(i); });
+        slot.started.store(true, std::memory_order_release);
+      }
+    } catch (...) {
+      release(mask);
+      return 0;
+    }
+    return mask;
+  }
+
+  void dispatch(usize slot_idx, const void* ctx, bool (*fn)(const void*, usize) noexcept, usize band_idx) noexcept {
+    DetileWorkerSlot& slot = slots_[slot_idx];
+    slot.ctx = ctx;
+    slot.fn = fn;
+    slot.band_idx = band_idx;
+    slot.ok = false;
+    slot.state.store(kSlotWork, std::memory_order_release);
+    thread::wake_one(slot.state);
+  }
+
+  [[nodiscard]] bool wait_all(u32 mask) noexcept {
+    bool all_ok = true;
+    for (u32 m = mask; m != 0; m &= (m - 1u)) {
+      const usize slot_idx = static_cast<usize>(std::countr_zero(m));
+      DetileWorkerSlot& slot = slots_[slot_idx];
+      while (slot.state.load(std::memory_order_acquire) == kSlotWork) {
+        thread::wait_on(slot.state, kSlotWork, 0xFFFF'FFFFu);
+      }
+      all_ok = all_ok && slot.ok;
+    }
+    return all_ok;
+  }
+
+ private:
+  void worker_loop(usize slot_idx) noexcept {
+    thread::set_name("larp detile");
+    DetileWorkerSlot& slot = slots_[slot_idx];
+    for (;;) {
+      u32 st = slot.state.load(std::memory_order_acquire);
+      while (st == kSlotIdle) {
+        thread::wait_on(slot.state, kSlotIdle, 0xFFFF'FFFFu);
+        st = slot.state.load(std::memory_order_acquire);
+      }
+      if (st == kSlotStop) return;
+      slot.ok = slot.fn(slot.ctx, slot.band_idx);
+      slot.ctx = nullptr;
+      slot.fn = nullptr;
+      slot.state.store(kSlotIdle, std::memory_order_release);
+      thread::wake_one(slot.state);
+    }
+  }
+
+  std::atomic<u32> free_mask_{kAllDetileHelpersMask};
+  std::array<DetileWorkerSlot, kMaxDetileHelpers> slots_{};
+};
+
+DetilePool& detile_pool() noexcept {
+  static DetilePool pool;
+  return pool;
+}
+
+usize host_detile_threads() noexcept {
+  static const usize n = std::max<usize>(std::thread::hardware_concurrency(), 1);
+  return n;
+}
+
+}  // namespace
+
+namespace detail {
+
+bool detile_bands_enabled() noexcept {
+  if (const u8 cached = g_detile_bands_switch.load(std::memory_order_acquire); cached != 0) {
+    return cached == 2;
+  }
+  std::lock_guard<std::mutex> lk(g_detile_bands_switch_mu);
+  if (const u8 cached = g_detile_bands_switch.load(std::memory_order_relaxed); cached != 0) {
+    return cached == 2;
+  }
+  const char* const raw = std::getenv("LARP_NEO_DETILE_BANDS");
+  bool on = false;
+  if (raw != nullptr) {
+    const std::string_view v = switches::detail::trimmed(raw);
+    on = (v == "1" || same_ascii_case(v, "on"));
+    if (!v.empty()) {
+      log_text(Level::Info, "larp_formats::texture",
+               std::format("neo: row-band parallel detile (LARP_NEO_DETILE_BANDS, off unless 1) on={}", on));
+    }
+  }
+  g_detile_bands_switch.store(on ? u8{2} : u8{1}, std::memory_order_release);
+  return on;
+}
+
+void reset_detile_bands_for_tests() noexcept {
+  std::lock_guard<std::mutex> lk(g_detile_bands_switch_mu);
+  g_detile_bands_switch.store(0, std::memory_order_release);
+  g_banded_calls.store(0, std::memory_order_relaxed);
+  g_helper_tasks.store(0, std::memory_order_relaxed);
+  g_inline_calls.store(0, std::memory_order_relaxed);
+  g_max_active_helpers.store(0, std::memory_order_relaxed);
+}
+
+DetileBandsStats detile_bands_stats() noexcept {
+  return DetileBandsStats{
+      .banded_calls = g_banded_calls.load(std::memory_order_relaxed),
+      .helper_tasks = g_helper_tasks.load(std::memory_order_relaxed),
+      .inline_calls = g_inline_calls.load(std::memory_order_relaxed),
+      .max_active_helpers = g_max_active_helpers.load(std::memory_order_relaxed),
+  };
+}
+
+u32 claim_detile_helpers_for_tests(usize want) noexcept { return detile_pool().claim(want); }
+
+void release_detile_helpers_for_tests(u32 mask) noexcept { detile_pool().release(mask); }
+
+usize active_detile_helpers_for_tests() noexcept {
+  return static_cast<usize>(std::popcount(kAllDetileHelpersMask & ~detile_pool().free_mask()));
+}
+
+Result<void> detile_with_bands(const Layout& layout, std::span<const u8> tiled, u32 mip, u32 slice,
+                               std::span<u8> linear, usize row_pitch, usize depth_pitch, usize max_bands) {
+  struct OverrideGuard {
+    usize prev;
+    explicit OverrideGuard(usize next) noexcept : prev(t_max_bands_override) { t_max_bands_override = next; }
+    ~OverrideGuard() { t_max_bands_override = prev; }
+  };
+  const OverrideGuard guard(std::max<usize>(max_bands, 1));
+  return layout.detile(tiled, mip, slice, linear, row_pitch, depth_pitch);
+}
 
 }  // namespace detail
 
@@ -194,90 +485,67 @@ namespace {
 using detail::StripKind;
 using detail::SwizzleTable;
 
-SwizzleTable build_table(usize kind, u32 element_log2, u32 block_log2) {
-  SwizzleTable t;
-  {
-    const std::array<std::vector<u32>, 3> bits = pattern(kind, element_log2, block_log2);
-    for (usize axis = 0; axis < 3; ++axis) t.axes[axis] = spread(bits[axis]);
-  }
-  const auto& axes = t.axes;
-  const usize elem_bytes = usize{1} << element_log2;
-  const usize bw = axes[0].size();
-  const usize bh = axes[1].size();
-  usize run_elems = 1;
-  while (run_elems * 2 <= bw && axes[0][run_elems] == run_elems * elem_bytes) run_elems *= 2;
-  usize run_bytes = run_elems * elem_bytes;
-  bool runs_valid = (run_bytes == 4 || run_bytes == 8 || run_bytes == 16 || run_bytes == 32) && bw % run_elems == 0;
-  if (runs_valid) {
-    for (usize c = 0; c < bw / run_elems && runs_valid; ++c) {
-      const u32 base = axes[0][c * run_elems];
-      if (base % run_bytes != 0) runs_valid = false;
-      for (usize k = 0; k < run_elems && runs_valid; ++k) {
-        if (axes[0][c * run_elems + k] != base + static_cast<u32>(k * elem_bytes)) runs_valid = false;
-      }
-    }
-    for (const u32 o : axes[1]) runs_valid = runs_valid && o % run_bytes == 0;
-    for (const u32 o : axes[2]) runs_valid = runs_valid && o % run_bytes == 0;
-  }
-  if (!runs_valid) {
-    run_elems = 1;
-    run_bytes = elem_bytes;
-  }
-  for (usize c = 0; c < bw / run_elems; ++c) {
-    t.col_runs.push_back(static_cast<u16>(axes[0][c * run_elems] / run_bytes));
-  }
-  const auto matches_strip = [&](usize rows, usize strip_bytes) {
-    if (!(runs_valid && run_bytes * rows == strip_bytes && bh >= rows && bh % rows == 0)) return false;
-    for (usize x = 0; x < bw; x += run_elems) {
-      if (axes[0][x] % strip_bytes != 0) return false;
-    }
-    for (usize y = 0; y < bh; y += rows) {
-      const u32 base = axes[1][y];
-      if (base % strip_bytes != 0) return false;
-      for (usize k = 1; k < rows; ++k) {
-        if (axes[1][y + k] != base + static_cast<u32>(k * run_bytes)) return false;
-      }
-    }
-    return true;
-  };
-  usize strip_div = 0;
-  if (run_bytes == 16 && matches_strip(4, 64)) {
-    t.strip = StripKind::Rows4x16;
-    strip_div = 64;
-  } else if (run_bytes == 32 && matches_strip(2, 64)) {
-    t.strip = StripKind::Rows2x32;
-    strip_div = 64;
-  } else if (run_bytes == 16 && matches_strip(2, 32)) {
-    t.strip = StripKind::Rows2x16;
-    strip_div = 32;
-  } else {
-    t.strip = StripKind::SingleRow;
-  }
-  if (strip_div != 0) {
-    for (usize c = 0; c < bw / run_elems; ++c) {
-      t.col_strips.push_back(static_cast<u16>(axes[0][c * run_elems] / strip_div));
-    }
-  }
-  t.run_bytes = run_bytes;
-  t.run_elems = run_elems;
-  return t;
-}
+// Give each mode its own constant expression and store only the used
+// offsets. Thin and thick blocks have very different axis lengths.
+template <usize Index>
+struct SwizzleData {
+  static constexpr u32 kElementLog2 = static_cast<u32>((Index / 3) % 5);
+  static constexpr u8 kBlockLog2 = static_cast<u8>(8 + 4 * (Index % 3));
+  static constexpr auto kPattern = build_pattern(Index / 15, kElementLog2, kBlockLog2);
+  static constexpr auto kX = spread_axis<kPattern.len[0]>(kPattern.bits[0]);
+  static constexpr auto kY = spread_axis<kPattern.len[1]>(kPattern.bits[1]);
+  static constexpr auto kZ = spread_axis<kPattern.len[2]>(kPattern.bits[2]);
+  static constexpr usize kElemBytes = usize{1} << kElementLog2;
+  static_assert(kX.size() * kY.size() * kZ.size() * kElemBytes == (usize{1} << kBlockLog2));
 
-// All 3 kinds x 5 element sizes x 3 block sizes (256 B, 4 KiB, 64 KiB),
-// built at first use. `block_log2` is 8, 12 or 16.
-const SwizzleTable* swizzle_table(usize kind, u32 element_log2, u32 block_log2) {
-  struct Tables {
-    SwizzleTable t[3][5][3];
-    Tables() {
-      for (usize k = 0; k < 3; ++k) {
-        for (u32 e = 0; e < 5; ++e) {
-          for (u32 b = 0; b < 3; ++b) t[k][e][b] = build_table(k, e, 8 + 4 * b);
+  static constexpr u8 kRunLog2 = [] {
+    u8 n = 0;
+    while (n < kPattern.len[0] && kPattern.bits[0][n] == kElementLog2 + n) ++n;
+    return n;
+  }();
+  static constexpr usize kRunBytes = kElemBytes << kRunLog2;
+  static_assert(kRunBytes == 4 || kRunBytes == 8 || kRunBytes == 16 || kRunBytes == 32);
+
+  static constexpr auto kColumns = [] {
+    std::array<u16, (kX.size() >> kRunLog2)> cols{};
+    for (usize i = 0; i < cols.size(); ++i) cols[i] = kX[i << kRunLog2];
+    return cols;
+  }();
+
+  static consteval StripKind strip() {
+    // A whole strip must fit at every depth in the same block.
+    const auto matches = [](usize rows, usize bytes) {
+      if (kRunBytes * rows != bytes || kY.size() % rows != 0) return false;
+      for (const u16 x : kColumns) {
+        if (x % bytes != 0) return false;
+      }
+      for (const u16 z : kZ) {
+        if (z % bytes != 0) return false;
+      }
+      for (usize y = 0; y < kY.size(); y += rows) {
+        if (kY[y] % bytes != 0) return false;
+        for (usize r = 1; r < rows; ++r) {
+          if (kY[y + r] != kY[y] + r * kRunBytes) return false;
         }
       }
-    }
-  };
-  static const Tables tables;
-  return &tables.t[kind][element_log2][(block_log2 - 8) / 4];
+      return true;
+    };
+    if (matches(4, 64)) return StripKind::Rows4x16;
+    if (matches(2, 64)) return StripKind::Rows2x32;
+    if (matches(2, 32)) return StripKind::Rows2x16;
+    return StripKind::SingleRow;
+  }
+
+  static constexpr SwizzleTable kTable{{kX, kY, kZ}, kColumns, kRunBytes, kRunLog2, kBlockLog2, strip()};
+};
+
+// Three kinds, five element sizes and three block sizes (256 B, 4 KiB, 64 KiB).
+constexpr auto kSwizzleTables = []<usize... I>(std::index_sequence<I...>) {
+  return std::array{SwizzleData<I>::kTable...};
+}(std::make_index_sequence<3 * 5 * 3>{});
+
+constexpr const SwizzleTable* swizzle_table(usize kind, u32 element_log2, u32 block_log2) noexcept {
+  return &kSwizzleTables[(kind * 5 + element_log2) * 3 + (block_log2 - 8) / 4];
 }
 
 // One contiguous copy. The Rust indexes slices here and panics when a
@@ -538,7 +806,7 @@ Result<Layout> Layout::make_tiled(const Desc& d, u32 block_log2) {
           const auto& axes = table->axes;
           // The Rust indexes the table here (a panic past its end).
           if (tx >= axes[0].size() || ty >= axes[1].size() || tz >= axes[2].size()) return fail_internal();
-          tail_offset = axes[0][tx] | axes[1][ty] | axes[2][tz];
+          tail_offset = u32{axes[0][tx]} | axes[1][ty] | axes[2][tz];
         } else {
           tail_offset = 0;
           for (u32 b = 0; b < 6; ++b) {
@@ -622,7 +890,7 @@ u64 Layout::row(const Mip& m, u32 y, u32 z) const noexcept {
   const u32 ty = y + (m.tail ? m.tail->y : 0);
   const u32 tz = z + (m.tail ? m.tail->z : 0);
   const u64 blocks = u64{ty >> bh_l2} * u64{m.pitch >> bw_l2};
-  return (blocks << shift) + u64{axes[1][ty & ((u32{1} << bh_l2) - 1)] | axes[2][tz]};
+  return (blocks << shift) + (u64{axes[1][ty & ((u32{1} << bh_l2) - 1)]} | axes[2][tz]);
 }
 
 // The part of an address that depends on the column.
@@ -700,20 +968,19 @@ std::optional<usize> copy_strips(bool detile, std::span<const u8> src, std::span
   constexpr usize kRows = STRIP / RUN;
   const Ends e = ends(detile, src, dst);
   if (!in_buffer(b.block_start, b.block_bytes, e.tiled_len)) return std::nullopt;
-  const usize mask = b.block_bytes / STRIP - 1;
   const usize n = col_strips.size();
   const usize strip_bytes = n * RUN;
   const usize end = tile_h & ~(kRows - 1);
-  const std::vector<u32>& rows = b.table->axes[1];
+  const auto rows = b.table->axes[1];
   usize ly = 0;
   for (; ly < end; ly += kRows) {
-    const usize line = (usize{rows[ly]} | b.z_off) / STRIP;
+    const usize line = b.block_start + (usize{rows[ly]} | b.z_off);
     const usize row0 = b.lin_base + ly * b.row_pitch;
     if (row0 > e.linear_len) return std::nullopt;
     const usize left = e.linear_len - row0;
     if ((kRows - 1) * b.row_pitch > left || strip_bytes > left - (kRows - 1) * b.row_pitch) return std::nullopt;
     for (usize i = 0; i < n; ++i) {
-      const usize at = b.block_start + ((line | usize{col_strips[i]}) & mask) * STRIP;
+      const usize at = line + col_strips[i];
       for (usize r = 0; r < kRows; ++r) {
         const usize lin = row0 + r * b.row_pitch + i * RUN;
         if (detile) {
@@ -730,14 +997,14 @@ std::optional<usize> copy_strips(bool detile, std::span<const u8> src, std::span
 // One row of a macro-tile in aligned chunks of N bytes.
 template <usize N>
 bool copy_row_runs(bool detile, std::span<const u8> src, std::span<u8> dst, const BlockCopy& b,
-                   std::span<const u16> col_runs, usize yz_run, usize lin_row, usize row_bytes) noexcept {
+                   std::span<const u16> col_runs, usize yz, usize lin_row, usize row_bytes) noexcept {
   const Ends e = ends(detile, src, dst);
   if (!in_buffer(b.block_start, b.block_bytes, e.tiled_len)) return false;
   if (!in_buffer(lin_row, row_bytes, e.linear_len)) return false;
-  const usize mask = b.block_bytes / N - 1;
+  const usize line = b.block_start + yz;
   const usize count = std::min(row_bytes / N, col_runs.size());
   for (usize i = 0; i < count; ++i) {
-    const usize at = b.block_start + ((yz_run | usize{col_runs[i]}) & mask) * N;
+    const usize at = line + col_runs[i];
     if (detile) {
       std::memcpy(e.linear_to + lin_row + i * N, e.tiled_from + at, N);
     } else {
@@ -748,46 +1015,34 @@ bool copy_row_runs(bool detile, std::span<const u8> src, std::span<u8> dst, cons
 }
 
 bool copy_block(bool detile, std::span<const u8> src, std::span<u8> dst, const BlockCopy& b, usize tile_w,
-                usize tile_h, u32 block_log2) noexcept {
+                usize tile_h) noexcept {
   const SwizzleTable& table = *b.table;
-  const usize full_cols = tile_w / table.run_elems;
-  const usize rem_start = full_cols * table.run_elems;
-  usize ly = 0;
+  const usize full_cols = tile_w >> table.run_elems_log2;
+  const usize rem_start = full_cols << table.run_elems_log2;
   if (full_cols > 0) {
-    const std::span<const u16> col_strips =
-        std::span<const u16>(table.col_strips).first(std::min(full_cols, table.col_strips.size()));
-    bool strip_ok = !col_strips.empty();
+    if (full_cols > table.col_bytes.size()) return false;
+    // The X, Y and Z address bits are disjoint, so adding the column
+    // offset cannot carry into another row or leave the checked block.
+    const auto columns = table.col_bytes.first(full_cols);
+    std::optional<usize> done;
     switch (table.strip) {
-      case StripKind::Rows4x16:
-      case StripKind::Rows2x32: strip_ok = strip_ok && b.z_off % 64 == 0; break;
-      case StripKind::Rows2x16: strip_ok = strip_ok && b.z_off % 32 == 0; break;
-      case StripKind::SingleRow: strip_ok = false; break;
+      case StripKind::Rows4x16: done = copy_strips<64, 16>(detile, src, dst, b, tile_h, columns); break;
+      case StripKind::Rows2x32: done = copy_strips<64, 32>(detile, src, dst, b, tile_h, columns); break;
+      case StripKind::Rows2x16: done = copy_strips<32, 16>(detile, src, dst, b, tile_h, columns); break;
+      case StripKind::SingleRow: done = 0; break;
     }
-    if (strip_ok && (block_log2 == 16 || block_log2 == 12 || block_log2 == 8)) {
-      std::optional<usize> done;
-      switch (table.strip) {
-        case StripKind::Rows4x16: done = copy_strips<64, 16>(detile, src, dst, b, tile_h, col_strips); break;
-        case StripKind::Rows2x32: done = copy_strips<64, 32>(detile, src, dst, b, tile_h, col_strips); break;
-        case StripKind::Rows2x16: done = copy_strips<32, 16>(detile, src, dst, b, tile_h, col_strips); break;
-        case StripKind::SingleRow: done = 0; break;
-      }
-      if (!done) return false;
-      ly = *done;
-    }
-    // Remaining rows (bottom edge or SingleRow patterns) in `run_bytes`
-    // chunks.
-    if (full_cols > table.col_runs.size()) return false;
-    const std::span<const u16> col_runs = std::span<const u16>(table.col_runs).first(full_cols);
+    if (!done) return false;
+    // Finish any bottom edge or single rows in fixed-size chunks.
     const usize row_bytes = full_cols * table.run_bytes;
-    for (; ly < tile_h; ++ly) {
+    for (usize ly = *done; ly < tile_h; ++ly) {
       const usize yz = usize{table.axes[1][ly]} | b.z_off;
       const usize lin_row = b.lin_base + ly * b.row_pitch;
       bool ok;
       switch (table.run_bytes) {
-        case 32: ok = copy_row_runs<32>(detile, src, dst, b, col_runs, yz >> 5, lin_row, row_bytes); break;
-        case 16: ok = copy_row_runs<16>(detile, src, dst, b, col_runs, yz >> 4, lin_row, row_bytes); break;
-        case 8: ok = copy_row_runs<8>(detile, src, dst, b, col_runs, yz >> 3, lin_row, row_bytes); break;
-        case 4: ok = copy_row_runs<4>(detile, src, dst, b, col_runs, yz >> 2, lin_row, row_bytes); break;
+        case 32: ok = copy_row_runs<32>(detile, src, dst, b, columns, yz, lin_row, row_bytes); break;
+        case 16: ok = copy_row_runs<16>(detile, src, dst, b, columns, yz, lin_row, row_bytes); break;
+        case 8: ok = copy_row_runs<8>(detile, src, dst, b, columns, yz, lin_row, row_bytes); break;
+        case 4: ok = copy_row_runs<4>(detile, src, dst, b, columns, yz, lin_row, row_bytes); break;
         // Every table a layout can select has runs of 4, 8, 16 or 32 bytes
         // (the Rust's unreachable!, checked by its tests and ours).
         default: ok = false; break;
@@ -860,7 +1115,12 @@ Result<void> Layout::walk(bool to_linear, std::span<const u8> src, std::span<u8>
 
   if (table_ == nullptr) return fail(TexError::Unsupported);
   const SwizzleTable& table = *table_;
-  const u32 block_log2 = static_cast<u32>(std::countr_zero(alignment));
+  // Block geometry is public. Check it before using direct byte offsets
+  // from the private table, even if the caller has edited the layout.
+  if (alignment != (u64{1} << table.block_log2) || n != (table.run_bytes >> table.run_elems_log2) ||
+      block[0] != table.axes[0].size() || block[1] != table.axes[1].size() || block[2] != table.axes[2].size())
+    return fail_internal();
+  const u32 block_log2 = table.block_log2;
   const usize block_bytes = static_cast<usize>(alignment);
   const u64 slab = u64{m.pitch} * u64{m.rows} * u64{block[2]} * u64{n};
   const auto base_of = [&](u32 s) {
@@ -931,38 +1191,114 @@ Result<void> Layout::walk(bool to_linear, std::span<const u8> src, std::span<u8>
 
   // One macro-tile at a time, so each block stays in the cache, bounds are
   // checked once per block, and adjacent rows sharing a 64-byte line are
-  // copied together.
+  // copied together. For large detiles (>= 1 MiB across >= 2 macro-tile rows)
+  // when LARP_NEO_DETILE_BANDS=1 (or explicit detile_with_bands), split the
+  // (z, tile_row) units into up to four disjoint linear destination bands.
   const usize bw = block[0];
   const usize bh = block[1];
   const usize blocks_per_row = m.pitch >> block_log2_[0];
   const usize tile_rows = (usize{m.height} + bh - 1) / bh;
   const usize tile_cols = (usize{m.width} + bw - 1) / bw;
-  for (u32 z = 0; z < depth; ++z) {
-    const Split s = split(first + z);
-    const usize base = base_of(s.slice);
-    if (s.z >= table.axes[2].size()) return fail_internal();
-    const usize z_off = table.axes[2][s.z];
-    const usize linear_z = usize{z} * depth_pitch;
-    for (usize by = 0; by < tile_rows; ++by) {
+  const usize units = usize{depth} * tile_rows;
+
+  const auto copy_units = [&](usize u0, usize u1, usize band_start, std::span<u8> band_dst) noexcept -> bool {
+    for (usize u = u0; u < u1; ++u) {
+      const u32 z = static_cast<u32>(u / tile_rows);
+      const usize by = u % tile_rows;
+      const Split s = split(first + z);
+      const usize base = base_of(s.slice);
+      if (s.z >= table.axes[2].size()) return false;
+      const usize z_off = table.axes[2][s.z];
+      const usize linear_z = usize{z} * depth_pitch;
       const usize y0 = by * bh;
       const usize tile_h = std::min(usize{m.height} - y0, bh);
       const usize tile_row_base = base + ((by * blocks_per_row) << block_log2);
+      const usize row_base = (linear_z + y0 * row_pitch) - band_start;
       for (usize bx = 0; bx < tile_cols; ++bx) {
         const usize x0 = bx * bw;
         const usize tile_w = std::min(usize{m.width} - x0, bw);
         const BlockCopy blk{
             .block_start = tile_row_base + (bx << block_log2),
             .block_bytes = block_bytes,
-            .lin_base = linear_z + y0 * row_pitch + x0 * n,
+            .lin_base = row_base + x0 * n,
             .row_pitch = row_pitch,
             .elem_bytes = n,
             .z_off = z_off,
             .table = &table,
         };
-        if (!copy_block(to_linear, src, dst, blk, tile_w, tile_h, block_log2)) return fail_internal();
+        if (!copy_block(to_linear, src, band_dst, blk, tile_w, tile_h)) return false;
       }
     }
+    return true;
+  };
+
+  // Padding is not work. Skip the switch, TLS and pool for small transfers and all tiling.
+  const usize payload = bytes * m.height * depth;  // bounded by the checked destination extent
+  if (to_linear && payload >= kParallelMinBytes && units >= 2) {
+    const bool explicit_bands = t_max_bands_override != 0;
+    const usize requested_bands = explicit_bands ? t_max_bands_override
+                                                 : (detail::detile_bands_enabled() ? kMaxDetileBands : usize{1});
+    const usize cap = explicit_bands ? std::min<usize>({requested_bands, kMaxDetileBands, units})
+                                     : std::min<usize>({requested_bands, kMaxDetileBands, host_detile_threads(),
+                                                        payload / kMinBytesPerBand, units});
+    if (cap >= 2) {
+      DetilePool& pool = detile_pool();
+      const u32 mask = pool.ready_helpers(cap - 1);
+      if (mask != 0) {
+        const usize helper_count = static_cast<usize>(std::popcount(mask));
+        const usize bands = 1 + helper_count;
+        g_banded_calls.fetch_add(1, std::memory_order_relaxed);
+        g_helper_tasks.fetch_add(helper_count, std::memory_order_relaxed);
+
+        const auto unit_start = [&](usize u) noexcept -> usize {
+          return (u / tile_rows) * depth_pitch + (u % tile_rows) * bh * row_pitch;
+        };
+
+        struct BandJob {
+          decltype(copy_units)& copy_fn;
+          decltype(unit_start)& start_fn;
+          std::span<u8> full_dst;
+          usize total_need;
+          usize total_units;
+          usize total_bands;
+
+          bool run(usize b) const noexcept {
+            const usize u0 = (b * total_units) / total_bands;
+            const usize u1 = ((b + 1) * total_units) / total_bands;
+            const usize b_start = (u0 == 0) ? usize{0} : start_fn(u0);
+            const usize b_end = (u1 == total_units) ? total_need : start_fn(u1);
+            return copy_fn(u0, u1, b_start, full_dst.subspan(b_start, b_end - b_start));
+          }
+        };
+
+        const BandJob job{
+            .copy_fn = copy_units,
+            .start_fn = unit_start,
+            .full_dst = dst.first(*need),
+            .total_need = *need,
+            .total_units = units,
+            .total_bands = bands,
+        };
+        const auto tramp = [](const void* raw_ctx, usize band_idx) noexcept -> bool {
+          return static_cast<const BandJob*>(raw_ctx)->run(band_idx);
+        };
+
+        usize next_band = 1;
+        for (u32 bits = mask; bits != 0; bits &= (bits - 1u)) {
+          const usize slot_idx = static_cast<usize>(std::countr_zero(bits));
+          pool.dispatch(slot_idx, &job, tramp, next_band++);
+        }
+        const bool band0_ok = job.run(0);
+        const bool helpers_ok = pool.wait_all(mask);
+        pool.release(mask);
+        if (!band0_ok || !helpers_ok) return fail_internal();
+        return {};
+      }
+    }
+    // No shared counter updates when the option is disabled.
+    if (requested_bands > 1) g_inline_calls.fetch_add(1, std::memory_order_relaxed);
   }
+  if (!copy_units(0, units, 0, dst)) return fail_internal();
   return {};
 }
 

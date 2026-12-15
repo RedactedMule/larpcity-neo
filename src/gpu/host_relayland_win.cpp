@@ -85,11 +85,19 @@ RelayLandCalls real_relay_land_calls() noexcept {
 
 void fill_relay_hooks() noexcept {
   LandCalls land = land_calls();
-  land.relay_land = [](std::vector<Late> items, std::optional<RelayFetchList>& fetch) {
-    if (Host* h = host()) relay_land(*h, std::move(items), fetch);
+  land.relay_land = [](std::vector<Late> items, std::optional<RelayFetchList>& fetch, bool fence_removed) {
+    if (Host* h = host()) {
+      relay_land(*h, std::move(items), fetch, fence_removed);
+    } else if (fence_removed) {
+      host::fail("host GPU device removed at the relay fence");
+    }
   };
   set_land_calls(land);
   mips::MipsHooks m = mips::mips_hooks();
+  m.host_can_premake = [] {
+    const Host* const h = host();
+    return h != nullptr && h->device != nullptr;
+  };
   m.host_read_now = [](ID3D12Resource* texture, std::span<const std::pair<u32, texevents::PlacedFootprint>> parts,
                        u64 total, std::vector<u8>* out) -> bool {
     Host* h = host();

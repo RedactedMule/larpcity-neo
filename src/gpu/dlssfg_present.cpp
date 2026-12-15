@@ -117,6 +117,8 @@ struct Ref {
 // What a list of present's names until it has run: the Rust's tuple (pictures, copies, feature, hudless), let go
 // in that order (members go in reverse).
 struct Named {
+  // The independent FG fence can outlive the title's host submission.
+  std::shared_ptr<void> sources;
   Ref hudless;
   std::shared_ptr<Feature> feature;
   std::shared_ptr<InputCopies> copies;
@@ -155,11 +157,12 @@ bool present(void* swap_chain, const resource::HostTexture& shown, std::span<con
   // frame is generated: a copy of an earlier frame's composite is never taken for a later one's.
   Ref hudless_taken(calls().hudless_presented ? calls().hudless_presented(shown.texture) : nullptr);
   const std::pair<Generator, u32> target = wanted();
-  if (target.second == 0 && generated_each() == 0) {
+  if (target.second == 0 && generated_each() == 0 && !st.draining.load(std::memory_order_acquire)) {
     // Off, and nothing of ours is left.
     return false;
   }
   std::unique_lock<std::mutex> presenting(st.lock);
+  if (!detail::release_if_ready(presenting)) return false;
   const u32 each = switch_to(st.presenting, swap_chain, window, format, target.first, target.second);
   if (each == 0) return false;
   const Generator generator = target.first;
@@ -175,6 +178,7 @@ bool present(void* swap_chain, const resource::HostTexture& shown, std::span<con
   p.land();
   // What still waits is shown in the window as it was when it was made.
   p.catch_up();
+  if (st.draining.load(kRelaxed)) return false;
   p.window_size = window;
   p.window_format = format;
   st.title_frames.fetch_add(1, kRelaxed);
@@ -199,7 +203,11 @@ bool present(void* swap_chain, const resource::HostTexture& shown, std::span<con
     return false;
   };
   if (plain) return aside(p, st.stepped_aside);
-  if (!submitted) return aside(p, st.no_inputs);
+  // NGX receives both active rectangles unchanged. If either is invalid,
+  // show the original frame and restart interpolation on the next good one.
+  if (!submitted || (generator == Generator::Dlss && !submitted->valid_sampling_inputs())) {
+    return aside(p, st.no_inputs);
+  }
   Inputs inputs = std::move(*submitted);
   std::optional<View> viewed;
   if (inputs.camera) viewed = View::of(*inputs.camera, inputs.view_inputs());
@@ -250,6 +258,8 @@ bool present(void* swap_chain, const resource::HostTexture& shown, std::span<con
   const f32 frame_ms = secs_f32(p.step) * 1000.0f;
   // The colour without the interface is only wanted where the interface is no plane of the present (hudless).
   Ref hudless = over.empty() ? std::move(hudless_taken) : Ref();
+  auto captures = std::make_shared<Named>();
+  if (calls().hold_sources) captures->sources = calls().hold_sources(shown.texture, planes);
   const bool ran = p.run(kCardKept.data(), [&](ID3D12GraphicsCommandList* list, cardzones::OwnerLanded& zones) {
     if (!feature) {
       std::optional<Feature> f = make_feature(list, want);
@@ -369,14 +379,16 @@ bool present(void* swap_chain, const resource::HostTexture& shown, std::span<con
     one_barrier(list, pictures->kept, kNonPixel, kPictureRest);
   });
   // What the list names, until it has run.
-  {
-    auto named = std::make_shared<Named>();
-    named->pictures = pictures;
-    named->copies = inputs.copies;
-    named->feature = feature;
-    named->hudless = Ref(hudless);
-    p.retire(std::move(named));
+  captures->pictures = pictures;
+  captures->copies = inputs.copies;
+  captures->feature = feature;
+  if (!ran && st.draining.load(kRelaxed)) {
+    captures->hudless = std::move(hudless);
+    p.retained = std::move(captures);
+    return aside(p, failed);
   }
+  captures->hudless = Ref(hudless);
+  p.retire(std::move(captures));
   if (made) {
     if (*made) {
       if (std::shared_ptr<Feature> old = std::exchange(p.feature, std::move(*made))) p.retire(std::move(old));
@@ -409,7 +421,7 @@ bool present(void* swap_chain, const resource::HostTexture& shown, std::span<con
     p.anew = true;
     p.earlier.reset();
     p.show(Shown{true, 0});
-    return true;
+    return !st.draining.load(kRelaxed);
   }
   p.failures = 0;
   p.anew = false;
@@ -419,6 +431,7 @@ bool present(void* swap_chain, const resource::HostTexture& shown, std::span<con
   if (calls().frames_generated) calls().frames_generated();
   // The first generated frame now; the others and the title's own at even steps of its frame time.
   p.show(Shown{false, 0});
+  if (st.draining.load(kRelaxed)) return aside(p, failed);
   // The steps start when the card has made that picture (pacer).
   if (pace_from_made()) {
     p.anchor = std::make_pair(p.sent, at);

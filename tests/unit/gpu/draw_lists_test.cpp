@@ -245,3 +245,235 @@ TEST(draw_lists_stand_builds_whole_from_a_list_short_of_records) {
   CK(dr::stand_by(f, s, reads, built));
   CK(f.told == "2/2/2/3/3" && f.said == " e0r e2 put3" && built.words.size() == 3);
 }
+
+namespace {
+
+struct Captured : Fake {
+  using Saved = std::array<u64, 4>;
+  u32 captures = 0, probes = 0, resolves = 0, owed = 0, stamp = 0;
+  u64 value = 0, held = 0;
+
+  u64 writes(u32) { return stamp; }
+  Saved record(u64 h) {
+    ++captures;
+    return Fake::record(h);
+  }
+  std::optional<u32> bytes_word_of(const Saved& saved) {
+    ++probes;
+    // The title replaces the first descriptor after it was captured.
+    if (probes == 1) records[0] = Saved{91, 92, 93, 94};
+    if (saved[0] == 7) return 0x8000'0040u;
+    return std::nullopt;
+  }
+  std::optional<dr::Entry> list_entry_with_record(std::optional<u32> title, u64,
+                                                 const std::optional<Saved>& saved, dr::ViewKind, bool,
+                                                 std::optional<std::pair<dr::Own, u32>>) {
+    ++resolves;
+    CK(title.has_value() == saved.has_value());
+    value = saved ? (*saved)[0] : 0;
+    return dr::Entry{static_cast<u32>(value), true, dr::Lasts::Counts, dr::Own::None};
+  }
+  std::optional<dr::Lasts> read_entry_with_record(std::optional<u32>, u32 word, u64,
+                                                 dr::ViewKind, const Saved& saved) {
+    ++owed;
+    held = saved[0];
+    CK(word == held);
+    return dr::Lasts::Counts;
+  }
+};
+
+}  // namespace
+
+TEST(draw_lists_use_one_record_until_the_table_changes) {
+  Captured f;
+  f.records[0] = {41, 42, 43, 44};
+  f.records[2] = {7, 8, 9, 10};
+  dr::Built built;
+  dr::StandAt s;
+  s.described = dr::Described{dr::Described::Kind::Persistent, 9};
+  s.in_heap = 3;
+  const std::array<std::optional<shader::ResourceType>, 1> named{shader::ResourceType::Srv};
+  const std::array<u64, 1> bits{1};
+  const dr::Reads reads{named, bits, {}};
+  REQUIRE(dr::stand_by(f, s, reads, built));
+  REQUIRE(built.records.size() == 2 && built.records[0] && built.words.size() == 3);
+  CK(f.captures == 2 && f.probes == 2 && f.resolves == 1 && f.value == 41 && f.records[0][0] == 91);
+  CK((*built.records[0])[3] == 44 && built.words[0] == 41 && built.words[2] == 0x8000'0040u);
+  REQUIRE(dr::stand_by(f, s, reads, built));
+  CK(f.owed == 1 && f.held == 41 && f.captures == 2 && built.owed == 0);
+  ++s.now.moved;
+  REQUIRE(dr::stand_by(f, s, reads, built));
+  CK(f.resolves == 2 && f.value == 41 && f.captures == 2 && f.probes == 2 && built.words[0] == 41);
+  ++f.stamp;
+  REQUIRE(dr::stand_by(f, s, reads, built));
+  CK(f.resolves == 3 && f.value == 91 && f.captures == 4 && f.probes == 4 && built.words[0] == 91);
+  // The last entry is now outside the heap. No snapshot or bytes probe for it.
+  ++f.stamp;
+  s.in_heap = 1;
+  REQUIRE(dr::stand_by(f, s, reads, built));
+  CK(f.captures == 5 && f.probes == 5 && !built.records[1] && built.words[2] == 0);
+}
+
+TEST(draw_lists_decode_the_captured_slot_after_replacement) {
+  namespace ds = larp::gpu::descriptor;
+  const auto cbv = ds::constant_words(0x1234'5000, 256);
+  REQUIRE(cbv.has_value());
+  alignas(32) std::array<u32, 8> slot{ds::kViewTag, (*cbv)[0], (*cbv)[1]};
+  const u64 handle = reinterpret_cast<u64>(slot.data());
+  const auto key = ds::capture_slot(handle);
+  {
+    const ds::Writing writing(handle);
+    slot = {ds::kViewTag, 29, 17, 1, 2, 3, 4, 5};
+  }
+  const auto saved = ds::record_words(key);
+  CK(!ds::staged_record_from(saved));
+  const auto view = ds::view_from(saved);
+  REQUIRE(view && std::holds_alternative<ds::Constant>(*view));
+  const auto& c = std::get<ds::Constant>(*view);
+  CK(c.address == 0x1234'5000 && c.size == 256);
+  const auto next = ds::staged_record(handle);
+  REQUIRE(next);
+  CK(next->i == 29 && next->generation == 17 && next->carried == std::array<u32, 5>{1, 2, 3, 4, 5});
+  slot[0] = 0;
+  CK(!ds::staged_record_from(slot) && !ds::view_from(slot));
+}
+
+namespace {
+
+// Mirror the production snapshot overloads while leaving Fake on the legacy path.
+// Overwriting the backing slot just after capture makes a second lookup visible
+// without relying on thread scheduling.
+struct SnapshotFake : Fake {
+  using Record = std::array<u64, 4>;
+  std::vector<u64> captured;
+  std::vector<Record> probes;
+  std::vector<std::optional<Record>> resolved;
+  bool overwrite = false;
+  bool refuse = false;
+
+  Record record(u64 h) {
+    captured.push_back(h);
+    const Record r = Fake::record(h);
+    if (overwrite) records[h / 32] = {};
+    return r;
+  }
+  std::optional<u32> bytes_word_of(const Record& r) {
+    probes.push_back(r);
+    if (r[0] == 1) return 0x8000'0000u | static_cast<u32>(r[3]);
+    return std::nullopt;
+  }
+  std::optional<dr::Entry> list_entry_with_record(std::optional<u32> title, u64 h,
+                                                  const std::optional<Record>& r, dr::ViewKind kind, bool read,
+                                                  std::optional<std::pair<dr::Own, u32>> kept) {
+    resolved.push_back(r);
+    CK(!kept);
+    CK(title.has_value() == r.has_value());
+    if (title) CK(*title == 10 + h / 32);
+    CK(kind == (h == 0 ? dr::ViewKind::Srv : dr::ViewKind::Uav));
+    CK(read == (h == 0));
+    if (refuse) return std::nullopt;
+    return dr::Entry{r ? static_cast<u32>((*r)[3]) : 0x3ffu, false, dr::Lasts::List, dr::Own::None};
+  }
+};
+
+dr::StandAt snapshot_table() {
+  dr::StandAt s;
+  s.part = 1;
+  s.list = 2;
+  s.live = 3;
+  s.heap_key = 4;
+  s.first = 10;
+  s.described = dr::Described{dr::Described::Kind::Transient, 9};
+  s.in_heap = 3;
+  s.title_null = 0x3ff;
+  return s;
+}
+
+const std::array<std::optional<shader::ResourceType>, 1> snapshot_named{shader::ResourceType::Srv};
+constexpr std::array<u64, 1> snapshot_bits{1};
+const dr::Reads snapshot_reads{snapshot_named, snapshot_bits, {}};
+
+}  // namespace
+
+TEST(draw_lists_snapshot_bytes_and_fallback_share_the_captured_record) {
+  SnapshotFake f;
+  dr::Built built;
+  auto s = snapshot_table();
+  const SnapshotFake::Record bytes{1, 2, 3, 5}, view{4, 5, 6, 17};
+  f.records[0] = bytes;
+  f.records[2] = view;
+  f.overwrite = true;
+  REQUIRE(dr::stand_by(f, s, snapshot_reads, built));
+  CK(f.captured == std::vector<u64>{0, 64});
+  CK(f.probes == std::vector<SnapshotFake::Record>{bytes, view});
+  CK(f.resolved == std::vector<std::optional<SnapshotFake::Record>>{view});
+  CK(built.records == std::vector<std::optional<SnapshotFake::Record>>{bytes, view});
+  CK(built.words == std::vector<u32>{0x8000'0005u, s.title_null, 17});
+  CK(built.bytes.size() == 1 && built.bytes[0] == 0 && f.said == " put3");
+
+  // A new fill sees the changed records, including a slot that lost its byte view.
+  built.prior = built.made;
+  built.made = false;
+  f.records[0] = view;
+  f.records[2] = bytes;
+  REQUIRE(dr::stand_by(f, s, snapshot_reads, built));
+  CK(f.captured.size() == 4 && f.probes.size() == 4 && f.resolved.size() == 2);
+  CK(built.records == std::vector<std::optional<SnapshotFake::Record>>{view, bytes});
+  CK(built.words == std::vector<u32>{17, s.title_null, 0x8000'0005u});
+  CK(built.bytes.size() == 1 && built.bytes[0] == 2);
+}
+
+TEST(draw_lists_snapshot_out_of_heap_and_failed_resolution) {
+  SnapshotFake f;
+  dr::Built built;
+  auto s = snapshot_table();
+  s.in_heap = 1;
+  f.records[0] = {2, 3, 4, 15};
+  f.records[2] = {1, 2, 3, 8};
+  f.refuse = true;
+  CK(!dr::stand_by(f, s, snapshot_reads, built));
+  CK(!built.made && f.said.empty() && f.captured.size() == 1 && f.resolved.size() == 1);
+  f.refuse = false;
+  f.records[0][3] = 19;
+  REQUIRE(dr::stand_by(f, s, snapshot_reads, built));
+  CK(f.captured == std::vector<u64>{0, 0});
+  CK(f.probes.size() == 2 && f.resolved.size() == 3 && !f.resolved.back());
+  CK(built.records.size() == 2 && built.records[0] == f.records[0] && !built.records[1]);
+  CK(built.words == std::vector<u32>{19, s.title_null, s.title_null});
+  CK(built.bytes.empty() && f.said == " put3");
+}
+
+TEST(draw_lists_snapshot_carry_stops_at_recording_boundaries) {
+  SnapshotFake f;
+  dr::Built built;
+  auto s = snapshot_table();
+  f.records[0] = {1, 2, 3, 4};
+  f.records[2] = {2, 3, 4, 5};
+  REQUIRE(dr::stand_by(f, s, snapshot_reads, built));
+  REQUIRE(dr::stand_by(f, s, snapshot_reads, built));
+  CK(f.captured.size() == 2 && f.probes.size() == 2 && f.resolved.size() == 1);
+  // An identical transient refill can carry both entries within this recording.
+  built.prior = built.made;
+  built.made = false;
+  REQUIRE(dr::stand_by(f, s, snapshot_reads, built));
+  CK(f.captured.size() == 4 && f.probes.size() == 2 && f.resolved.size() == 1 && f.put_at == 64);
+  const auto rebuild = [&] {
+    const auto n = f.captured.size(), probes = f.probes.size(), entries = f.resolved.size();
+    const auto offset = built.offset;
+    built.prior = built.made;
+    built.made = false;
+    REQUIRE(dr::stand_by(f, s, snapshot_reads, built));
+    CK(f.captured.size() == n + 2 && f.probes.size() == probes + 2 && f.resolved.size() == entries + 1);
+    CK(built.offset != offset && built.list == s.list && built.live == s.live && built.heap == s.heap_key);
+  };
+  ++s.list;
+  rebuild();
+  ++s.live;
+  rebuild();
+  ++s.part;
+  rebuild();
+  ++s.heap_key;
+  rebuild();
+  ++s.now.moved;
+  rebuild();
+}

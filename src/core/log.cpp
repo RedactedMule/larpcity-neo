@@ -21,8 +21,9 @@ struct Record {
   u32 thread;
   u32 suppressed;  // calls the site dropped before this one
   u8 nargs;
+  u16 message_bytes;  // zero uses the site's static message
   LogArg args[kMaxArgs];
-  char text[kMaxArgs][kMaxText];
+  char text[kMaxQueuedText];  // one message or kMaxText bytes per argument
 };
 
 // Bounded MPSC queue after Dmitry Vyukov's bounded MPMC design: each cell
@@ -175,13 +176,14 @@ void format_value(std::string& out, const LogArg& a, bool json) {
 
 std::string format_record(const Record& r, bool json) {
   const LogSite& s = *r.site;
+  const std::string_view message = r.message_bytes ? std::string_view(r.text, r.message_bytes) : s.message;
   const double secs = static_cast<double>(r.time_ns) / 1e9;
   std::string out;
   out.reserve(160);
   if (json) {
     out += std::format(R"({{"t":{:.6f},"level":"{}","module":"{}","thread":{},"msg":")", secs, level_name(s.level),
                        s.module, r.thread);
-    append_escaped_json(out, s.message);
+    append_escaped_json(out, message);
     out += '"';
     for (u8 i = 0; i < r.nargs; ++i) {
       out += ",\"";
@@ -193,7 +195,7 @@ std::string format_record(const Record& r, bool json) {
     out += "}\n";
   } else {
     out += line_head(r.time_ns, s.level, s.module);
-    out += s.message;
+    out += message;
     for (u8 i = 0; i < r.nargs; ++i) {
       out += ' ';
       out += r.args[i].name;
@@ -359,18 +361,11 @@ bool log_pass(LogSite& s) noexcept {
   return true;
 }
 
-void log_emit(LogSite& s, std::span<const LogArg> args) noexcept {
-  const u32 sup = s.suppressed.exchange(0, std::memory_order_relaxed);
-  State* st = g_state.load(std::memory_order_acquire);
-  if (!st) {
-    // Before init (or after shutdown): straight to stderr, synchronously.
-    Record r{&s, thread::now_ns(), thread::current_id(), sup, 0, {}, {}};
-    for (const LogArg& a : args.first(args.size() < kMaxArgs ? args.size() : kMaxArgs)) r.args[r.nargs++] = a;
-    const std::string line = format_record(r, false);
-    std::fwrite(line.data(), 1, line.size(), stderr);
-    g_ring.note(line);
-    return;
-  }
+namespace {
+
+// The same reservation and publication for both record forms. A message
+// and structured arguments never share a slot's text storage.
+void queue_record(State* st, LogSite& s, u32 sup, std::span<const LogArg> args, std::string_view message) noexcept {
   if (sup) st->suppressed.fetch_add(sup, std::memory_order_relaxed);
   u64 pos = st->tail.load(std::memory_order_relaxed);
   Cell* c;
@@ -393,20 +388,49 @@ void log_emit(LogSite& s, std::span<const LogArg> args) noexcept {
   r.thread = thread::current_id();
   r.suppressed = sup;
   r.nargs = 0;
+  r.message_bytes = static_cast<u16>(message.size());
+  if (!message.empty()) std::memcpy(r.text, message.data(), message.size());
   for (const LogArg& a : args) {
     if (r.nargs == kMaxArgs) break;
     LogArg& d = r.args[r.nargs];
     d = a;
     if (a.tag == ArgTag::Text) {
       const usize n = a.text.size() < kMaxText ? a.text.size() : kMaxText;
-      std::memcpy(r.text[r.nargs], a.text.data(), n);
-      d.text = std::string_view(r.text[r.nargs], n);
+      char* const dest = r.text + r.nargs * kMaxText;
+      std::memcpy(dest, a.text.data(), n);
+      d.text = std::string_view(dest, n);
     }
     ++r.nargs;
   }
   c->seq.store(pos + 1, std::memory_order_release);
   st->pending.fetch_add(1, std::memory_order_release);
   thread::wake_one(st->pending);
+}
+
+}  // namespace
+
+void log_emit(LogSite& s, std::span<const LogArg> args) noexcept {
+  const u32 sup = s.suppressed.exchange(0, std::memory_order_relaxed);
+  State* st = g_state.load(std::memory_order_acquire);
+  if (!st) {
+    // Before init (or after shutdown): straight to stderr, synchronously.
+    Record r{&s, thread::now_ns(), thread::current_id(), sup, 0, 0, {}, {}};
+    for (const LogArg& a : args.first(args.size() < kMaxArgs ? args.size() : kMaxArgs)) r.args[r.nargs++] = a;
+    const std::string line = format_record(r, false);
+    std::fwrite(line.data(), 1, line.size(), stderr);
+    g_ring.note(line);
+    return;
+  }
+  queue_record(st, s, sup, args, {});
+}
+
+void log_queued_text(LogSite& site, std::string_view text) noexcept {
+  State* st = g_state.load(std::memory_order_acquire);
+  if (!st || site.level > st->opt.cap) return;
+  constexpr std::string_view too_long = "[queued log message too long]";
+  static_assert(too_long.size() <= kMaxQueuedText && kMaxQueuedText <= 0xffff);
+  if (text.size() > kMaxQueuedText) text = too_long;
+  queue_record(st, site, 0, {}, text);
 }
 
 LogStats log_stats() noexcept {

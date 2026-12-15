@@ -344,6 +344,7 @@ std::optional<std::pair<u32, u32>> shown_dpi() {
 }
 
 void presented(i32 result) {
+  detail::note_present_return(result);
   if (calls().overlay_presented) calls().overlay_presented();
   if (result == 0) return;
   static std::mutex lock;

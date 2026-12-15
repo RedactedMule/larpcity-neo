@@ -111,6 +111,48 @@ TEST(gpu_host_meter_build_name_is_never_empty) {
   CK(name.front() != ' ' && name.back() != ' ');
 }
 
+TEST(gpu_host_meter_present_returns_span_reports_but_never_failed_or_lost_calls) {
+  ho::detail::PresentReturns trace;
+  std::vector<u32> times;
+  trace.note(0, 0);
+  trace.note(8'000'000, 0);
+  trace.note(17'000'000, 0);
+  CK(trace.take(times, false) && times == std::vector<u32>{8000, 9000});
+  trace.note(1'530'600'000, 0);
+  CK(trace.take(times, false) && times == std::vector<u32>{1'513'600});
+  for (const i32 result : {-1, 1}) {
+    trace.note(2'000'000'000, result);
+    CK(!trace.take(times, false) && times.empty());
+    trace.note(3'000'000'000, 0);
+    CK(trace.take(times, false) && times.empty());
+  }
+  trace.note(1, 0);
+  CK(!trace.take(times, false));  // A callback arrived out of order.
+  trace.note(2, 0);
+  CK(!trace.take(times, true) && !trace.last);
+  trace.note(0, 0);
+  trace.note(4'294'967'296'000, 0);
+  CK(!trace.take(times, false) && !trace.last);  // Does not fit in u32 microseconds.
+  for (usize i = 0; i < ho::detail::PresentReturns::kCapacity + 2; ++i)
+    trace.note(static_cast<i64>(i) * 1000, 0);
+  CK(!trace.take(times, false) && times.empty() && !trace.last);
+}
+
+TEST(gpu_host_meter_raw_trace_preserves_a_single_interval) {
+  const ho::MeterCalls saved = ho::meter_calls();
+  ho::set_meter_calls(stand_ins());
+  reset();
+  ho::Meter meter = ho::Meter::make();
+  meter.intervals = {5'010'000};
+  meter.intervals_line(false);
+  CK(g_lines.empty() && meter.intervals.empty());
+  meter.intervals = {5'010'000};
+  meter.intervals_line(true);
+  CK(!g_lines.empty() && g_lines.back() == "present intervals us: 5010000");
+  CK(meter.intervals.empty());
+  ho::set_meter_calls(saved);
+}
+
 TEST(gpu_host_meter_frame_line_says_how_busy_the_card_was) {
   const ho::MeterCalls saved = ho::meter_calls();
   ho::set_meter_calls(stand_ins());

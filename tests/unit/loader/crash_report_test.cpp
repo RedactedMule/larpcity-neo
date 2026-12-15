@@ -52,6 +52,45 @@ __declspec(noinline) uptr known_function() {
   return keep != 0 ? inside : 0;
 }
 
+// Keep this frame live for both walks. The instruction inside this helper
+// differs between captures, but its saved return address must be the same.
+__declspec(noinline) void check_live_caller(u64& callers) {
+  alignas(16) CONTEXT context{};
+  RtlCaptureContext(&context);
+  void* trace[2]{};
+  const USHORT count = RtlCaptureStackBackTrace(0, 2, trace, nullptr);
+  REQUIRE(count == 2);
+  const uptr saved = reinterpret_cast<uptr>(_ReturnAddress());
+  CHECK(reinterpret_cast<uptr>(trace[1]) == saved);
+
+  DWORD64 image = 0;
+  const PRUNTIME_FUNCTION entry = RtlLookupFunctionEntry(context.Rip, &image, nullptr);
+  REQUIRE(entry != nullptr);
+  // Ask this runtime for its call indication. A stale bit in the input
+  // must not turn an unmarked frame into a confirmed return.
+#ifdef CONTEXT_UNWOUND_TO_CALL
+  constexpr DWORD call = CONTEXT_UNWOUND_TO_CALL;
+#else
+  constexpr DWORD call = 0;
+#endif
+  alignas(16) CONTEXT reference = context;
+  reference.ContextFlags &= ~call;
+  PVOID data = nullptr;
+  DWORD64 frame = 0;
+  RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, context.Rip, entry, &reference, &data, &frame, nullptr);
+  CHECK(reference.Rip == saved);
+
+  ULONG_PTR low = 0, high = 0;
+  GetCurrentThreadStackLimits(&low, &high);
+  context.ContextFlags |= call;
+  std::vector<u64> frames;
+  crash::unwind_into(context, low, high, frames, &callers);
+  REQUIRE(frames.size() >= 2);
+  CHECK(frames[0] == context.Rip);
+  CHECK(frames[1] == saved);
+  CHECK(((callers & 2u) != 0) == ((reference.ContextFlags & call) != 0));
+}
+
 // The start of the function `address` is in, as an offset in this program.
 std::optional<u32> start_of(uptr address) {
   DWORD64 image = 0;
@@ -219,6 +258,23 @@ TEST(crash_report_exception_classification) {
   CHECK(crash::code_name(0x12345678).empty());
 }
 
+TEST(crash_report_pipeline_context_is_scoped) {
+  Fake fake(0x80000003, known_function());
+  CHECK(!has(handled(fake), "pipeline worker:"));
+  {
+    const crash::PipelineScope outer("translate", "0123456789abcdef");
+    CHECK(has(handled(fake), "pipeline worker: translate 0123456789abcdef"));
+    {
+      const crash::PipelineScope inner("compute fresh", "[compute abcdef0123456789]");
+      const auto nested = handled(fake);
+      CHECK(has(nested, "pipeline worker: compute fresh [compute abcdef0123456789]"));
+      CHECK(!has(nested, "pipeline worker: translate"));
+    }
+    CHECK(has(handled(fake), "pipeline worker: translate 0123456789abcdef"));
+  }
+  CHECK(!has(handled(fake), "pipeline worker:"));
+}
+
 TEST(crash_report_handler_prints_only_what_may_be_fatal) {
   const uptr here = known_function();
   // Debug output and a C++ throw pass without a word.
@@ -326,6 +382,12 @@ TEST(crash_report_module_and_rva) {
   CHECK(crash::locate(stack) == rva_text("", stack));
 }
 
+TEST(crash_report_nonleaf_return_matches_the_system_stack_trace) {
+  u64 callers = ~u64{0};
+  check_live_caller(callers);
+  CHECK((callers & 1u) == 0);  // The captured instruction is always exact.
+}
+
 TEST(crash_report_names_from_the_tables) {
   // The game tables give names: functions, and instructions inside them.
   const std::vector<crash::Site> sites = app::crash_sites::of_build(kBuild);
@@ -357,6 +419,31 @@ TEST(crash_report_names_from_the_tables) {
   const uptr here = known_function();
   const std::optional<u32> start = start_of(here);
   REQUIRE(start.has_value());
+  REQUIRE(*start != 0);
+  REQUIRE(start_of(here - 1) == start);
+  const uptr thunk = reinterpret_cast<uptr>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "BaseThreadInitThunk"));
+  REQUIRE(thunk != 0);
+
+  // The image header stands in for a leaf without unwind data. A single
+  // saved address bounds the walk to #0 and #1, independent of the test's
+  // real stack and the compiler's placement of locals.
+  REQUIRE(!start_of(base).has_value());
+  const auto caller_report = [base](u64 saved) {
+    Fake leaf(0x80000003, base);
+    leaf.context.Rsp = reinterpret_cast<uptr>(&saved);
+    cd::Job job;
+    job.what = "first-chance exception";
+    job.info = &leaf.pointers;
+    job.thread = GetCurrentThreadId();
+    job.stack_low = leaf.context.Rsp;
+    job.stack_high = job.stack_low + sizeof(saved);
+    std::string report;
+    cd::capture_reports(&report);
+    cd::report(job);
+    cd::capture_reports(nullptr);
+    return report;
+  };
+
   crash::set_title_image(base);
   crash::set_known_sites({
       {*start, crash::SiteKind::Function, "tests.known_function"},
@@ -365,8 +452,7 @@ TEST(crash_report_names_from_the_tables) {
   });
   Fake fake(0x80000003, here);
   const std::string out = handled(fake);
-  Fake elsewhere(0x80000003,
-                 reinterpret_cast<uptr>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "BaseThreadInitThunk")));
+  Fake elsewhere(0x80000003, thunk);
   const std::string system = handled(elsewhere);
   // A trap names its own address, and no address after it.
   crash::set_known_sites({
@@ -375,7 +461,19 @@ TEST(crash_report_names_from_the_tables) {
   });
   const std::string at_trap = handled(fake);
   Fake past(0x80000003, here + 1);
+  // This check is for #0. Do not unwind the synthetic context through
+  // unrelated locals (including `here` itself in a debug build).
+  past.context.Rsp = 0;
   const std::string past_trap = handled(past);
+  const std::string to_trap = caller_report(here);
+  // The last instruction of a function can be a call. A saved address
+  // exactly at the next function belongs to the caller immediately below.
+  crash::set_known_sites({
+      {*start - 1, crash::SiteKind::Site, "tests.before_known_function"},
+      {*start, crash::SiteKind::Function, "tests.known_function"},
+  });
+  const std::string to_next = caller_report(base + *start);
+  const std::string to_export = caller_report(thunk);
   crash::set_known_sites({});
   crash::set_title_image(0);
   CHECK(has(at_trap, "  [title]  known cause: tests.trap\n"));
@@ -385,6 +483,18 @@ TEST(crash_report_names_from_the_tables) {
   CHECK(!has(out, "tests.not_a_function"));
   // A system DLL's frame gets the export its function starts at.
   CHECK(has(system, "  [system]  BaseThreadInitThunk+0x0\n"));
+
+  // Only the name lookup steps back. Both displayed offsets still refer
+  // to the address that was saved on the stack.
+  const std::string caller = "  #1  " + rva_text(exe_name(), here - base) + "  [title]  ";
+  CHECK(has(to_trap, caller + rva_text("tests.known_function", here - base - *start) + "\n"));
+  CHECK(!has(to_trap, "tests.trap"));
+  CHECK(!has(to_trap, "  #2  "));
+  CHECK(has(to_next, "  #1  " + rva_text(exe_name(), *start) + "  [title]  "));
+  CHECK(has(to_next, "tests.before_known_function+0x1"));
+  CHECK(!has(to_next, "tests.known_function"));
+  CHECK(has(to_export, "  #1  " + crash::locate(thunk) + "  [system]"));
+  CHECK(!has(to_export, "BaseThreadInitThunk+0x0"));
 }
 
 TEST(crash_report_title_reporter_lines) {
@@ -556,6 +666,35 @@ TEST(crash_report_file_of_an_access_violation) {
   CHECK(has(log, "\n  title said: [assert] the list's head is null\n"));
 }
 
+TEST(crash_report_an_mdmp_header_alone_does_not_make_a_dump) {
+  // Fourteen advertised streams, with only the header populated.
+  u32 words[64]{0x504d444d, 0xa0f4a793, 14, 32};
+  const auto read = [&](u64 offset, std::span<u32> out) noexcept {
+    if (offset > sizeof(words) || out.size_bytes() > sizeof(words) - offset) return false;
+    std::memcpy(out.data(), reinterpret_cast<const u8*>(words) + offset, out.size_bytes());
+    return true;
+  };
+  CHECK(!cd::has_dump_streams(1'140'754, read));
+  CHECK(!cd::has_dump_streams(31, read));
+  words[8] = 3;
+  words[9] = 16;
+  words[10] = 200;
+  CHECK(!cd::has_dump_streams(sizeof(words), read));
+  words[11] = 4;
+  words[12] = 16;
+  words[13] = 216;
+  CHECK(cd::has_dump_streams(sizeof(words), read));
+  CHECK(!cd::has_dump_streams(231, read));
+  words[13] = 0xffffffff;
+  CHECK(!cd::has_dump_streams(sizeof(words), read));
+  words[13] = 216;
+  words[3] = 0xfffffffc;
+  CHECK(!cd::has_dump_streams(sizeof(words), read));
+  words[3] = 32;
+  words[2] = 0xffffffff;
+  CHECK(!cd::has_dump_streams(sizeof(words), read));
+}
+
 TEST(crash_report_file_of_a_breakpoint_with_a_minidump) {
   const Path dir = fresh_dir("crash-breakpoint");
   const std::optional<u32> code = run_child(L"breakpoint", dir, true);
@@ -573,6 +712,9 @@ TEST(crash_report_file_of_a_breakpoint_with_a_minidump) {
   REQUIRE(std::filesystem::exists(dump));
   const std::string bytes = read_all(dump);
   CHECK(bytes.starts_with("MDMP"));
+  CHECK(!std::filesystem::exists(Path(dump).concat(".partial")));
+  REQUIRE(has(text, "---- the log's last lines"));
+  CHECK(text.find("---- the log's last lines") < text.find("writing optional minidump"));
   CHECK(bytes.size() > 4096);
   CHECK(bytes.size() < (64u << 20));
   CHECK(has(text, "\nminidump    logs\\" + cd::utf8(dump.filename().native()) + " ("));

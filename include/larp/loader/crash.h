@@ -71,8 +71,10 @@ void report_unhandled(const _EXCEPTION_POINTERS* info);
 
 // unwind() for any thread of the process, its stack being low..high; pushes
 // no more than kMaxFrames, so it does not allocate when `frames` has that
-// capacity (another thread may be suspended holding the heap).
-void unwind_into(const _CONTEXT& context, uptr low, uptr high, std::vector<u64>& frames);
+// capacity (another thread may be suspended holding the heap). Optional
+// output `callers` has bit i set for each known return address. The context
+// itself, interrupted instructions and uncertain frames keep their exact PC.
+void unwind_into(const _CONTEXT& context, uptr low, uptr high, std::vector<u64>& frames, u64* callers = nullptr);
 
 // unwind_into() over a copy of a thread's stack: `copy` holds the bytes from
 // `context.Rsp` up (`len` of them, then zeros), taken while the thread was
@@ -121,6 +123,22 @@ inline constexpr u32 kCmpFlags = 0x8d5;
 // missing or its catchable-type count is 0 or above 64. `parameters`: the
 // exception record's, of a live MSVC throw.
 [[nodiscard]] std::optional<std::string> thrown(std::span<const uptr> parameters);
+
+// Whether `len` bytes at `address` are committed memory that may be read
+// (no guard or no-access page), from the address space's bookkeeping.
+[[nodiscard]] bool readable(uptr address, usize len) noexcept;
+// Use only on the reporting path. The mapping may change after VirtualQuery.
+// Ignore the whole buffer if the snapshot is incomplete.
+[[nodiscard]] bool read_bytes_if_readable(uptr at, std::span<u8> out) noexcept;
+// A u32 / a pointer-sized word at `at`, if readable.
+[[nodiscard]] std::optional<u32> read_u32_if_readable(uptr at) noexcept;
+[[nodiscard]] std::optional<uptr> read_uptr_if_readable(uptr at) noexcept;
+// The NUL-terminated string at `at`, if it is readable and ends within
+// `max_len` bytes, checked page by page.
+[[nodiscard]] std::optional<std::string> read_cstr_if_readable(uptr at, usize max_len);
+// The title's TLS block of slot `index` in the TLS array at `array`, when
+// the slot and the block's +0x180..+0x1d0 words are readable; 0 otherwise.
+[[nodiscard]] uptr title_tls_block(uptr array, u32 index) noexcept;
 
 // The report's detail of an access violation: " (read 0x..: ...)", or that
 // the record has fewer than two parameters.

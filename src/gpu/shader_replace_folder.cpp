@@ -342,8 +342,38 @@ std::unique_ptr<File> load_variant(std::string_view path, const File& base, std:
   return v;
 }
 
+// Intel variants in LarpCity's Arc branch (b69ac242c, gamingwithhomie and MaxiMaster3557)
+// guard committed ray-query reads. Require the same declared registers before inheriting the base metadata.
+std::unique_ptr<File> intel_variant(std::string_view path, const File& base, u64& refused) {
+  auto f = load_variant(path, base, "Intel", refused);
+  if (!f) return nullptr;
+  const auto registers = [](const File& file) {
+    std::vector<std::array<u32, 5>> keys;
+    keys.reserve(file.bindings.size());
+    for (const auto& b : file.bindings) keys.push_back({b.kind, b.space, b.lower, b.upper, b.structure ? 1u : 0u});
+    std::ranges::sort(keys);
+    return keys;
+  };
+  if (registers(*f) == registers(base)) return f;
+  ++refused;
+  warn(std::format("Intel replacement refused: bindings differ from portable shader file={}", wpath::display(path)));
+  return nullptr;
+}
+
+// open() precedes adapter selection. Resolve the build at lookup, including during the view heap probe.
+bool use_intel() {
+  const auto enabled = replace_calls().committed_guard;
+  return enabled && enabled();
+}
+
+const File& host_build(const File& base, bool intel) {
+  return intel && base.intel ? *base.intel : base;
+}
+
 // attach_variants: a variant inherits the portable file's interface and structure views.
 void attach_variants(std::string_view dir, ReadFiles& files, u64& refused) {
+  const auto intel = wpath::join(dir, "intel");
+  const bool supplied = replace_calls().is_dir(intel);
   for (auto& [key, file] : files) {
     const std::string fname(*wpath::file_name(file.path));
     file.wide = load_variant(wpath::join(wpath::join(dir, "heap-2097152"), fname), file, "wide", refused);
@@ -351,6 +381,12 @@ void attach_variants(std::string_view dir, ReadFiles& files, u64& refused) {
       od->wide = load_variant(wpath::join(wpath::join(wpath::join(dir, "nvidia-od"), "heap-2097152"), fname), file,
                               "-Od wide", refused);
       file.od = std::move(od);
+    }
+    if (supplied && key.second == "compute") {
+      if (auto variant = intel_variant(wpath::join(intel, fname), file, refused)) {
+        variant->wide = intel_variant(wpath::join(wpath::join(intel, "heap-2097152"), fname), file, refused);
+        file.intel = std::move(variant);
+      }
     }
   }
 }
@@ -695,6 +731,7 @@ std::expected<void, std::string> open() {
 }
 
 std::array<u8, 32> identity() {
+  const bool intel = use_intel();
   Blake3 hash;
   const u8 off = switched_off() ? 1 : 0;
   hash.update(&off, 1);
@@ -709,15 +746,28 @@ std::array<u8, 32> identity() {
     static constexpr std::array<u8, 32> kZero{};
     const std::array<u8, 32>& id = g_read_identity ? *g_read_identity : kZero;
     hash.update(id);
+    // Hash the accepted bytes from this run, only where those variants can be used. Absent variants
+    // preserve the original identity, including when a malformed file fell back to the portable build.
+    if (intel) {
+      for (const auto& [key, file] : **g_folder) {
+        if (!file.intel) continue;
+        const File& f = *file.intel;
+        hash.str("intel").pod(key.first).str(key.second);
+        hash.pod(u64{f.bytes.size()}).update(f.bytes);
+        hash.pod(u64{f.wide ? f.wide->bytes.size() : 0});
+        if (f.wide) hash.update(f.wide->bytes);
+      }
+    }
   }
   return hash.finish256();
 }
 
 usize missing_wide_variants() {
+  const bool intel = use_intel();
   const std::lock_guard lock(g_folder_mutex);
   if (!g_folder || !*g_folder) return 0;
   usize n = 0;
-  for (const auto& [k, f] : **g_folder) n += f.wide ? 0 : 1;
+  for (const auto& [k, f] : **g_folder) n += host_build(f, intel).wide ? 0 : 1;
   return n;
 }
 
@@ -734,7 +784,7 @@ const File* entry(std::string_view hash, std::string_view stage) {
   if (!h) return nullptr;
   const Files& f = files();
   const auto at = f.find(std::pair{*h, s->name});
-  return at == f.end() ? nullptr : &at->second;
+  return at == f.end() ? nullptr : &host_build(at->second, use_intel());
 }
 
 u64 refused_count() noexcept { return g_refused.load(std::memory_order_relaxed); }

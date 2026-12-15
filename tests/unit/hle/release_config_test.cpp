@@ -3,6 +3,9 @@
 // settings/file.rs at 06c7b857) and `controls.ini` (modules/gameinput/
 // mouse.rs there). The expectations of the tests marked "as the Rust's" are
 // that source's own tests'.
+// Include the pad virtual-key constants before Windows defines the VK_* macros.
+#include "larp/hle/modules/gameinput/bound_keys.h"
+
 #include <windows.h>
 
 #include <algorithm>
@@ -342,10 +345,76 @@ TEST(release_controls_text_and_key_names) {
   CHECK(parse_vk("SHIFT") == u8{0x10} && parse_vk("RCtrl") == u8{0xA3} && parse_vk("0x41") == u8{0x41});
   CHECK(parse_vk("F12") == u8{0x7B} && parse_vk("backslash") == u8{0xDC} && parse_vk("`") == u8{0xC0});
   CHECK(!parse_vk("nope").has_value() && !parse_vk("").has_value() && !parse_vk("0x1FF").has_value());
+
+  // Rust's `str::trim` takes Unicode's white space too: a line pasted from a web page with no-break spaces
+  // (U+00A0), or an ideographic space (U+3000), reads as typed. Other characters stay.
+  const controls::Entries pasted = controls::parse_ini(
+      "\xC2\xA0sprint\xC2\xA0=\xC2\xA0Space\xC2\xA0\n"
+      "mouse_sensitivity = 1.5\xE3\x80\x80\n"
+      "walk = G\xE2\x80\xAF; comment\n"
+      "jump = caf\xC3\xA9\n");
+  CHECK(pasted.size() == 4);
+  CHECK(pasted.contains("sprint") && pasted.at("sprint") == "Space");
+  CHECK(pasted.contains("mouse_sensitivity") && pasted.at("mouse_sensitivity") == "1.5");
+  CHECK(pasted.contains("walk") && pasted.at("walk") == "G");
+  CHECK(pasted.contains("jump") && pasted.at("jump") == "caf\xC3\xA9");
+  CHECK(parse_vk("\xC2\xA0" "F5\xC2\xA0") == u8{0x74});
+  CHECK(controls::parse_ini("only = \xC2\xA0\n").empty());
   for (unsigned vk = 1; vk < 256; ++vk) {
     // Every name the log shows reads back as its key.
     CHECK(parse_vk(controls::vk_name(static_cast<u8>(vk))) == static_cast<u8>(vk));
   }
+}
+
+// A whole controls file pasted with Unicode white space round each key, value and list item binds the same keys
+// as the file typed with ASCII spaces, in UTF-8 and in UTF-16, and each binding's text is kept as written: only
+// the white space at its ends goes, and a key's name read back is the name written.
+TEST(release_controls_pasted_white_space_binds_as_typed) {
+  // A missing key reads as no text, so a failed check is reported rather than thrown.
+  const auto value = [](const controls::Entries& e, std::string_view key) {
+    const auto it = e.find(key);
+    return it == e.end() ? std::string("<missing>") : it->second;
+  };
+  const std::string_view typed =
+      "sprint = X\njump = Space\nmove_up = W, Up\nshoot_key = MOUSE1\naim_key = RMB\nwalk = G\nhorn = Num5\n";
+  // U+00A0 no-break space, U+3000 ideographic space, U+202F narrow no-break space.
+  const std::string_view pasted =
+      "\xC2\xA0sprint\xC2\xA0=\xC2\xA0X\xC2\xA0\n"
+      "\xE3\x80\x80jump =\xE3\x80\x80Space\xE3\x80\x80\n"
+      "move_up =\xC2\xA0W, Up\xE2\x80\xAF\n"
+      "shoot_key\xE2\x80\xAF=\xE2\x80\xAFMOUSE1\n"
+      "aim_key = RMB\xC2\xA0; right button\n"
+      "walk = G\xE3\x80\x80\n"
+      "horn =\xC2\xA0Num5\n";
+  const controls::Entries as_typed = controls::parse_ini(typed);
+  const controls::Entries as_pasted = controls::parse_ini(pasted);
+  CHECK(as_pasted == as_typed);
+  CHECK(as_typed.size() == 7 && value(as_typed, "move_up") == "W, Up");
+  const controls::Keys keys = controls::build(as_typed);
+  CHECK(controls::build(as_pasted) == keys);
+  CHECK(keys != controls::build({}));
+  CHECK(keys.move_up == std::vector<u8>({'W', 0x26}) && keys.walk == std::vector<u8>({'G'}));
+  CHECK(keys.right_trigger == 0x01 && keys.left_trigger == 0x02);
+  // The same file in UTF-16 (no-break spaces, as a UTF-16 editor saves them).
+  std::vector<u8> wide = {0xFF, 0xFE};
+  for (const char16_t c : std::u16string_view(u"\u00A0sprint\u00A0=\u00A0X\u00A0\r\nmove_up = W,\u00A0Up\u00A0\r\n")) {
+    wide.push_back(static_cast<u8>(c & 0xFF));
+    wide.push_back(static_cast<u8>(c >> 8));
+  }
+  const controls::Entries from_wide = controls::parse_ini(controls::decode(wide));
+  CHECK(from_wide.size() == 2 && value(from_wide, "sprint") == "X" && value(from_wide, "move_up") == "W,\xC2\xA0Up");
+  CHECK(controls::build(from_wide).move_up == keys.move_up);
+  // Each key named reads back by the name the log gives it as the same key.
+  for (const auto& entry : as_pasted) {
+    if (const auto vk = controls::parse_vk(entry.second)) CHECK(controls::parse_vk(controls::vk_name(*vk)) == vk);
+  }
+  // White space inside a value is kept as written; a list item's own ends are trimmed when it is read, so
+  // `W,<NBSP>Up` binds the keys `W, Up` binds. `Left<NBSP>Ctrl` is not `LeftCtrl`, and stays as written.
+  const controls::Entries listed = controls::parse_ini("move_up = W,\xC2\xA0Up\n");
+  CHECK(value(listed, "move_up") == "W,\xC2\xA0Up");
+  CHECK(controls::build(listed).move_up == keys.move_up);
+  const controls::Entries inner = controls::parse_ini("crouch = Left\xC2\xA0" "Ctrl\n");
+  CHECK(value(inner, "crouch") == "Left\xC2\xA0" "Ctrl");
 }
 
 TEST(release_controls_built_in_defaults) {
@@ -423,6 +492,37 @@ TEST(release_controls_profiles) {
   CHECK(controls::infer_profile(custom) == Profile::Custom);
 }
 
+// Upstream ebc98d2b, with the Neo profile's additional right-stick bindings.
+TEST(release_mouse_directions_suppress_implicit_buttons_and_their_prompts) {
+  namespace md = gi::mouse::detail;
+  using pad::PadControl;
+  const auto cfg = controls::build(controls::parse_ini(
+      "move_up = W, Mouse4\nmove_left = A, Mouse5\nright_stick_down = Mouse3\n"));
+  CHECK((cfg.move_up == std::vector<u8>{'W', 0x05}));
+  CHECK(md::any_bound_vk_held({}, md::BUTTON_X1, cfg.move_up));
+  CHECK(md::any_bound_vk_held({}, md::BUTTON_X2, cfg.move_left));
+  CHECK(md::any_bound_vk_held({}, md::BUTTON_MIDDLE, cfg.right_stick_down));
+  const u32 mb = md::BUTTON_X1 | md::BUTTON_X2 | md::BUTTON_MIDDLE;
+  CHECK(md::eval_buttons(cfg, {}, mb, false, false, false) == 0);
+  CHECK(md::eval_buttons(cfg, {}, mb, true, false, false) == 0);
+  CHECK(md::eval_flight_buttons(cfg, {}, mb, false) == 0);
+
+  const auto bound = controls::bound_keys_of(cfg);
+  const auto shows = [&](PadControl control, u8 vk) {
+    for (const auto& [which, keys] : bound) {
+      if (which == control) return std::ranges::contains(keys, vk);
+    }
+    return false;
+  };
+  CHECK(shows(PadControl::LeftStickUp, 0x05));
+  CHECK(shows(PadControl::LeftStickLeft, 0x06));
+  CHECK(!shows(PadControl::LeftShoulder, 0x05));
+  CHECK(!shows(PadControl::RightShoulder, 0x06));
+  CHECK(!shows(PadControl::RightStick, 0x04));
+  const auto explicit_lb = controls::build(controls::parse_ini("move_up = Mouse4\nlb = Mouse4\n"));
+  CHECK(md::eval_buttons(explicit_lb, {}, md::BUTTON_X1, false, false, false) == gi::LEFT_SHOULDER);
+}
+
 TEST(release_controls_into_the_pad) {
   using controls::Mode;
   CHECK(controls::parse_mode(" MnK ") == Mode::Mnk && controls::parse_mode("gamepad") == Mode::Pad);
@@ -433,15 +533,6 @@ TEST(release_controls_into_the_pad) {
   CHECK(c.enabled && c.profile == controls::Profile::Classic && c.keyboard_driving);
   CHECK(c.sensitivity == 1.0f && !c.invert_y && !c.wheel_invert);
   CHECK(c.keys.buttons.size() == 25);
-  // What has no effect yet (the seat and weapon reads are not ported) is
-  // named, not dropped silently; what the engine does is not.
-  CHECK(!c.not_applied.empty());
-  const auto named = [&](std::string_view what) {
-    return std::any_of(c.not_applied.begin(), c.not_applied.end(),
-                       [&](const std::string& n) { return n.starts_with(what); });
-  };
-  CHECK(named("keyboard_driving") && named("flight_") && named("vehicle_auto_center"));
-  CHECK(!named("walk") && !named("right_stick_drag") && !named("left_stick_drag") && !named("focus"));
   CHECK(c.vehicle_auto_center == controls::AutoCenterMode::Off);
   CHECK(c.mode == Mode::Auto && !c.lmb_melee && c.ads_sensitivity == 1.0f && !c.flight_mouse);
   CHECK(c.walk_scale == controls::DEFAULT_WALK_SCALE && c.drag_range == controls::DEFAULT_DRAG_RANGE);
@@ -590,4 +681,81 @@ TEST(release_log_line_layout) {
   CHECK(a.substr(28) == " INFO larp_gpu::host: host device: selected vram_mb=8017");
   CHECK(b.substr(28) == " WARN larp_hle::settings: settings: a line");
   CHECK(a.find('[') == std::string::npos);
+}
+
+TEST(neo_controls_startup_uses_the_layout_only_without_a_file) {
+  const auto profile = controls::neo_defaults();
+  REQUIRE(profile.size() == 77);
+  const auto c = controls::resolve_startup(std::nullopt, {});
+  const auto& k = c.keys;
+  CHECK(c.neo_default && c.profile == controls::Profile::Custom && c.enabled && c.keyboard_driving && c.lmb_melee);
+  CHECK(c.warnings.empty() && !c.invert_y && !c.wheel_invert && !c.flight_mouse);
+  CHECK(bits_of(k.buttons, 0x20) == gi::A && bits_of(k.buttons, 0x10) == gi::LEFT_STICK);
+  CHECK(bits_of(k.buttons, 0x11) == gi::B && bits_of(k.buttons, 'C') == gi::B && bits_of(k.buttons, 0x08) == gi::B);
+  CHECK(bits_of(k.buttons, 0x14) == gi::VIEW && k.focus.empty() && bits_of(k.buttons, 'V') == gi::DOWN);
+  CHECK(bits_of(k.buttons, 'R') == gi::X && bits_of(k.buttons, 0x04) == gi::RIGHT_STICK);
+  CHECK(bits_of(k.buttons, 'E') == gi::RIGHT && bits_of(k.buttons, 'M') == 0);
+  CHECK(bits_of(k.buttons, '1') == 0 && bits_of(k.buttons, '2') == 0);
+  CHECK(k.walk == std::vector<u8>{'G'} && k.horn == std::vector<u8>{'H'});
+  CHECK((k.radio == std::vector<u8>{'Q', 0x09} && k.headlights == std::vector<u8>{'L'}));
+  CHECK((k.flight.throttle_up == std::vector<u8>{'W', 0x6B} && k.flight.gear == std::vector<u8>{'G'}));
+  CHECK((k.flight.pitch_up == std::vector<u8>{0x65, 'K'} && k.flight.roll_left == std::vector<u8>{0x64, 'J'}));
+  CHECK(k.right_stick_up.empty() && k.right_stick_down.empty() && k.right_stick_left.empty() &&
+        k.right_stick_right.empty());
+  const auto& a = k.actions;
+  CHECK(a.map_open == 'M' && a.map_open_delay_ms == 500 && a.menu_back == 0x1B && a.map_tags == 'E');
+  CHECK(a.wheel_item_1 == '1' && a.wheel_item_2 == '2' && a.wheel_zoom_hold == 0x02);
+  CHECK(a.zoom_by_hold && a.wheel_zoom_taps == 6 && a.wheel_zoom_step_ms == 60 && a.wheel_zoom_max_hold_ms == 350);
+  CHECK(a.wheel_zoom_weapons.empty());
+  CHECK(a.lmb_grab_hold_ms == 250 && a.grab_action == 'F' && a.reload_key == 'R' && a.reload_button == gi::X);
+
+  controls::Env env;
+  env.mouse_sens = "2.5";
+  env.keyboard_driving = "0";
+  env.controls = "pad";
+  const auto pad = controls::resolve_startup(std::nullopt, env);
+  CHECK(!pad.enabled && pad.sensitivity == 2.5f && !pad.keyboard_driving);
+  const auto empty = controls::resolve_startup(controls::Entries{}, {});
+  CHECK(!empty.neo_default && empty.profile == controls::Profile::Classic && empty.keys.actions.map_open == 0);
+  const auto own = controls::resolve_startup(controls::parse_ini("profile = custom\njump = H\nsensitivity = 1.5"), env);
+  CHECK(!own.neo_default && own.sensitivity == 1.5f && bits_of(own.keys.buttons, 'H') == gi::X);
+  CHECK(own.keys.actions.map_open == 0);
+}
+
+TEST(neo_controls_auto_center_respects_the_launcher_until_the_user_supplies_a_file) {
+  controls::Env keyboard;
+  keyboard.controls = "mnk";
+  keyboard.keyboard_driving = "1";
+  keyboard.vehicle_auto_center = "0";
+  const auto fallback = controls::resolve_startup(std::nullopt, keyboard);
+  CHECK(fallback.enabled && fallback.neo_default && fallback.keyboard_driving);
+  CHECK(fallback.vehicle_auto_center == controls::AutoCenterMode::Off);
+
+  auto file = controls::neo_defaults();
+  const auto copied = controls::resolve_startup(file, keyboard);
+  CHECK(copied.enabled && !copied.neo_default && copied.keyboard_driving);
+  CHECK(copied.vehicle_auto_center == controls::AutoCenterMode::On);
+  file["vehicle_auto_center"] = "0";
+  CHECK(controls::resolve_startup(file, keyboard).vehicle_auto_center == controls::AutoCenterMode::Off);
+  file.erase("vehicle_auto_center");
+  CHECK(controls::resolve_startup(file, keyboard).vehicle_auto_center == controls::AutoCenterMode::Off);
+  CHECK(controls::resolve_startup(std::nullopt, {}).vehicle_auto_center == controls::AutoCenterMode::On);
+}
+
+TEST(neo_controls_external_options_are_bounded_and_do_not_enable_dumps) {
+  auto file = controls::neo_defaults();
+  file["reload_mode"] = "clip";
+  file["memory_probe"] = "F6";
+  file["input_log"] = "1";
+  file["wheel_zoom_taps"] = "100";
+  file["map_open_delay_ms"] = "123oops";
+  file["wheel_zoom_max_hold_ms"] = "999";
+  file["wheel_zoom_weapons"] = "0x1234, 0xzz, 0x100000000, 0X5678";
+  const auto c = controls::resolve_startup(file, {});
+  const auto& a = c.keys.actions;
+  CHECK(c.warnings.size() == 2 && a.reload_button == gi::X);
+  CHECK(a.wheel_zoom_taps == 15 && a.map_open_delay_ms == 500 && a.wheel_zoom_max_hold_ms == 350);
+  CHECK((a.wheel_zoom_weapons == std::vector<u32>{0x1234, 0x5678}));
+  file["wheel_zoom_weapons"] = "none";
+  CHECK(controls::resolve_startup(file, {}).keys.actions.wheel_zoom_weapons.empty());
 }

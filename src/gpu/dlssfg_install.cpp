@@ -69,7 +69,7 @@ void install() {
 
   // The title's present and the swap chain's resize.
   host::ShowCalls s = host::show_calls();
-  s.dlssfg_before_resize = [] { before_resize(); };
+  s.dlssfg_before_resize = &before_resize;
   s.dlssfg_present = [](const host::Host&, void* swap_chain, const resource::HostTexture& shown,
                         std::span<const host::Laid> over, std::array<u32, 2> size, std::array<u32, 2> window,
                         i32 format, bool plain) { return present(swap_chain, shown, over, size, window, format, plain); };

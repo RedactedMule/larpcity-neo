@@ -2,14 +2,28 @@
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "larp/core/hash.h"
 
+namespace larp::gpu {
+struct HostShader;
+}
+
 namespace larp::gpu::mesh_pair {
 using Bytes = std::span<const u8>;
 using Key = std::array<u8, 32>;
+
+// Pipeline-local code for a mesh over the SDK output limit. Both original
+// stages supply the root bindings. Neither replacement enters the shader cache.
+struct Fitted {
+  std::vector<u8> mesh;
+  std::vector<u8> pixel;
+  usize removed = 0;
+};
+[[nodiscard]] std::optional<Fitted> fit(Bytes mesh, Bytes pixel, bool quad, const HostShader& ms, const HostShader& ps);
 
 inline Key identity(Bytes mesh, Bytes pixel) {
   return Blake3{}.str("neo.mesh-pair.v1").pod(u64{mesh.size()}).update(mesh).pod(u64{pixel.size()}).update(pixel).finish256();

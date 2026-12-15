@@ -125,6 +125,10 @@ std::optional<std::pair<Value, u32>> stepped(const Inst& inst) noexcept {
 }  // namespace
 
 Counted::Counted(const Program& p) : p_(&p) {
+  usize writes = 0;
+  for (const auto& block : p.blocks)
+    for (const auto& inst : block.insts) writes += inst.writes.size();
+  made_.reserve(writes);
   for (usize b = 0; b < p.blocks.size(); ++b) {
     const auto& insts = p.blocks[b].insts;
     for (usize i = 0; i < insts.size(); ++i)

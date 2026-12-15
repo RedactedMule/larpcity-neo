@@ -22,7 +22,8 @@
 // asked for in it (texture, buffer): each member's size and alignment from
 // the device, the physical pages under it from the runtime, the members
 // packed largest first at the lowest offset where everything they would
-// overlap shares a page with them, and a heap of what that comes to. A host
+// overlap shares a page with them (or in another order where that packs the
+// heap in fewer bytes: place_min), and a heap of what that comes to. A host
 // whose heaps hold one kind of resource gets a heap for targets, one for
 // other textures and one for buffers. A member made after the layout, or
 // whose description is not the one laid out, gets memory of its own
@@ -144,7 +145,38 @@ struct Packing {
   std::vector<One> ones;
   // Each heap's bytes and alignment.
   std::vector<std::pair<u64, u64>> heaps;
+  // place_min only: each heap's lower bound, the bytes of the heaviest set
+  // found of its members that pairwise may not overlap.
+  std::vector<u64> bounds;
 };
+
+// A square matrix of bits, rows of 64-bit words.
+class BitMatrix {
+ public:
+  constexpr BitMatrix() = default;
+  constexpr explicit BitMatrix(usize n) : n_(n), words_((n + 63) / 64), bits_(n * ((n + 63) / 64), 0) {}
+  [[nodiscard]] constexpr usize size() const noexcept { return n_; }
+  [[nodiscard]] constexpr usize words() const noexcept { return words_; }
+  [[nodiscard]] constexpr bool test(usize i, usize j) const noexcept {
+    return ((bits_[i * words_ + j / 64] >> (j % 64)) & 1) != 0;
+  }
+  constexpr void set(usize i, usize j) noexcept { bits_[i * words_ + j / 64] |= u64{1} << (j % 64); }
+  constexpr void reset(usize i, usize j) noexcept { bits_[i * words_ + j / 64] &= ~(u64{1} << (j % 64)); }
+  [[nodiscard]] constexpr std::span<const u64> row(usize i) const noexcept {
+    return {bits_.data() + i * words_, words_};
+  }
+  [[nodiscard]] constexpr std::span<u64> row(usize i) noexcept { return {bits_.data() + i * words_, words_}; }
+
+ private:
+  usize n_ = 0;
+  usize words_ = 0;
+  std::vector<u64> bits_;
+};
+
+// Which placer pack uses: the reference (poolheap.rs: largest first, each at
+// the lowest offset it fits, what refdiff's golden pins), or the reference's
+// layout unless one of a few other orders gives a heap of fewer bytes.
+enum class Placer : u8 { Reference, Smallest };
 
 // The layout's arithmetic: of `members` (in address order) those with a page
 // of `pages` (in address order) under them whose size `size_of(index)` gives
@@ -153,21 +185,28 @@ struct Packing {
 // placed) where everything placed that it would overlap shares a page with
 // it.
 template <class SizeOf>
-[[nodiscard]] Packing pack(std::span<const Span> members, std::span<const Page> pages, usize heaps_n, SizeOf&& size_of);
+[[nodiscard]] Packing pack(std::span<const Span> members, std::span<const Page> pages, usize heaps_n, SizeOf&& size_of,
+                           Placer placer = Placer::Reference);
 
 // pack's two halves: the members with pages under them and which of them
-// share one (`shares[i * n + j]`), and their offsets.
+// share one (`shares.test(i, j)`), and their offsets.
 struct Sharing {
   std::vector<One> ones;
-  std::vector<bool> shares;
+  BitMatrix shares;
 };
 [[nodiscard]] Packing place_all(Sharing sharing, usize heaps_n);
+// As place_all, each heap's layout the reference's unless another order of
+// its members (by alignment, by the bytes of those it may not overlap, a
+// heavy set of those that pairwise may not, a saturation order, and the
+// member on top moved first) packs it in fewer bytes; never more.
+[[nodiscard]] Packing place_min(Sharing sharing, usize heaps_n);
 // The indices into `pages` of the pages under [from, to).
 [[nodiscard]] std::pair<usize, usize> under(std::span<const Page> pages, usize from, usize to) noexcept;
-[[nodiscard]] std::vector<bool> shares_of(const std::vector<std::vector<std::array<usize, 2>>>& pages_of);
+[[nodiscard]] BitMatrix shares_of(const std::vector<std::vector<std::array<usize, 2>>>& pages_of);
 
 template <class SizeOf>
-Packing pack(std::span<const Span> members, std::span<const Page> pages, usize heaps_n, SizeOf&& size_of) {
+Packing pack(std::span<const Span> members, std::span<const Page> pages, usize heaps_n, SizeOf&& size_of,
+             Placer placer) {
   Sharing sharing;
   // The pages under each one laid out.
   std::vector<std::vector<std::array<usize, 2>>> pages_of;
@@ -182,7 +221,7 @@ Packing pack(std::span<const Span> members, std::span<const Page> pages, usize h
     for (usize p = first; p < last; ++p) mine.push_back(pages[p].page);
   }
   sharing.shares = shares_of(pages_of);
-  return place_all(std::move(sharing), heaps_n);
+  return placer == Placer::Reference ? place_all(std::move(sharing), heaps_n) : place_min(std::move(sharing), heaps_n);
 }
 
 // Since the start: layouts made, textures and buffers placed, host copies

@@ -14,8 +14,8 @@
 namespace larp::hle::settings::file {
 
 // One `key = value` line: its number (from 1), the key and the value,
-// trimmed, without an inline comment. The views point into the File and are
-// valid until it is changed.
+// without an inline comment. Double quotes around a value preserve internal
+// spaces and comment markers. The views point into the File until it changes.
 struct Entry {
   usize line;
   std::string_view key;

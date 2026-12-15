@@ -89,6 +89,10 @@ RecordCalls real_record_calls() noexcept {
     std::optional<Lease> lease = Lease::take(size);
     return lease ? std::make_shared<Lease>(std::move(*lease)) : nullptr;
   };
+  c.build_room = [](u64 dest, const HostRef& block) -> u64 {
+    const auto r = range_at(dest);
+    return r && r->resource == block ? r->range : 0;
+  };
   c.range_given = [](u64 dest) -> std::optional<u64> {
     const std::optional<RangeAt> r = range_at(dest);
     return r ? std::optional<u64>(r->range) : std::nullopt;

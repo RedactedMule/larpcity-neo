@@ -67,7 +67,7 @@ struct ShowCalls {
   void (*settle_now)(usize why) = nullptr;
   // dlssfg.rs's before_resize and present (its part 3; unset: nothing, false), slfg.rs's resizing, live,
   // before_present and after_present (not ported; unset: nothing, false).
-  void (*dlssfg_before_resize)() = nullptr;
+  bool (*dlssfg_before_resize)() = nullptr;  // false: back buffers may still be in use
   bool (*dlssfg_present)(const Host& host, void* swap_chain, const resource::HostTexture& shown,
                          std::span<const Laid> over, std::array<u32, 2> size, std::array<u32, 2> window, i32 format,
                          bool plain) = nullptr;

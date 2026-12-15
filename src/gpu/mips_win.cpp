@@ -20,7 +20,6 @@
 #include "larp/gpu/descriptor.h"
 #include "larp/gpu/formats.h"
 #include "larp/gpu/frame.h"
-#include "larp/gpu/host.h"
 #include "larp/gpu/neo_card.h"
 
 namespace larp::gpu::mips {
@@ -463,8 +462,7 @@ Premake* premake_pool() {
 void premake(const std::shared_ptr<Hosted>& h) {
   if (!h || !premake_on() || h->made() != nullptr || h->unmade()) return;
   // Only with the host's device: with none, Hosted::texture would settle the texture as never made.
-  const host::Host* const host = host::host();
-  if (host == nullptr || host->device == nullptr) return;
+  if (g_hooks.host_can_premake == nullptr || !g_hooks.host_can_premake()) return;
   Premake* const p = premake_pool();
   {
     const std::lock_guard lock(p->mu);

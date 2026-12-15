@@ -316,6 +316,8 @@ void copy_send(Host& host, u64 number, std::span<const CopyUp> copies) {
   copy_send_refs(host, number, copies);
 }
 
+static void copy_batch(Host& host, u64 number, std::span<const CopyRef> copies, std::span<const CopyRef> tail);
+
 void copy_send_refs(Host& host, u64 number, std::span<const CopyRef> copies) {
   if (copies.empty()) return;
   if (scatter::enabled() && copies.size() > 64 && copies.size() <= 65535 &&
@@ -324,26 +326,33 @@ void copy_send_refs(Host& host, u64 number, std::span<const CopyRef> copies) {
     if (scatter::split(copies, gpu, native) && std::ranges::all_of(copies, [&](const CopyRef& x) {
           return x.class_ == CopyClass::Heap && x.to == copies.front().to && x.from != x.to;
         })) {
-      // Each sublist ends at ExecuteCommandLists, where buffer promotion decays.
-      // gpu now fits and native has at most eight entries, so neither can split again.
-      copy_send_refs(host, number, gpu);
-      copy_send_refs(host, number, native);
+      if (scatter::independent_tail<CopyRef>(native)) {
+        copy_batch(host, number, gpu, native);
+      } else {
+        copy_batch(host, number, gpu, {});
+        copy_batch(host, number, native, {});
+      }
       return;
     }
   }
+  copy_batch(host, number, copies, {});
+}
+
+static void copy_batch(Host& host, u64 number, std::span<const CopyRef> copies, std::span<const CopyRef> tail) {
   const bool opt = c().opt_copy_batch();
   auto info = [copies](usize i) {
     const CopyRef& x = copies[i];
     return copy_stream::Info{reinterpret_cast<usize>(x.to), reinterpret_cast<usize>(x.from), x.at, x.offset, x.len,
                              static_cast<usize>(x.class_)};
   };
-  copy_stream::Runs runs = copy_stream::prepare(copies.size(), info, [copies] {
-    return copy_runs_core(copies.size(), [copies](usize i) {
-      return std::tuple{reinterpret_cast<usize>(copies[i].to), copies[i].at, copies[i].len};
+  auto prepare = [&] {
+    return copy_stream::prepare(copies.size(), info, [copies] {
+      return copy_runs_core(copies.size(), [copies](usize i) {
+        return std::tuple{reinterpret_cast<usize>(copies[i].to), copies[i].at, copies[i].len};
+      });
     });
-  });
-  const usize count = runs.len();
-  if (count == 0) return;
+  };
+  copy_stream::Runs runs;
   using Local = std::array<u64, 2 * kCopyClasses>;
   auto emit_run = [&](ID3D12GraphicsCommandList* list, usize k, Local& local) {
     runs.emit(k, info, opt, [&](usize i, u64 len) {
@@ -368,13 +377,25 @@ void copy_send_refs(Host& host, u64 number, std::span<const CopyRef> copies) {
   if (scatter::enabled() && copies.size() >= 64 && copies.front().class_ == CopyClass::Heap) {
     first_list = copy_list(host);
     Local local{};
-    if (first_list && scatter_heap(host.device, *first_list, copies, runs, local[0], local[1])) {
+    std::vector<CopyRef> flat;
+    const bool trimmed = std::ranges::all_of(copies, [](const CopyRef& x) { return x.class_ == CopyClass::Heap; }) &&
+                         !copy_stream::detail::linear(copies.size(), info) && scatter::partition_uploads(copies, flat);
+    if (trimmed) runs.direct = flat.size();
+    else runs = prepare();
+    const auto batch = trimmed ? std::span<const CopyRef>(flat) : copies;
+    if (first_list && scatter_heap(host.device, *first_list, batch, runs, local[0], local[1])) {
+      const auto scattered = local[0];
+      if (!tail.empty()) {
+        scatter_tail(*first_list, tail);
+        local[0] += tail.size();
+        for (const auto& x : tail) local[1] += x.len;
+      }
       auto sent = submitzones::host([&] { return close_and_execute(host.copy_queue, first_list->list.get()); });
       if (!sent) {
         c().fail(std::format("scatter submission failed ({})", error_text(sent.error())));
         return;
       }
-      list_pools().scatter_records.fetch_add(local[0], RX);
+      list_pools().scatter_records.fetch_add(scattered, RX);
       list_pools().scatter_lists.fetch_add(1, RX);
       keep_copy(number, std::move(*first_list));
       counted(local);
@@ -382,6 +403,12 @@ void copy_send_refs(Host& host, u64 number, std::span<const CopyRef> copies) {
     }
   }
 #endif
+  // On a failed dispatch setup, use the original ordered plan for all
+  // writes. The independent tail cannot alias any surviving GPU interval.
+  if (!tail.empty()) copy_batch(host, number, tail, {});
+  runs = prepare();
+  const usize count = runs.len();
+  if (count == 0) return;
   if (opt && count > 1) {
     std::optional<Small> got = first_list ? std::move(first_list) : copy_list(host);
     first_list.reset();

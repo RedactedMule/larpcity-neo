@@ -11,6 +11,7 @@
 
 #include "check.h"
 #include "larp/gpu/bvh.h"
+#include "larp/gpu/host_list.h"
 
 using namespace larp;
 namespace rt = larp::gpu::rt;
@@ -193,4 +194,78 @@ TEST(gpu_rt_jobs_install_fills_its_entries) {
   CK(now.rt_built != nullptr && now.rt_rehydrated != nullptr && now.rt_copied != nullptr);
   CK(now.pieces_readable == before.pieces_readable && now.rt_prebuild == nullptr && now.rt_block == nullptr);
   bv::set_bvh_calls(saved);
+}
+
+TEST(gpu_rt_jobs_reject_unaddressable_packed_headers) {
+  const Fresh fresh;
+  constexpr u64 g = 0x100;
+  for (u64 i = 0; i < 56; i += 8) put_bytes(g + i, 0, 8);
+  put_bytes(g + 16, 53, 4);
+  put_bytes(g + 20, 6, 4);
+  put_bytes(g + 24, 6, 4);
+  put_bytes(g + 28, 14, 4);
+  put_bytes(g + 32, 0x120c, 8);
+  put_bytes(g + 40, 0x1400, 8);
+  put_bytes(g + 48, 12, 8);
+  static u64 bytes;
+  rt::JobCalls calls = rt::job_calls();
+  calls.packed_indices = [](u64) { return bytes; };
+  rt::set_job_calls(calls);
+  std::vector<std::tuple<rt::Copy, u64, u64>> copies;
+  for (const u64 n : {0ull, 4ull, 8ull, 11ull, 0xfffffff0ull, 0x10000002cull}) {
+    bytes = n;
+    copies.clear();
+    const auto bad = rt::geometry(g, copies);
+    CK(!bad && bad.error() == rt::Refusal::Unreadable);
+  }
+  bytes = 44;
+  copies.clear();
+  const auto ok = rt::geometry(g, copies);
+  REQUIRE(ok && ok->decode);
+  const auto& [source, triangles, swap, len] = *ok->decode;
+  CK(source.first == 0x8200 && source.second == 12 && triangles == 2 && !swap && len == 44);
+}
+
+TEST(gpu_rt_jobs_pre_copy_uav_targets_include_dest_and_pool_once) {
+  const auto got = [](u32 from, u32 dest, std::optional<u32> pool) {
+    const auto [targets, len] = rt::pre_copy_uav_targets(from, dest, pool);
+    return std::vector<u32>(targets.begin(), targets.begin() + static_cast<std::ptrdiff_t>(len));
+  };
+  CK(got(1, 2, 3) == std::vector<u32>{1, 2, 3});
+  CK(got(1, 2, std::nullopt) == std::vector<u32>{1, 2});
+  CK(got(1, 1, 3) == std::vector<u32>{1, 3});
+  CK(got(1, 1, std::nullopt) == std::vector<u32>{1});
+  CK(got(1, 2, 2) == std::vector<u32>{1, 2});
+  // The pool is the source: deduplicated against the source, not only the destination.
+  CK(got(1, 2, 1) == std::vector<u32>{1, 2});
+}
+
+TEST(gpu_rt_jobs_copied_notes_an_rt_write) {
+  const Fresh f;
+  static ls::HostList recorded;
+  recorded.release();
+  rt::JobCalls j = rt::job_calls();
+  j.note_rt_write = rt::real_job_calls().note_rt_write;
+  j.placed = [](u64, u64, const char*) -> std::optional<std::pair<rt::HostRef, rt::Held>> {
+    return std::pair<rt::HostRef, rt::Held>{res(9), rt::Held{}};
+  };
+  j.with_recording = [](usize, const std::function<void(const ls::HostList*, ls::RecordState*)>& body) {
+    body(&recorded, nullptr);
+    return true;
+  };
+  j.list4 = [](const ls::HostList*) -> void* { return reinterpret_cast<void*>(usize{0x44}); };
+  rt::set_job_calls(j);
+  // No source: ends before recording.
+  rt::copied(0x7000, 0x200, 0x300, rt::kCopyClone);
+  CK(!recorded.rt_write.load());
+  rt::with_map([](std::optional<rt::Map>& m) {
+    m.emplace();
+    rt::Structure s;
+    s.resource = res(5);
+    s.gpu = 0x300;
+    s.size = 0x100;
+    rt::put(*m, 0x300, std::move(s));
+  });
+  rt::copied(0x7000, 0x200, 0x300, rt::kCopyClone);
+  CK(recorded.rt_write.load() && recorded.dirty.load() && !recorded.rt_read.load());
 }

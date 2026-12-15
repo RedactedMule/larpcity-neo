@@ -126,6 +126,39 @@ TEST(gpu_draw_targets_used_once_per_epoch) {
   CK(took() == " u3:4 u5:4");
 }
 
+TEST(gpu_draw_sparse_vertex_slots) {
+  const auto saved = dr::draw_hooks();
+  hooks();
+  auto h = dr::draw_hooks();
+  static std::vector<dr::VertexView> seen;
+  seen.clear();
+  h.vertex_buffers = [](const dr::HostList*, std::span<const dr::VertexView> views) {
+    seen.assign(views.begin(), views.end());
+  };
+  dr::set_draw_hooks(h);
+  g_copies.clear();
+  g_copies.push_back(sh::Shadow::make(nullptr, nullptr, 0x9000, 0x1000, 0x100));
+  dr::State s;
+  const auto* list = reinterpret_cast<const dr::HostList*>(&s);
+  s.vertex[1] = dr::VertexView{0x1020, 0x10, 16};
+  s.vertex[31] = dr::VertexView{0x1060, 0x18, 8};
+  CK(s.input_buffers(list, 0, false) && seen.empty());
+  CK(s.input_buffers(list, 0x8000'0002u, false));
+  CK(seen.size() == 32);
+  for (usize i = 0; i < seen.size(); ++i) {
+    const auto v = seen[i];
+    if (i == 1)
+      CK(v.address == 0x9020 && v.size == 0x10 && v.stride == 16);
+    else if (i == 31)
+      CK(v.address == 0x9060 && v.size == 0x18 && v.stride == 8);
+    else
+      CK(v.address == 0 && v.size == 0 && v.stride == 0);
+  }
+  CK(s.input_buffers(list, 2, false) && seen.size() == 2 && seen.back().address == 0x9020);
+  g_copies.clear();
+  dr::set_draw_hooks(saved);
+}
+
 TEST(gpu_draw_input_buffers_stand) {
   hooks();
   g_copies.clear();

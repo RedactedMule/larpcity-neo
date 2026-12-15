@@ -32,7 +32,7 @@ TEST(sparse_install_fills_the_tables) {
      c.now_us && c.retire_buffer && c.retire && c.update_tile_mappings);
   CK(c.tiles_send == nullptr && c.geometry_tiles_sent != nullptr);
   const pc::PiecesCalls& q = pc::pieces_calls();
-  CK(q.sparse_new && q.sparse_whole && q.sparse_span && q.sparse_resource);
+  CK(q.sparse_new && q.sparse_whole && q.sparse_span && q.sparse_resource && q.reserve_geometry);
   CK(q.in_arena && q.in_arena(0, 0));
 
   _putenv_s("LARP_SPARSE_TEST_SWITCH", "");

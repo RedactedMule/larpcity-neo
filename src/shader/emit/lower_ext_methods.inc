@@ -6,13 +6,11 @@
   V output(const ir::Inst& inst, u8 reg, sites::Meaning meaning, V hit, std::optional<V> t);  // throws WhyErr
   Traced ray_query(const ir::Inst& inst, sites::Synthetic s, const sites::Site& site, std::optional<V> guard);  // throws WhyErr
   SiteRay site_ray(const ir::Inst& inst, sites::Synthetic s, const sites::Site& site);  // throws WhyErr
-  V ray_valid(V tmin, V tmax, std::array<V, 3> origin, std::array<V, 3> direction);
+  std::pair<V, V> ray_valid(V tmin, bool clamp_tmin, V tmax, std::array<V, 3> origin, std::array<V, 3> direction);
   std::pair<u8, u32> rtas_view(usize offset);  // throws WhyErr
   void ray_trace(const ir::Inst& inst, usize b, usize i, sites::Synthetic s, const sites::Site& site);  // throws WhyErr
   std::tuple<V, V, std::array<V, 8>> open_query(sites::Synthetic s);  // throws WhyErr
   void ray_proceed(const ir::Inst& inst, sites::Synthetic s);  // throws WhyErr
-  std::vector<V> query_fields(usize c, V rq, bool committed);
-  std::array<V, 2> query_barycentrics(usize c, V rq, bool committed);
   V hit_kind(usize c, V front);
   void ray_candidate(const ir::Inst& inst, usize b, usize i, sites::Synthetic s, const sites::Site& site);  // throws WhyErr
   void ray_commit(const ir::Inst& inst, usize b, usize i, sites::Synthetic s, const sites::Site& site);  // throws WhyErr

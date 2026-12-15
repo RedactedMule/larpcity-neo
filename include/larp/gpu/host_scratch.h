@@ -78,6 +78,7 @@ struct Chunk {
   usize data = 0;
   u64 gpu = 0;
   bool card = false;
+  bool sampled_spare = false;  // In the spare pool at the previous budget sample.
 
   Chunk() = default;
   Chunk(ID3D12Resource* b, usize d, u64 g, bool c) noexcept : buffer(b), data(d), gpu(g), card(c) {}
@@ -127,6 +128,9 @@ struct Spare {
     return std::nullopt;
   }
 };
+
+// Returns the bytes of cold GPU scratch released under local memory pressure.
+[[nodiscard]] u64 trim_cold_scratch(u64 budget, u64 used);
 
 // A scratch chunk of `size` bytes: one kept (SPARE) or a new one (nullopt: none could be made).
 [[nodiscard]] std::optional<Chunk> take_chunk(u64 size);

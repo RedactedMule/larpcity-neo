@@ -1,11 +1,6 @@
 // The C++ GPU layer's switch-on, part j items 27-28 (gpu/switch_hooks.h): the entries the modules leave for shadow.rs
 // and regions.rs, each pointed at the function the Rust calls there (rs-patched larp-gpu).
 // Before any header that brings in the Windows SDK's `small`/`interface` macros (as switch_on_win.cpp does).
-#include "larp/gpu/shadow_copy.h"
-#include "larp/gpu/shadow_lookup.h"
-#include "larp/gpu/shadow_table.h"
-#include "larp/gpu/switch_hooks.h"
-
 #include <array>
 #include <memory>
 #include <optional>
@@ -19,7 +14,12 @@
 #include "larp/gpu/poolheap.h"
 #include "larp/gpu/regions.h"
 #include "larp/gpu/resource.h"
+#include "larp/gpu/shadow_copy.h"
+#include "larp/gpu/shadow_lookup.h"
+#include "larp/gpu/shadow_table.h"
+#include "larp/gpu/switch_hooks.h"
 
+// After shadow_copy.h and shadow_lookup.h (`rpcndr.h` defines `small` and `near`).
 #include <d3d12.h>
 
 namespace larp::gpu {
@@ -111,6 +111,18 @@ void fill_switch_shadow_hooks() {
   lookup.pool_hold = [](const shadow::HostRef& buffer, void* heap) {
     return buffer != nullptr &&
            poolheap::hold(static_cast<ID3D12Resource*>(buffer.get()), static_cast<ID3D12Heap*>(heap));
+  };
+  // ownedslab: the buffer holds its place in the heap (a shadow::com::ComHold) as it holds the heap.
+  lookup.slab_hold = [](const shadow::HostRef& buffer, void* unknown) {
+    // {A3A1CFD4-3BE4-4344-8A6D-B8B36DE39F24}
+    static constexpr GUID kKey = {0xa3a1cfd4, 0x3be4, 0x4344, {0x8a, 0x6d, 0xb8, 0xb3, 0x6d, 0xe3, 0x9f, 0x24}};
+    return buffer != nullptr && unknown != nullptr &&
+           SUCCEEDED(static_cast<ID3D12Resource*>(buffer.get())
+                         ->SetPrivateDataInterface(kKey, static_cast<IUnknown*>(unknown)));
+  };
+  // The reference to a heap poolheap::buffer and ownedslab::place hand out.
+  lookup.heap_release = [](void* heap) {
+    if (heap != nullptr) static_cast<ID3D12Heap*>(heap)->Release();
   };
   lookup.placed_textures = [] { return resource::placed_textures(); };
   shadow::set_lookup_hooks(lookup);

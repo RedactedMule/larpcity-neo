@@ -74,6 +74,62 @@ TEST(log_json_escapes_and_types) {
   CHECK(s.find(R"("level":"INFO","module":"unit")") != std::string::npos);
 }
 
+TEST(log_queued_text_preserves_audio_reports_and_reuses_slots) {
+  static LogSite site{"dsp", "", Level::Info, 0, 0};
+  constexpr std::string_view report =
+      "audio DSP: 60 s: 12000 blocks; on the caller's thread 0.75 ms a second (longest call 110 us); "
+      "on the worker 40.00 ms a second over 12000 blocks (longest 610 us), queued 120 us before starting "
+      "on average (longest 2150 us); a submit waited for the worker 0 times";
+  static_assert(report.size() > kMaxText && report.size() <= kMaxQueuedText);
+  const Path p = fresh("queued-audio.log");
+  log_init({.file = p, .echo_stderr = false, .queue_records = 64});
+  log_queued_text(site, std::string(report));
+  for (int i = 1; i < 64; ++i) log_queued_text(site, "filler");
+  log_flush();
+  // Slot zero now carries structured arguments instead of a dynamic message.
+  LARP_LOG_RATE(Info, 1, 0, "unit", "structured", log_arg("a", "first"), log_arg("b", "second"),
+                log_arg("c", "third"), log_arg("d", "fourth"), log_arg("e", "fifth"), log_arg("f", "sixth"));
+  log_shutdown();  // drains the last message
+  const std::string s = read_all(p);
+  CHECK(count(s, report) == 1);
+  CHECK(count(s, "dsp: filler\n") == 63);
+  CHECK(count(s, "unit: structured a=first b=second c=third d=fourth e=fifth f=sixth\n") == 1);
+}
+
+TEST(log_queued_text_respects_limits_and_skips_inactive_logger) {
+  static LogSite site{"unit", "", Level::Info, 0, 0};
+  static LogSite filtered{"unit", "", Level::Debug, 0, 0};
+  const u64 before = log_ring().noted();
+  log_queued_text(site, "before startup");
+  CHECK(log_ring().noted() == before);
+  const Path p = fresh("queued-limits.log");
+  log_init({.file = p, .cap = Level::Info, .json = true, .echo_stderr = false});
+  const std::string exact(kMaxQueuedText, 'x');
+  log_queued_text(filtered, "above cap");
+  log_queued_text(site, "answered \"pending\" 0 times");
+  log_queued_text(site, exact);
+  log_queued_text(site, exact + "!");
+  log_shutdown();
+  log_queued_text(site, "after shutdown");
+  CHECK(log_ring().noted() == before + 3);
+  const std::string s = read_all(p);
+  CHECK(count(s, "\n") == 3);
+  CHECK(count(s, R"("msg":"answered \"pending\" 0 times")") == 1);
+  CHECK(count(s, exact) == 1);
+  CHECK(count(s, "[queued log message too long]") == 1);
+}
+
+TEST(log_queued_text_counts_full_queue_drops) {
+  static LogSite site{"unit", "", Level::Info, 0, 0};
+  log_init({.file = {}, .echo_stderr = false, .queue_records = 64});
+  for (int i = 0; i < 4096; ++i) log_queued_text(site, "queued");
+  log_flush();
+  const auto stats = log_stats();
+  log_shutdown();
+  CHECK(stats.written >= 64);
+  CHECK(stats.written + stats.dropped_full == 4096);
+}
+
 TEST(log_many_producers_no_loss_or_tear) {
   const Path p = fresh("mpsc.log");
   log_init({.file = p, .cap = Level::Info, .json = false, .echo_stderr = false, .queue_records = 1 << 16});
@@ -128,6 +184,20 @@ TEST(log_temporary_string_arguments_survive) {
   CHECK(s.find(made('b')) != std::string::npos);
   CHECK(s.find("F:/some/dir") != std::string::npos);
   CHECK(s.find("no arguments") != std::string::npos);
+}
+
+TEST(log_fixed_arguments_keep_the_last_field_in_the_queue) {
+  const Path p = fresh("fixed-args.log");
+  log_init({.file = p, .cap = Level::Info, .json = false, .echo_stderr = false, .queue_records = 64});
+  LARP_LOG(Info, "unit", "complete record", log_arg("n", 1), log_arg("source", made('x')),
+           log_arg("loaded", 2), log_arg("compiled", 3), log_arg("total", 5), log_arg("last", made('z')));
+  log_flush();
+  log_shutdown();
+  const std::string s = read_all(p);
+  CHECK(count(s, "complete record") == 1);
+  CHECK(s.find(made('x')) != std::string::npos);
+  CHECK(s.find("total=5") != std::string::npos);
+  CHECK(s.find(made('z')) != std::string::npos);
 }
 
 // ---- the ring of the log's last lines (log_ring.h) ----

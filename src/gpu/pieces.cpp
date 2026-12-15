@@ -309,19 +309,27 @@ struct State {
       return std::nullopt;
     }
     if (!g_calls.host_present || !g_calls.host_present()) return std::nullopt;
-    // A large buffer is a reserved one where the host can: in the common state, as a committed one is.
-    HostRef sparse;
-    if (large) {
-      if (g_calls.sparse_new) sparse = g_calls.sparse_new(size);
-      if (!sparse && g_calls.sparse_whole) g_calls.sparse_whole();
-    }
+    // Only the large shared geometry buffers can use this experiment. Keep
+    // the reservation charged until the next look even on allocation failure.
     HostRef resource;
+    HostRef sparse;
+    const bool try_whole = large && g_calls.sparse_new && g_calls.uav_buffer && g_calls.reserve_geometry &&
+                           g_calls.reserve_geometry(size);
+    if (try_whole) {
+      resource = g_calls.uav_buffer(size);
+      say(false, resource ? "pieces: committed a whole geometry buffer"
+                          : "pieces: whole geometry allocation failed, trying tile mappings");
+    }
+    if (large) {
+      if (!resource && g_calls.sparse_new) sparse = g_calls.sparse_new(size);
+      if (!sparse && (!try_whole || resource) && g_calls.sparse_whole) g_calls.sparse_whole();
+    }
     if (sparse) {
       if (g_calls.note_buffer) {
         g_calls.note_buffer("streamed geometry's pieces, reserved", g_calls.sparse_resource(sparse), size);
       }
       resource = g_calls.sparse_resource(sparse);
-    } else if (g_calls.uav_buffer) {
+    } else if (!try_whole && g_calls.uav_buffer) {
       resource = g_calls.uav_buffer(size);
     }
     if (!resource) {

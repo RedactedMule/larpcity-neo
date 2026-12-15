@@ -16,6 +16,8 @@
 #include "larp/gpu/cardzones.h"
 #include "larp/gpu/host_report.h"
 
+#include "larp/gpu/host.h"
+
 namespace larp::gpu::host {
 
 namespace {
@@ -135,6 +137,7 @@ RelayCalls real_relay_calls() noexcept {
   r.dispatch = [](ID3D12GraphicsCommandList* list, u32 x, u32 y, u32 z) { list->Dispatch(x, y, z); };
   r.execute = [](void* queue, ID3D12CommandList* list) {
     ID3D12CommandList* const lists[1] = {list};
+    const auto guard = lock_if_graphics(queue);
     static_cast<ID3D12CommandQueue*>(queue)->ExecuteCommandLists(1, lists);
   };
   r.gpu_address = [](ID3D12Resource* resource) -> u64 { return resource->GetGPUVirtualAddress(); };

@@ -12,6 +12,9 @@
 #include <string_view>
 #include <tuple>
 
+#include "larp/gpu/neo.h"
+#include "larp/gpu/pagedir.h"
+
 namespace larp::gpu::watch {
 
 std::atomic<u64> g_aliases[3];
@@ -40,6 +43,135 @@ struct Journal {
 std::shared_mutex g_journal_lock;
 Journal g_journal;
 std::atomic<bool> g_kept{false};
+
+// Lock-free epoch dirty map (`LARP_NEO_EPOCH_WATCH=1|on`) and seqlock snapshot
+// of `g_journal.ahead` / `ahead_asked` so multi-reader `asked()` / `writes()`
+// queries run without `g_journal_lock` shared-lock contention or tree walks.
+PageDir g_page_dir;
+neo::Switch g_epoch_watch{0};
+std::mutex g_epoch_switch_lock;
+bool g_epoch_watch_said = false;
+static_assert(PageDir::kPageBytes == kPage);
+
+struct AheadSnapshot {
+  static constexpr usize kMaxInline = 64;
+  struct AtomicRun {
+    std::atomic<usize> first{0};
+    std::atomic<usize> last{0};
+  };
+  alignas(64) std::atomic<u64> seq{0};
+  std::atomic<u64> ahead_asked{0};
+  std::atomic<usize> count{0};
+  AtomicRun runs[kMaxInline]{};
+};
+AheadSnapshot g_ahead_snap;
+
+bool epoch_watch_on() {
+  if (const u8 v = g_epoch_watch.load(std::memory_order_acquire); v != 0) return v == 2;
+  std::lock_guard l(g_epoch_switch_lock);
+  if (const u8 v = g_epoch_watch.load(std::memory_order_acquire); v != 0) return v == 2;
+  const std::optional<std::string> raw = neo::var("LARP_NEO_EPOCH_WATCH");
+  const bool on = neo::asked_on(raw ? std::optional<std::string_view>(*raw) : std::nullopt);
+  if (!g_epoch_watch_said) {
+    g_epoch_watch_said = true;
+    neo::say(Level::Info, "larp_gpu::neo",
+             std::format("neo: two-level 40-bit epoch dirty map (LARP_NEO_EPOCH_WATCH, off unless 1) on={}", on));
+  }
+  g_epoch_watch.store(on ? 2 : 1, std::memory_order_release);
+  return on;
+}
+
+void reset_ahead_snap() noexcept {
+  g_ahead_snap.seq.store(0, kRelaxed);
+  g_ahead_snap.ahead_asked.store(0, kRelaxed);
+  g_ahead_snap.count.store(0, kRelaxed);
+}
+
+// Holds `g_ahead_snap.seq` odd across all mutations to `g_page_dir`,
+// `j.ahead`, and `j.ahead_asked` under `std::unique_lock(g_journal_lock)`,
+// publishing the updated `ahead` / `ahead_asked` and an even `seq` on exit.
+class AheadWriteGuard {
+ public:
+  AheadWriteGuard(const Journal& j, bool active) noexcept : j_(j), active_(active) {
+    if (active_) {
+      start_seq_ = g_ahead_snap.seq.fetch_add(1, kRelaxed);
+      // Pair with the reader's acquire fence. Observing any new payload
+      // requires observing the odd sequence or a later value on recheck.
+      std::atomic_thread_fence(std::memory_order_release);
+    }
+  }
+  ~AheadWriteGuard() noexcept { finish(); }
+
+  AheadWriteGuard(const AheadWriteGuard&) = delete;
+  AheadWriteGuard& operator=(const AheadWriteGuard&) = delete;
+
+  void finish() noexcept {
+    if (!active_) return;
+    active_ = false;
+    const usize n = j_.ahead.size();
+    g_ahead_snap.ahead_asked.store(j_.ahead_asked, kRelaxed);
+    g_ahead_snap.count.store(n, kRelaxed);
+    if (n <= AheadSnapshot::kMaxInline) {
+      for (usize i = 0; i < n; ++i) {
+        g_ahead_snap.runs[i].first.store(j_.ahead[i].first, kRelaxed);
+        g_ahead_snap.runs[i].last.store(j_.ahead[i].second, kRelaxed);
+      }
+    }
+    g_ahead_snap.seq.store(start_seq_ + 2, std::memory_order_release);
+  }
+
+ private:
+  const Journal& j_;
+  u64 start_seq_ = 0;
+  bool active_ = false;
+};
+
+enum class AheadRead : u8 { NotCovered, Covered, Fallback };
+
+AheadRead read_ahead_lockfree(usize first, usize last, u64* asked_out, u64* seq_out) noexcept {
+  for (u32 spin = 0; spin < 64; ++spin) {
+    const u64 s1 = g_ahead_snap.seq.load(std::memory_order_acquire);
+    if ((s1 & 1u) != 0) continue;
+    const usize n = g_ahead_snap.count.load(kRelaxed);
+    if (n > AheadSnapshot::kMaxInline) {
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (g_ahead_snap.seq.load(kRelaxed) == s1) return AheadRead::Fallback;
+      continue;
+    }
+    const u64 asked_epoch = g_ahead_snap.ahead_asked.load(kRelaxed);
+    usize lo = 0;
+    usize hi = n;
+    while (lo < hi) {
+      const usize mid = lo + ((hi - lo) >> 1);
+      if (g_ahead_snap.runs[mid].first.load(kRelaxed) <= first) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    const usize prev_end = lo > 0 ? g_ahead_snap.runs[lo - 1].last.load(kRelaxed) : 0;
+    const bool covered = lo > 0 && first <= last && last <= prev_end;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (g_ahead_snap.seq.load(kRelaxed) == s1) {
+      *asked_out = asked_epoch;
+      *seq_out = s1;
+      return covered ? AheadRead::Covered : AheadRead::NotCovered;
+    }
+  }
+  return AheadRead::Fallback;
+}
+
+void stamp_journal(Journal& j, usize page, u64 now, bool epoch_on) {
+  if (!epoch_on) {
+    j.written[page] = now;
+    return;
+  }
+  if (PageDir::in_range(page)) {
+    (void)g_page_dir.stamp(page, now);
+  } else {
+    j.written[page] = now;
+  }
+}
 
 struct Guards {
   std::set<usize> protected_;
@@ -142,12 +274,13 @@ bool ask_kernel(Journal& j, usize first, usize last) {
                                               j.found.data(), &count, &granularity) != 0;
   if (failed) return false;
   const u64 now = j.ahead_asked;
+  const bool epoch_on = epoch_watch_on();
   usize last_page = ~usize{0};
   for (usize i = 0; i < count; ++i) {
     const usize page = j.found[i] / kPage;
     if (page != last_page) {
       last_page = page;
-      j.written[page] = now;
+      stamp_journal(j, page, now, epoch_on);
     }
   }
   return true;
@@ -170,6 +303,21 @@ void ask_run(Journal& j, std::span<const Run> pieces) {
 std::vector<std::pair<usize, u64>> range_of(const Journal& j, usize first, usize last) {
   std::vector<std::pair<usize, u64>> out;
   for (auto it = j.written.lower_bound(first); it != j.written.end() && it->first < last; ++it) out.push_back(*it);
+  return out;
+}
+
+std::vector<std::pair<usize, u64>> range_of_journal(const Journal& j, usize first, usize last, bool epoch_on) {
+  if (!epoch_on) return range_of(j, first, last);
+  std::vector<std::pair<usize, u64>> out;
+  if (first < PageDir::kMaxPages && first < last) {
+    g_page_dir.append_range(first, std::min(last, PageDir::kMaxPages), out);
+  }
+  if (last > PageDir::kMaxPages) {
+    const usize hi_first = std::max(first, PageDir::kMaxPages);
+    for (auto it = j.written.lower_bound(hi_first); it != j.written.end() && it->first < last; ++it) {
+      out.push_back(*it);
+    }
+  }
   return out;
 }
 
@@ -677,6 +825,7 @@ void ask_ahead(std::span<const Run> ranges) {
   std::unique_lock lock(g_journal_lock);
   Journal& j = g_journal;
   if (j.kept) return;
+  AheadWriteGuard ahead_guard(j, epoch_watch_on());
   j.asked += 1;
   j.ahead_asked = j.asked;
   j.ahead.clear();
@@ -699,7 +848,10 @@ void ask_ahead(std::span<const Run> ranges) {
 void ask_ahead_done() {
   if (kept()) return;
   std::unique_lock lock(g_journal_lock);
-  if (!g_journal.kept) g_journal.ahead.clear();
+  if (!g_journal.kept) {
+    AheadWriteGuard ahead_guard(g_journal, epoch_watch_on());
+    g_journal.ahead.clear();
+  }
 }
 
 void ask_once(std::span<const Run> ranges) {
@@ -707,6 +859,7 @@ void ask_once(std::span<const Run> ranges) {
   ask_ahead(ranges);
   std::unique_lock lock(g_journal_lock);
   Journal& j = g_journal;
+  AheadWriteGuard ahead_guard(j, epoch_watch_on());
   if (j.ahead.empty()) {
     j.asked += 1;
     j.ahead_asked = j.asked;
@@ -722,6 +875,7 @@ void ask_once(std::span<const Run> ranges) {
       [&](usize first, usize last) { return ask_kernel(j, first, last); });
   j.ahead = std::move(ahead);
   j.kept = !j.ahead.empty();
+  ahead_guard.finish();
   g_kept.store(j.kept, std::memory_order_release);
 }
 
@@ -729,6 +883,7 @@ void ask_once_end() {
   if (!kept()) return;
   std::unique_lock lock(g_journal_lock);
   if (g_journal.kept) {
+    AheadWriteGuard ahead_guard(g_journal, epoch_watch_on());
     g_journal.kept = false;
     g_kept.store(false, std::memory_order_release);
     g_journal.ahead.clear();
@@ -740,28 +895,49 @@ void wrote(usize at, usize len) {
   std::unique_lock lock(g_journal_lock);
   Journal& j = g_journal;
   if (!j.kept) return;
+  const bool epoch_on = epoch_watch_on();
+  AheadWriteGuard ahead_guard(j, epoch_on);
   j.asked += 1;
   const u64 now = j.asked;
   j.ahead_asked = now;
-  for (usize page = at / kPage; page < div_ceil(sat_add(at, len), kPage); ++page) j.written[page] = now;
+  for (usize page = at / kPage; page < div_ceil(sat_add(at, len), kPage); ++page) {
+    stamp_journal(j, page, now, epoch_on);
+  }
 }
 
 std::optional<Written> asked(usize start, usize end) {
+  if (start > end) return std::nullopt;
   const usize first = start / kPage, last = div_ceil(end, kPage);
+  const bool epoch_on = epoch_watch_on();
+  // A writer can add the first out-of-range page at any time. Use a
+  // shared lock for the entire lookup if the range crosses the boundary.
+  if (epoch_on && last <= PageDir::kMaxPages) {
+    for (u32 attempt = 0; attempt < 3; ++attempt) {
+      u64 now = 0;
+      u64 seq = 0;
+      const AheadRead ar = read_ahead_lockfree(first, last, &now, &seq);
+      if (ar == AheadRead::NotCovered) return std::nullopt;
+      if (ar == AheadRead::Fallback) break;
+      std::vector<std::pair<usize, u64>> pages = g_page_dir.query_range(first, last);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (g_ahead_snap.seq.load(kRelaxed) == seq) {
+        return Written{now, std::move(pages)};
+      }
+    }
+  }
   std::shared_lock lock(g_journal_lock);
   if (!ahead_covers(g_journal.ahead, first, last)) return std::nullopt;
-  return Written{g_journal.ahead_asked, range_of(g_journal, first, last)};
+  return Written{g_journal.ahead_asked, range_of_journal(g_journal, first, last, epoch_on)};
 }
 
 std::optional<Written> writes(usize start, usize end) {
+  if (start > end) return std::nullopt;
+  if (auto covered = asked(start, end)) return covered;
   const usize first = start / kPage, last = div_ceil(end, kPage);
-  {
-    std::shared_lock lock(g_journal_lock);
-    if (ahead_covers(g_journal.ahead, first, last)) return Written{g_journal.ahead_asked, range_of(g_journal, first, last)};
-  }
+  const bool epoch_on = epoch_watch_on();
   std::unique_lock lock(g_journal_lock);
   Journal& j = g_journal;
-  if (ahead_covers(j.ahead, first, last)) return Written{j.ahead_asked, range_of(j, first, last)};
+  if (ahead_covers(j.ahead, first, last)) return Written{j.ahead_asked, range_of_journal(j, first, last, epoch_on)};
   usize count = (last - first) * kPage / kKernelPage;
   j.found.resize(std::max(count, j.found.size()), 0);
   u32 granularity = 0;
@@ -779,18 +955,22 @@ std::optional<Written> writes(usize start, usize end) {
     if (!w) return std::nullopt;
     guarded = std::move(*w);
   }
-  j.asked += 1;
-  const u64 now = j.asked;
-  usize last_page = ~usize{0};
-  for (usize i = 0; i < count; ++i) {
-    const usize page = j.found[i] / kPage;
-    if (page != last_page) {
-      last_page = page;
-      j.written[page] = now;
+  u64 now = 0;
+  {
+    AheadWriteGuard ahead_guard(j, epoch_on);
+    j.asked += 1;
+    now = j.asked;
+    usize last_page = ~usize{0};
+    for (usize i = 0; i < count; ++i) {
+      const usize page = j.found[i] / kPage;
+      if (page != last_page) {
+        last_page = page;
+        stamp_journal(j, page, now, epoch_on);
+      }
     }
+    for (const usize page : guarded) stamp_journal(j, page, now, epoch_on);
   }
-  for (const usize page : guarded) j.written[page] = now;
-  return Written{now, range_of(j, first, last)};
+  return Written{now, range_of_journal(j, first, last, epoch_on)};
 }
 
 // ---- The guards.
@@ -1017,7 +1197,8 @@ i32 on_gap(u32 code, u32 parameters, usize what, usize at) {
   }
   const auto held = [&] {
     for (const auto& c : g_spans.changes) {
-      if (c.at <= at && at < c.end) return true;
+      // A queued remap may itself be waiting for this reader. Only an active remap can have opened a gap.
+      if (c.under_way && c.at <= at && at < c.end) return true;
     }
     return false;
   };
@@ -1043,6 +1224,12 @@ void reset_for_tests() {
   {
     std::unique_lock l(g_journal_lock);
     g_journal = Journal{};
+    g_page_dir.clear();
+    reset_ahead_snap();
+  }
+  {
+    std::lock_guard l(g_epoch_switch_lock);
+    g_epoch_watch.store(0, std::memory_order_release);
   }
   g_kept.store(false);
   {
@@ -1077,6 +1264,9 @@ usize spans_waiting() {
 
 GuardsHeld::GuardsHeld() { g_guards_lock.lock(); }
 GuardsHeld::~GuardsHeld() { g_guards_lock.unlock(); }
+
+bool epoch_watch_enabled() { return epoch_watch_on(); }
+usize epoch_watch_leaves() noexcept { return g_page_dir.allocated_leaves(); }
 
 }  // namespace detail
 

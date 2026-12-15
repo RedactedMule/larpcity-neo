@@ -10,6 +10,7 @@
 #include "larp/gpu/host_removal.h"
 
 #include <cstring>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,301 @@ TEST(gpu_host_removal_no_dred) {
   k.dred_on = [] { return false; };
   ho::set_removal_calls(k);
   CHECK(ho::removal_data(host, {}).empty());
+  ho::set_removal_calls(saved);
+}
+
+TEST(gpu_host_removal_early_fault_avoids_range_locks) {
+  const ho::RemovalCalls saved = ho::removal_calls();
+  ho::RemovalCalls k;
+  k.numeric_dred = [] { return false; };
+  k.has_dred = [](ID3D12Device*) { return true; };
+  k.page_fault = [](ID3D12Device*) -> std::optional<D3D12_DRED_PAGE_FAULT_OUTPUT1> {
+    D3D12_DRED_PAGE_FAULT_OUTPUT1 out{};
+    out.PageFaultVA = 0x1234;
+    return out;
+  };
+  k.breadcrumbs = [](ID3D12Device*) -> std::expected<D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT, ho::WinError> {
+    return D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT{};
+  };
+  g_said.clear();
+  k.shadow_near = [](u64) { g_said.push_back("shadow"); return std::string(); };
+  k.near_heaps = [](u64) { g_said.push_back("heap"); return std::string(); };
+  ho::set_removal_calls(k);
+  ho::Host host;
+  const std::string early = ho::early_removal_data(host);
+  CHECK(early.find("page fault at 0x1234") != std::string::npos);
+  CHECK(early.find("breadcrumbs") != std::string::npos);
+  CHECK(g_said.empty());
+  CHECK(ho::removal_data(host, {}) == early);
+  CHECK(g_said == (std::vector<std::string>{"shadow", "heap"}));
+  ho::set_removal_calls(saved);
+}
+
+TEST(gpu_host_removal_keeps_partial_lists_after_many_lists_with_no_reported_progress) {
+  const ho::RemovalCalls saved = ho::removal_calls();
+  ho::RemovalCalls k;
+  k.has_dred = [](ID3D12Device*) { return true; };
+  k.dred_on = [] { return true; };
+  k.page_fault = [](ID3D12Device*) -> std::optional<D3D12_DRED_PAGE_FAULT_OUTPUT1> { return std::nullopt; };
+  k.breadcrumbs = [](ID3D12Device*) -> std::expected<D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT, ho::WinError> {
+    static const UINT none = 0, one = 1, all = 2;
+    static const D3D12_AUTO_BREADCRUMB_OP ops[] = {D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+                                                   D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED};
+    static D3D12_AUTO_BREADCRUMB_NODE nodes[155]{};
+    for (usize i = 0; i < 155; ++i) {
+      auto& n = nodes[i];
+      n.pNext = i + 1 < 155 ? &nodes[i + 1] : nullptr;
+      n.pCommandList = i == 2 || i == 154 ? reinterpret_cast<ID3D12GraphicsCommandList*>(usize{5}) : nullptr;
+      n.pLastBreadcrumbValue = i == 0 ? nullptr : i == 153 ? &one : i == 154 ? &all : &none;
+      n.BreadcrumbCount = 2;
+      n.pCommandHistory = ops;
+    }
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT out{};
+    out.pHeadAutoBreadcrumbNode = nodes;
+    return out;
+  };
+  for (const bool numeric : {false, true}) {
+    if (numeric)
+      k.numeric_dred = [] { return true; };
+    else
+      k.numeric_dred = [] { return false; };
+    ho::set_removal_calls(k);
+    ho::Host host;
+    gpu::list::HostList run;
+    run.list = reinterpret_cast<ID3D12GraphicsCommandList*>(usize{5});  // borrowed
+    const gpu::list::HostList* runs[] = {&run};
+    const std::string text = ho::removal_data(host, runs);
+    const auto count = [&](std::string_view part) {
+      usize hits = 0;
+      for (usize i = 0; (i = text.find(part, i)) != std::string::npos; i += part.size()) ++hits;
+      return hits;
+    };
+    CHECK(count("?/2 None") == 1 && count("0/2 None") == 151 && count("1/2 None") == 1);
+    CHECK(count("0/2 Some(0)") == 1 && count("2/2 Some(0)") == 1);
+    CHECK(count("DRED list indices matching multiple records=1") == 1);
+    CHECK(count("a list stopped at command 0") == 0 && count("no progress reported for a list") == 7);
+    CHECK(count("progress counter unavailable for a list, ? of 2") == 1);
+    CHECK(count("153 lists with command history and no reported progress") == 1);
+    CHECK(count("a list stopped at command 1 of 2 (op 3)") == 1);
+  }
+  ho::set_removal_calls(saved);
+}
+
+TEST(gpu_host_removal_pipeline_snapshot_is_ordered_and_independent) {
+  gpu::list::HostList list;
+  list.used_pipeline("z");
+  list.used_pipeline("a");
+  list.used_pipeline("z");
+  const auto saved = ho::real_removal_calls().pipelines_of(list);
+  list.used_pipeline("m");
+  const std::set<std::string, std::less<>> expected{"a", "z"};
+  CHECK(saved == expected);
+  CHECK(ho::real_removal_calls().pipelines_of(list).size() == 3);
+}
+
+TEST(gpu_host_removal_auxiliary_lists_identify_owners_without_borrowing_primary_notes) {
+  const auto saved = ho::removal_calls();
+  static const auto command = [](usize id) { return reinterpret_cast<ID3D12GraphicsCommandList*>(id); };
+  gpu::list::HostList first, second, third;
+  first.list = command(1);
+  first.prelude_list = command(2);
+  first.behind_list = command(3);
+  // Exercise the production lookup without leaving fake owned pointers in the destructor.
+  static ho::DredLists held;
+  held = ho::real_removal_calls().lists_of(first);
+  first.prelude_list = first.behind_list = nullptr;
+  CHECK(held.primary == command(1) && held.prelude == command(2) && held.copyback == command(3));
+  CHECK(held.compute_mirror == nullptr);
+  held.compute_mirror = command(4);
+  second.list = command(5);
+  third.list = command(7);
+  const gpu::list::HostList* runs[] = {&first, &second, &third};
+  ho::RemovalCalls k;
+  k.has_dred = [](ID3D12Device*) { return true; };
+  k.page_fault = [](ID3D12Device*) -> std::optional<D3D12_DRED_PAGE_FAULT_OUTPUT1> { return std::nullopt; };
+  k.lists_of = [](const gpu::list::HostList& run) {
+    if (run.list == command(1)) return held;
+    // 6 has two owners. 7 matches a primary and another run's copyback.
+    return ho::DredLists{run.list, command(6), run.list == command(5) ? command(7) : nullptr};
+  };
+  k.notes_of = [](const gpu::list::HostList& run) {
+    g_said.push_back("notes");
+    return run.notes;
+  };
+  k.pipelines_of = [](const gpu::list::HostList& run) {
+    g_said.push_back("pipelines");
+    return run.pipeline_names();
+  };
+  k.breadcrumbs = [](ID3D12Device*) -> std::expected<D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT, ho::WinError> {
+    static const D3D12_AUTO_BREADCRUMB_OP ops[] = {D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+                                                   D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED};
+    constexpr usize ids[] = {1, 2, 3, 4, 6, 7, 11, 0};
+    static const UINT done[] = {2, 1, 0, 1, 1, 0, 1, 1};
+    static D3D12_AUTO_BREADCRUMB_NODE nodes[8]{};
+    for (usize i = 0; i < 8; ++i) {
+      nodes[i].pNext = i + 1 < 8 ? &nodes[i + 1] : nullptr;
+      nodes[i].pCommandList = command(ids[i]);
+      nodes[i].pLastBreadcrumbValue = &done[i];
+      nodes[i].BreadcrumbCount = 2;
+      nodes[i].pCommandHistory = ops;
+    }
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT out{};
+    out.pHeadAutoBreadcrumbNode = nodes;
+    return out;
+  };
+  ho::Host host;
+  for (const bool numeric : {false, true}) {
+    k.numeric_dred = numeric ? +[] { return true; } : +[] { return false; };
+    ho::set_removal_calls(k);
+    g_said.clear();
+    const auto text = ho::removal_data(host, runs);
+    CHECK(text.contains("2/2 Some(0)") && text.contains("1/2 Aux(prelude owner=0)"));
+    CHECK(text.contains("0/2 Aux(copyback owner=0)") && text.contains("1/2 Aux(compute-mirror owner=0)"));
+    CHECK(text.contains("1/2 Ambiguous") && text.contains("0/2 Ambiguous"));
+    CHECK(text.contains("1/2 None") && text.contains("a list stopped at command 1 of 2 (op 3)"));
+    CHECK(text.contains("auxiliary matches indicate possible owner runs"));
+    CHECK(!text.contains("matching multiple records") && g_said.empty());
+  }
+  ho::set_removal_calls(saved);
+}
+
+TEST(gpu_host_removal_wrapped_history) {
+  const ho::RemovalCalls saved = ho::removal_calls();
+  static UINT done;
+  ho::RemovalCalls k;
+  k.has_dred = [](ID3D12Device*) { return true; };
+  k.page_fault = [](ID3D12Device*) -> std::optional<D3D12_DRED_PAGE_FAULT_OUTPUT1> { return std::nullopt; };
+  k.breadcrumbs = [](ID3D12Device*) -> std::expected<D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT, ho::WinError> {
+    static const D3D12_AUTO_BREADCRUMB_OP ops[65536] = {D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER};
+    static D3D12_AUTO_BREADCRUMB_NODE node{};
+    node.pLastBreadcrumbValue = &done;
+    node.BreadcrumbCount = 65537;
+    node.pCommandHistory = ops;
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT out{};
+    out.pHeadAutoBreadcrumbNode = &node;
+    return out;
+  };
+  ho::set_removal_calls(k);
+  ho::Host host;
+  done = 0;
+  CHECK(ho::removal_data(host, {}).find("0 of 65537 (history overwritten)") != std::string::npos);
+  done = 1;
+  CHECK(ho::removal_data(host, {}).find("1 of 65537 (op 0 in wrapped history)") != std::string::npos);
+  done = 65536;
+  CHECK(ho::removal_data(host, {}).find("65536 of 65537 (op 15 in wrapped history)") != std::string::npos);
+  done = 65537;
+  CHECK(ho::removal_data(host, {}).find("stopped") == std::string::npos);
+  ho::set_removal_calls(saved);
+}
+
+TEST(gpu_host_removal_dred_numeric_allocations) {
+  const ho::RemovalCalls saved = ho::removal_calls();
+  ho::Host host;
+  ho::RemovalCalls k;
+  k.has_dred = [](ID3D12Device*) { return true; };
+  k.dred_on = [] { return true; };
+  k.numeric_dred = [] { return true; };
+  k.page_fault = [](ID3D12Device*) -> std::optional<D3D12_DRED_PAGE_FAULT_OUTPUT1> {
+    static D3D12_DRED_ALLOCATION_NODE1 live{}, freed[9]{};
+    live.ObjectNameW = L"private resource";
+    live.AllocationType = D3D12_DRED_ALLOCATION_TYPE_RESOURCE;
+    for (usize i = 0; i < 9; ++i) {
+      freed[i].ObjectNameW = L"private heap";
+      freed[i].ObjectNameA = "private ANSI name";
+      freed[i].AllocationType = D3D12_DRED_ALLOCATION_TYPE_HEAP;
+      freed[i].pNext = i < 8 ? &freed[i + 1] : nullptr;
+    }
+    D3D12_DRED_PAGE_FAULT_OUTPUT1 out{};
+    out.PageFaultVA = 0x1234;
+    out.pHeadExistingAllocationNode = &live;
+    out.pHeadRecentFreedAllocationNode = freed;
+    return out;
+  };
+  k.breadcrumbs = [](ID3D12Device*) -> std::expected<D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT, ho::WinError> {
+    return D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT{};
+  };
+  g_said.clear();
+  k.shadow_near = [](u64) { g_said.push_back("shadow"); return std::string("private range"); };
+  k.near_heaps = [](u64) { g_said.push_back("heap"); return std::string("private descriptor"); };
+  ho::set_removal_calls(k);
+  const auto text = ho::removal_data(host, {});
+  CHECK(text.find("page fault at 0x1234") != std::string::npos);
+  CHECK(text.find("existing=[34] recently-freed=[25,25,25,25,25,25,25,25,...]") != std::string::npos);
+  CHECK(text.find("private") == std::string::npos);
+  CHECK(ho::early_removal_data(host) == text);
+  CHECK(g_said.empty());
+
+  k.numeric_dred = [] { return false; };
+  ho::set_removal_calls(k);
+  const auto usual = ho::removal_data(host, {});
+  CHECK(usual.find("private resource (type 34)") != std::string::npos);
+  CHECK(usual.find("private heap (type 25)") != std::string::npos);
+  CHECK(usual.find("DRED allocation types") == std::string::npos);
+  CHECK(g_said == (std::vector<std::string>{"shadow", "heap"}));
+  ho::set_removal_calls(saved);
+}
+
+TEST(gpu_host_removal_dred_numeric_query_states) {
+  const ho::RemovalCalls saved = ho::removal_calls();
+  ho::Host host;
+  ho::RemovalCalls k;
+  k.has_dred = [](ID3D12Device*) { return true; };
+  k.dred_on = [] { return true; };
+  k.numeric_dred = [] { return true; };
+  k.page_fault = [](ID3D12Device*) -> std::optional<D3D12_DRED_PAGE_FAULT_OUTPUT1> { return std::nullopt; };
+  k.breadcrumbs = [](ID3D12Device*) -> std::expected<D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT, ho::WinError> {
+    return std::unexpected(ho::WinError{-1, std::string("private error context")});
+  };
+  ho::set_removal_calls(k);
+  CHECK(ho::early_removal_data(host) == "; page fault query unavailable; no breadcrumbs (0xFFFFFFFF)");
+  static u64 address;
+  k.page_fault = [](ID3D12Device*) -> std::optional<D3D12_DRED_PAGE_FAULT_OUTPUT1> {
+    D3D12_DRED_PAGE_FAULT_OUTPUT1 out{};
+    out.PageFaultVA = address;
+    return out;
+  };
+  ho::set_removal_calls(k);
+  address = 0;
+  CHECK(ho::early_removal_data(host).find("page fault query returned no address") != std::string::npos);
+  address = 0x1234;
+  const auto empty = ho::early_removal_data(host);
+  CHECK(empty.find("page fault at 0x1234; DRED allocation types existing=[] recently-freed=[]") != std::string::npos);
+  ho::set_removal_calls(saved);
+}
+
+TEST(gpu_host_removal_dred_numeric_command_context) {
+  const ho::RemovalCalls saved = ho::removal_calls();
+  ho::Host host;
+  gpu::list::HostList run;
+  run.list = reinterpret_cast<ID3D12GraphicsCommandList*>(usize{1});  // borrowed
+  run.notes.emplace_back("private marker", std::nullopt);
+  const gpu::list::HostList* runs[] = {&run};
+  ho::RemovalCalls k;
+  k.has_dred = [](ID3D12Device*) { return true; };
+  k.dred_on = [] { return true; };
+  k.numeric_dred = [] { return true; };
+  k.page_fault = [](ID3D12Device*) -> std::optional<D3D12_DRED_PAGE_FAULT_OUTPUT1> { return std::nullopt; };
+  k.breadcrumbs = [](ID3D12Device*) -> std::expected<D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT, ho::WinError> {
+    static const UINT done = 1;
+    static const D3D12_AUTO_BREADCRUMB_OP ops[] = {D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+                                                   D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED};
+    static D3D12_AUTO_BREADCRUMB_NODE node{};
+    node.pCommandList = reinterpret_cast<ID3D12GraphicsCommandList*>(usize{1});
+    node.pLastBreadcrumbValue = &done;
+    node.BreadcrumbCount = 2;
+    node.pCommandHistory = ops;
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT out{};
+    out.pHeadAutoBreadcrumbNode = &node;
+    return out;
+  };
+  ho::set_removal_calls(k);
+  const auto text = ho::removal_data(host, runs);
+  CHECK(text.find("1/2 Some(0)") != std::string::npos);
+  CHECK(text.find("op 3") != std::string::npos);
+  CHECK(text.find("private") == std::string::npos);
+  k.numeric_dred = [] { return false; };
+  ho::set_removal_calls(k);
+  CHECK(ho::removal_data(host, runs).find("private marker") != std::string::npos);
   ho::set_removal_calls(saved);
 }
 

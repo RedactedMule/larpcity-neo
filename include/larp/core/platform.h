@@ -4,8 +4,11 @@
 
 #include <atomic>
 #include <filesystem>
+#include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
 
 #include "larp/core/base.h"
 
@@ -32,6 +35,36 @@ enum ReserveFlags : u32 {
 [[nodiscard]] Result<void*> reserve_near(uptr target, usize size, usize reach = 0x6000'0000) noexcept;
 [[nodiscard]] Result<void> commit(void* at, usize size, Prot prot) noexcept;
 [[nodiscard]] Result<void> protect(void* at, usize size, Prot prot, Prot* old = nullptr) noexcept;
+
+// A non-owning, type-erased `void()` (std::function_ref, C++26, is not in
+// C++23): the callable is only called from patch_code, while the argument
+// that named it is still alive. No allocation, so patch_code stays noexcept.
+template <class Sig>
+class FunctionRef;
+
+template <>
+class FunctionRef<void()> {
+ public:
+  FunctionRef() noexcept = default;
+  template <class F>
+    requires (std::is_class_v<std::decay_t<F>> && !std::is_same_v<std::decay_t<F>, FunctionRef>)
+  FunctionRef(F&& f) noexcept
+      : obj_(static_cast<void*>(std::addressof(f))), call_([](void* o) { (*static_cast<std::decay_t<F>*>(o))(); }) {}
+  void operator()() const noexcept {
+    if (call_) call_(obj_);
+  }
+
+ private:
+  void* obj_ = nullptr;
+  void (*call_)(void*) = nullptr;
+};
+
+// Makes [at, at+len) writable and executable, runs `write` there, then gives
+// the range `after` (without one: the protection it had) and flushes the
+// instruction cache. A failure to make the range writable is an error and
+// `write` never runs.
+[[nodiscard]] Result<void> patch_code(void* at, usize len, FunctionRef<void()> write,
+                                      std::optional<Prot> after = std::nullopt) noexcept;
 void decommit(void* at, usize size) noexcept;
 void release(void* at) noexcept;
 

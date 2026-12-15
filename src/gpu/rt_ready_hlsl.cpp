@@ -4,10 +4,11 @@
 
 namespace larp::gpu::rt {
 
-// rt.rs's DECODE (1287 bytes).
+// rt.rs's DECODE (1920 bytes), with upstream larp #2004's bounds: a block, an index or a vertex past its buffer
+// makes the triangle one of no area.
 static constexpr char kDecodeText[] =
     "\n"
-    "cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint unused; };\n"
+    "cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint vertex_count; uint ib_bytes; };\n"
     "ByteAddressBuffer ib : register(t0);\n"
     "RWByteAddressBuffer outb : register(u0);\n"
     "uint u16at(uint o) {\n"
@@ -15,17 +16,26 @@ static constexpr char kDecodeText[] =
     "    uint w = ib.Load(a & ~3u);\n"
     "    return (w >> ((a & 2u) * 8u)) & 0xFFFFu;\n"
     "}\n"
-    "uint3 corners(uint t, uint first, uint words) {\n"
+    "uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {\n"
     "    if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);\n"
     "    uint tri = ib.Load(bias + first + 4u * t);\n"
-    "    uint2 rec = ib.Load2(bias + 12u + 16u * (tri >> 21));\n"
+    "    uint id = tri >> 21;\n"
+    "    if (id >= blocks) return uint3(0u, 0u, 0u);\n"
+    "    uint2 rec = ib.Load2(bias + 12u + 16u * id);\n"
     "    uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);\n"
-    "    uint at = first + 4u * words;\n"
     "    uint c0 = tri & 0x7Fu;\n"
     "    uint c1 = (tri >> 7) & 0x7Fu;\n"
     "    uint c2 = (tri >> 14) & 0x7Fu;\n"
     "    if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }\n"
-    "    return uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));\n"
+    "    uint max_c = max(c0, max(c1, c2));\n"
+    "    uint max_off = 2u * (base + max_c);\n"
+    "    uint stream_bytes = ib_bytes - at;\n"
+    "    if (stream_bytes < 4u || (max_off & ~3u) > stream_bytes - 4u) return uint3(0u, 0u, 0u);\n"
+    "    uint3 v = uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));\n"
+    "    if (v.x >= vertex_count || v.y >= vertex_count || v.z >= vertex_count) {\n"
+    "        return uint3(0u, 0u, 0u);\n"
+    "    }\n"
+    "    return v;\n"
     "}\n"
     "[numthreads(64, 1, 1)]\n"
     "void main(uint3 id : SV_DispatchThreadID) {\n"
@@ -34,8 +44,13 @@ static constexpr char kDecodeText[] =
     "    uint blocks = ib.Load(bias) & 0x1FFFFu;\n"
     "    uint words = ib.Load(bias + 4u);\n"
     "    uint first = 12u + 16u * blocks;\n"
-    "    uint3 a = corners(2u * p, first, words);\n"
-    "    uint3 b = corners(2u * p + 1u, first, words);\n"
+    "    if (vertex_count == 0u || first > ib_bytes || words > ((ib_bytes - first) >> 2)) {\n"
+    "        outb.Store3(12u * p, uint3(0u, 0u, 0u));\n"
+    "        return;\n"
+    "    }\n"
+    "    uint at = first + 4u * words;\n"
+    "    uint3 a = corners(2u * p, first, words, blocks, at);\n"
+    "    uint3 b = corners(2u * p + 1u, first, words, blocks, at);\n"
     "    outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));\n"
     "}\n";
 const std::string_view kDecode(kDecodeText, sizeof(kDecodeText) - 1);

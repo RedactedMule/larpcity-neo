@@ -1,5 +1,6 @@
 // lower.rs `impl Lower`, second part: `run` (one attempt at the whole program), the program's inputs, values
 // by their DXIL form (`get`), and the user data.
+#include "larp/shader/emit/dense.h"
 #include <algorithm>
 #include <bit>
 #include <string>
@@ -25,6 +26,8 @@ namespace {
 Lowered Lower::run() {
   // (the Rust's test-only record of heap handles is not ported: diagnostics)
   const ir::Program& p = x_.p;
+  if (x_.options.direct_words && x_.native.stage == HwStage::Cs && (emit::shader_opt() & kOptSelectiveBias))
+    index_packed_words();
   halves_only_ = places_read_as_halves();
   if (const u32 limit = table_cbv_limit()) rank_table_cbvs(limit);
   const std::vector<usize> order = ir::reverse_postorder(p.blocks);
@@ -575,6 +578,10 @@ Val Lower::user(usize param, u32 dword) {
     default:
       return Val::missing("a root descriptor");
   }
+  // The binding record retains the guest slot and dword. Only the
+  // host constant position changes, shared by repeated reads.
+  if (x_.options.direct_words && (emit::shader_opt() & kOptDense))
+    return Val::i32(host_word(rp.root, rp.slot, dword));
   const u32 index = static_cast<u32>(rp.user_data) + dword - user_first();
   UserData u;
   u.index = index;
@@ -609,14 +616,18 @@ V Lower::host_word(RootType root, u8 slot, u32 dword) {
   if (known) {
     index = *known;
   } else {
-    const u32 first = user_first();
-    u32 most = 0;
-    for (const RootParam& e : x_.native.layout) {
-      most = std::max(most, static_cast<u32>(e.user_data) + e.sgprs);
-    }
-    index = most > first ? most - first : 0;
-    while (user_reads_.contains(index)) {
-      index += 1;
+    if (x_.options.direct_words && (emit::shader_opt() & kOptDense)) {
+      index = static_cast<u32>(user_reads_.size());
+    } else {
+      const u32 first = user_first();
+      u32 most = 0;
+      for (const RootParam& e : x_.native.layout) {
+        most = std::max(most, static_cast<u32>(e.user_data) + e.sgprs);
+      }
+      index = most > first ? most - first : 0;
+      while (user_reads_.contains(index)) {
+        index += 1;
+      }
     }
     UserData u;
     u.index = index;

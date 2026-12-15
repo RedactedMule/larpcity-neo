@@ -100,6 +100,9 @@ struct Figures {
 // reports no figures, or no host is made yet.
 [[nodiscard]] std::optional<Figures> figures();
 
+// A recent sample of streamed heap and allocated bytes for reporting.
+[[nodiscard]] std::optional<std::array<u64, 2>> sampled_streamed_bytes();
+
 // The player's texture detail: `levels` below the title's choice (0 to 2).
 void ask_texture_drop(u32 levels);
 // The levels below the title's choice; read at every band the title chooses.
@@ -110,13 +113,16 @@ void texture_drop_placed() noexcept;
 [[nodiscard]] std::string texture_drop_status();
 
 // Whether the streamed textures' heaps may grow by `bytes`: the use, with
-// what those heaps grew by since the frame's look, stays at or under the
-// target. With no figures, they may.
+// heap growth and approved placements since the frame's look, stays at
+// or under the target. With no figures, they may.
 [[nodiscard]] bool may_grow(u64 bytes);
 // Whether a copy of title memory of `bytes` may be made in the card's memory
 // instead of the PC's: with it the use stays under four fifths of the
-// budget. What was allowed since the frame's look is counted with the use.
+// budget. Count both streamed heap growth and earlier approvals.
 [[nodiscard]] bool may_place(u64 bytes);
+// An opt-in whole geometry buffer requires both known dedicated memory and
+// a current budget. A successful check charges this frame's placement quota.
+[[nodiscard]] bool reserve_geometry(u64 dedicated, u64 bytes);
 // Whether the host copies of the title's alias pool share memory as the
 // title's resources share pages: on a card whose budget is under 10 GiB;
 // LARP_ALIAS_SHARE=1 or 0 says it for the run.
@@ -163,12 +169,31 @@ inline constexpr u64 kShareUnder = u64{10} << 30;
 [[nodiscard]] constexpr Figures figures_of(u64 system, u64 used, u64 asked) noexcept {
   return Figures{asked == 0 ? system : (system < asked ? system : asked), system, used};
 }
+// leixner's Neo #274 (upstream #5499). A 16 GB adapter can report less
+// than its nominal capacity. Leave 8 and 12 GB cards on tile mappings.
+inline constexpr u64 kGeometryWholeVram = u64{14} << 30;
+[[nodiscard]] constexpr bool geometry_whole_fits(u64 dedicated) noexcept {
+  return dedicated >= kGeometryWholeVram;
+}
+// Count new heap blocks since the sample. Reusing space in an existing
+// heap costs no new bytes. A later system reading may include the growth
+// already, so take the greater of the two estimates.
+[[nodiscard]] constexpr Figures with_heap_growth(Figures f, u64 before, u64 now, u64 live_used = 0) noexcept {
+  const u64 growth = now > before ? now - before : 0;
+  f.used = growth > ~u64{0} - f.used ? ~u64{0} : f.used + growth;
+  if (live_used > f.used) f.used = live_used;
+  return f;
+}
 // may_grow's and may_place's rules on figures.
-[[nodiscard]] constexpr bool may_grow_by(const Figures& f, u64 grown, u64 bytes) noexcept {
-  return f.used + grown + bytes <= f.target();
+// Check remaining headroom one term at a time. Summing unsigned byte counts can wrap before the comparison.
+[[nodiscard]] constexpr bool within_limit(u64 used, u64 pending, u64 bytes, u64 limit) noexcept {
+  return used <= limit && pending <= limit - used && bytes <= limit - used - pending;
+}
+[[nodiscard]] constexpr bool may_grow_by(const Figures& f, u64 pending, u64 bytes) noexcept {
+  return within_limit(f.used, pending, bytes, f.target());
 }
 [[nodiscard]] constexpr bool may_place_by(const Figures& f, u64 placed_since, u64 bytes) noexcept {
-  return f.used + placed_since + bytes <= f.budget / 10 * 8;
+  return within_limit(f.used, placed_since, bytes, f.budget / 10 * 8);
 }
 // line()'s text: `blocks` is texheap::blocks(), `c` the counts taken.
 [[nodiscard]] std::string line_text(const std::optional<Figures>& figures, const hostmem::Account& a, u64 kept,

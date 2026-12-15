@@ -20,6 +20,7 @@
 #include "shell.h"
 #include "test_util.h"
 #include "ui.h"
+#include "zh_cn.h"
 
 using namespace larp::launcher;
 
@@ -187,6 +188,30 @@ TEST(launcher_finds_the_folder_meant_a_level_off) {
   CHECK(!find_folder_with(top / L"Library" / L"Another", L"title_program.exe", 2).has_value());
   CHECK(!find_folder_with(folder.path() / L"not there", L"title_program.exe", 2).has_value());
   CHECK(same_folder(game, game / L"data" / L"..") && !same_folder(game, game.parent_path()));
+}
+
+TEST(launcher_explains_gpu_exit_78_without_hiding_a_crash_report) {
+  App app({}, {});
+  app.s.run = Run::Ended;
+  const auto shows = [&](std::wstring_view text) {
+    const auto view = app.view();
+    for (const auto& item : view.items) {
+      if (item.kind == ui::Kind::Banner && item.text.find(text) != std::wstring::npos) return true;
+    }
+    return false;
+  };
+  app.s.end.exit_code = 78;
+  CHECK(shows(L"exit code 78") && shows(L"unsupported GPU") && shows(L"logs\\play.log"));
+  CHECK(!shows(L"DXR") && !shows(L"No crash file"));
+  app.s.end.crash_file = L"crash-test.txt";
+  CHECK(shows(L"Open the crash report") && !shows(L"unsupported GPU"));
+  app.s.end.crash_line = "specific report";
+  CHECK(shows(L"specific report") && !shows(L"unsupported GPU"));
+  app.s.end = {};
+  app.s.end.exit_code = 2;
+  CHECK(shows(L"No crash file") && !shows(L"unsupported GPU"));
+  app.s.end.exit_code = 0;
+  CHECK(shows(L"ended normally") && !shows(L"unsupported GPU"));
 }
 
 TEST(launcher_game_folder_chosen_is_kept_and_read_back) {
@@ -429,6 +454,160 @@ TEST(launcher_refuses_to_start_what_the_script_would_not) {
   app.load();
   CHECK(!app.plan().has_value());
   CHECK(!is_file(root / L"stub-record.txt"));
+}
+
+TEST(launcher_edit_refuses_unreadable_files_even_after_the_first_backup) {
+  const test::Folder folder("edits-read");
+  const Path root = folder.path() / L"LarpNeo";
+  make_package(root);
+  App app(root, {});
+  app.load();
+  app.act({"opt:graphics_mode", 1});
+  REQUIRE(test::get(root / L"options.ini.bak") == kOptions);
+
+  // The launcher refuses text larger than 16 MiB. Keep both files untouched.
+  const Path options = root / L"options.ini";
+  const Path choices = root / L"launcher.ini";
+  test::put(choices, "; keep this comment\r\n");
+  constexpr u64 too_large = (16u << 20) + 1u;
+  std::filesystem::resize_file(options, too_large);
+  std::filesystem::resize_file(choices, too_large);
+  app.act({"opt:frame_rate", 0});
+  CHECK(app.s.edit_error.find("too large") != std::string::npos);
+  CHECK(std::filesystem::file_size(options) == too_large);
+  CHECK(test::get(root / L"options.ini.bak") == kOptions);
+  app.act({"play:input", 1});
+  CHECK(app.s.choices_error.find("too large") != std::string::npos);
+  CHECK(std::filesystem::file_size(choices) == too_large);
+
+  test::put(options, kOptions);
+  test::put(choices, "; keep this comment\r\n");
+  app.act({"opt:frame_rate", 0});
+  CHECK(app.s.edit_error.empty() && app.s.options.at("frame_rate") == "30");
+  app.act({"play:input", 2});
+  CHECK(app.s.choices_error.empty() && test::get(choices).starts_with("; keep this comment\r\n"));
+}
+
+TEST(launcher_failed_writes_remain_visible_and_can_be_retried) {
+  const test::Folder folder("edits-write");
+  const Path root = folder.path() / L"LarpNeo";
+  make_package(root);
+  const std::string settings_text = test::fixture("settings.ini");
+  test::put(settings_path(root), settings_text);
+  App app(root, {});
+  app.load();
+  const auto shows = [&](Page page, std::wstring_view which) {
+    app.s.page = page;
+    const auto view = app.view();
+    for (const auto& item : view.items)
+      if (item.kind == ui::Kind::Banner && item.text.find(which) != std::wstring::npos) return true;
+    return false;
+  };
+
+  // A directory at the temporary filename makes the atomic write fail.
+  const Path blocked = root / L"options.ini.tmp";
+  REQUIRE(std::filesystem::create_directory(blocked));
+  app.act({"opt:frame_rate", 0});
+  CHECK(shows(Page::Settings, L"options.ini.tmp") && shows(Page::ThisPc, L"options.ini.tmp"));
+  CHECK(app.s.options_error.empty() && app.plan().has_value());
+  CHECK(test::get(root / L"options.ini") == kOptions);
+  std::filesystem::rename(blocked, root / L"unblocked");
+  app.act({"opt:frame_rate", 0});
+  CHECK(app.s.edit_error.empty() && app.s.options.at("frame_rate") == "30");
+
+  Path backup = settings_path(root);
+  backup += L".bak";
+  REQUIRE(std::filesystem::create_directory(backup));
+  app.act({"set:resolution", 0});
+  CHECK(shows(Page::Settings, L"settings.ini.bak"));
+  CHECK(test::get(settings_path(root)) == settings_text);
+  REQUIRE(std::filesystem::create_directory(root / L"launcher.ini.tmp"));
+  app.act({"advanced:pso_pack", 1});
+  CHECK(shows(Page::Settings, L"launcher.ini.tmp"));
+  REQUIRE(app.plan().has_value());
+  CHECK(!app.plan()->env.contains(L"LARP_NEO_PSO_PACK"));
+  app.act({"play:input", 1});
+  CHECK(shows(Page::Play, L"launcher.ini.tmp"));
+}
+
+TEST(launcher_advanced_settings_are_opt_in_and_respect_manual_switches) {
+  const test::Folder folder("advanced");
+  const Path root = folder.path() / L"LarpNeo";
+  make_package(root);
+  const Path choices = root / L"launcher.ini";
+  const Path manual = root / L"bin" / L"neo-switches.txt";
+  test::put(choices, "; keep this\r\nfuture = unchanged\r\ngeometry_whole = invalid ; mine\r\n");
+  App app(root, {});
+  app.load();
+  app.s.page = Page::Settings;
+  const auto before = app.plan();
+  REQUIRE(before.has_value());
+  for (const auto* var : {L"LARP_FG_BACKEND", L"LARP_NEO_GEOMETRY_WHOLE", L"LARP_AUDIO_DECODE_THREAD", L"LARP_NEO_PSO_PACK"})
+    CHECK(!before->env.contains(var));
+
+  const auto view = app.view();
+  int count = 0;
+  for (const auto& item : view.items) {
+    if (!item.id.starts_with("advanced:")) continue;
+    ++count;
+    CHECK(item.selected == 0 && item.enabled);
+    CHECK(zh_cn::text(item.text) != item.text && zh_cn::text(item.note) != item.note);
+    app.act({item.id, 1});
+  }
+  CHECK(count == 4);
+  app.act({"advanced:geometry_whole", 99});
+  app.act({"advanced:unknown", 1});
+  app.act({"play:input", 1});
+  CHECK(test::get(choices).starts_with("; keep this\r\nfuture = unchanged\r\ngeometry_whole = on ; mine\r\n"));
+  CHECK(!Ini::parse(test::get(choices)).get("unknown"));
+  CHECK(test::get(root / L"options.ini") == kOptions && !is_file(manual));
+  App next(root, {});
+  next.load();
+  auto plan = next.plan();
+  REQUIRE(plan.has_value());
+  CHECK(plan->env[L"LARP_FG_BACKEND"] == L"streamline");
+  CHECK(plan->env[L"LARP_NEO_GEOMETRY_WHOLE"] == L"1");
+  CHECK(plan->env[L"LARP_AUDIO_DECODE_THREAD"] == L"1");
+  CHECK(plan->env[L"LARP_NEO_PSO_PACK"] == L"1");
+
+  // A manual switch added after launch of the window must win at the next Play.
+  constexpr std::string_view text = "\xEF\xBB\xBFLARP_FG_BACKEND=ngx\nLARP_NEO_GEOMETRY_WHOLE = 0 # manual\n"
+                                    "# LARP_NEO_PSO_PACK=0\nLARP_AUDIO_DECODE_THREAD=0\n";
+  test::put(manual, text);
+  plan = next.plan();
+  REQUIRE(plan.has_value());
+  CHECK(!plan->env.contains(L"LARP_FG_BACKEND") && !plan->env.contains(L"LARP_NEO_GEOMETRY_WHOLE"));
+  CHECK(!plan->env.contains(L"LARP_AUDIO_DECODE_THREAD") && plan->env[L"LARP_NEO_PSO_PACK"] == L"1");
+  next.act({"advanced:pso_pack", 0});
+  REQUIRE(next.plan().has_value());
+  CHECK(!next.plan()->env.contains(L"LARP_NEO_PSO_PACK") && test::get(manual) == text);
+}
+
+TEST(launcher_advanced_settings_match_the_package) {
+  const test::Folder folder("advanced-amd");
+  const Path root = folder.path() / L"LarpNeo";
+  make_package(root);
+  test::put(root / L"launcher.ini", "fg_backend=streamline\ngeometry_whole=on\naudio_decode_thread=on\npso_pack=on\n");
+  App app(root, {});
+  app.load();
+  app.s.page = Page::Settings;
+  for (const Flavor flavor : {Flavor::NativeAmd, Flavor::Amd}) {
+    app.s.flavor = flavor;
+    const bool native = flavor == Flavor::NativeAmd;
+    const auto plan = app.plan();
+    REQUIRE(plan.has_value());
+    CHECK(!plan->env.contains(L"LARP_FG_BACKEND"));
+    CHECK(plan->env.contains(L"LARP_NEO_GEOMETRY_WHOLE") == native);
+    CHECK(plan->env.contains(L"LARP_AUDIO_DECODE_THREAD") == native);
+    CHECK(plan->env.contains(L"LARP_NEO_PSO_PACK"));
+    int count = 0;
+    for (const auto& item : app.view().items) {
+      if (!item.id.starts_with("advanced:")) continue;
+      ++count;
+      CHECK(item.selected == 1 && item.id != "advanced:fg_backend");
+    }
+    CHECK(count == (native ? 3 : 1));
+  }
 }
 
 TEST(launcher_page_actions_write_the_files_and_keep_their_comments) {

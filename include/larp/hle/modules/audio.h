@@ -27,10 +27,13 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string_view>
+#include <vector>
 
 #include "larp/core/base.h"
 #include "larp/hle/modules/xgameruntime.h"
@@ -125,6 +128,22 @@ inline constexpr usize kCarriesKept = 1024;
   return len <= ~usize{0} - offset && offset + len <= size;
 }
 
+// The device address of output block `write` of a ring at `base`; none past
+// 4 GiB, where the sum used to wrap to a low address (upstream #5534).
+[[nodiscard]] constexpr std::optional<u32> step_output_address(u32 base, u32 write) noexcept {
+  const u64 address = u64{base} + u64{write} * kBlockBytes;
+  if (address > UINT32_MAX) return std::nullopt;
+  return static_cast<u32>(address);
+}
+
+// Writes the completion word 1 at `notification` when it is non-zero,
+// 4-byte aligned and all four bytes lie in one live heap block.
+bool write_notification(u32 notification);
+
+// For tests. Points to the requested bytes and keeps their heap block alive,
+// as a decoder pass does. Empty if no live block holds the whole range.
+[[nodiscard]] std::shared_ptr<void> heap_hold(u32 apu, usize len);
+
 // Whether an opt-in `LARP_*` switch, given as the environment returns it
 // (none: unset), is on: set to anything but nothing, 0, off or false.
 [[nodiscard]] bool env_switch_on_value(std::optional<std::string_view> value) noexcept;
@@ -207,6 +226,24 @@ struct AcpMethods {
   Hresult (*spare[8])(Acp* self);
 };
 static_assert(sizeof(AcpMethods) == (6 + 8) * 8);
+
+// Each round offers one block to every remaining voice. A mixer that
+// continuously frees a ring can keep this list busy indefinitely. Finish
+// the round, then let the worker rebuild the list for a new enable or read.
+// Leave the flag set for the worker to recheck before sleeping.
+template <class Step>
+void pump_xma_rounds(std::vector<u32>& busy, const std::atomic<bool>* dirty, Step&& step) {
+  bool first = true;
+  while (!busy.empty()) {
+    usize kept = 0;
+    for (const u32 index : busy) {
+      if (step(index, first)) busy[kept++] = index;
+    }
+    busy.resize(kept);
+    if (dirty && dirty->load(std::memory_order_acquire)) break;
+    first = false;
+  }
+}
 
 // For tests. One decoding pass on the calling thread (the decoder thread
 // runs them too): every enabled context's ring filled as far as it has room.

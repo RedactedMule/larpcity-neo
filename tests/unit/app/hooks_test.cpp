@@ -8,9 +8,24 @@
 
 #include "../../../apps/larp/hooks.h"
 #include "check.h"
+#include "larp/hle/modules/lifecycle.h"
 
 using namespace larp;
 namespace hooks = larp::app::title_hooks;
+
+// Upstream 948acdd9 (#4447): the output's changes are said, but not at the end.
+TEST(hooks_audio_output_changes_not_said_while_ending) {
+  using hooks::detail::audio_change_reported;
+  CHECK(audio_change_reported(false, true, false));
+  CHECK(audio_change_reported(true, false, false));
+  CHECK(!audio_change_reported(true, true, false));
+  CHECK(!audio_change_reported(false, true, true));
+  CHECK(!audio_change_reported(true, false, true));
+  CHECK(!audio_change_reported(false, false, false));
+  CHECK(!audio_change_reported(false, false, true));
+  CHECK(!audio_change_reported(true, true, true));
+  CHECK(!hle::lifecycle::title_ending());
+}
 
 TEST(hooks_ui_pool) {
   // hooks.rs `ui_pool_matches_known_console_and_1440p_sizes`.
@@ -236,6 +251,35 @@ TEST(hooks_resource_and_lock) {
   l = hooks::lock_at(lock);
   REQUIRE(l.resource.has_value());
   CHECK(l.resource->len == 2400);
+}
+
+TEST(hooks_water_target_buffer) {
+  using hooks::copyback::water_target_buffer;
+  using app::layer::Address;
+  using app::layer::Case;
+  // No lookup until all three links exist. The resource is opaque to the hook.
+  const auto lookup = [](uptr resource, Case which) -> Address {
+    CHECK(which == Case::WaterTarget);
+    CHECK(resource == 1 || resource == 2);
+    if (resource == 1) return {false, 0, "foreign resource"};
+    return {true, 0x1234, {}};
+  };
+  std::array<uptr, 2> target{};
+  std::array<uptr, 5> texture{};
+  const uptr at = reinterpret_cast<uptr>(target.data());
+  const auto absent = water_target_buffer(0, lookup);
+  CHECK(!absent.ok && absent.at == 0 && absent.why == "water target creation returned no target");
+  const auto empty = water_target_buffer(at, lookup);
+  CHECK(!empty.ok && empty.at == 0 && empty.why == "the water target has no texture");
+  target[1] = reinterpret_cast<uptr>(texture.data());
+  const auto missing = water_target_buffer(at, lookup);
+  CHECK(!missing.ok && missing.at == 0 && missing.why == "the water target texture has no resource object");
+  texture[4] = 1;
+  const auto refused = water_target_buffer(at, lookup);
+  CHECK(!refused.ok && refused.at == 0 && refused.why == "foreign resource");
+  texture[4] = 2;
+  const auto valid = water_target_buffer(at, lookup);
+  CHECK(valid.ok && valid.at == 0x1234 && valid.why.empty());
 }
 
 TEST(hooks_unknown_build) {

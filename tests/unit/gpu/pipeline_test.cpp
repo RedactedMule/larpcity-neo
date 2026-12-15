@@ -8,19 +8,25 @@
 
 #include <atomic>
 #include <barrier>
+#include <bit>
 #include <thread>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <set>
 #include <string>
 #include <vector>
 
 #include "check.h"
+#include "larp/shader/native.h"
+#include "larp/gpu/pipeline_ahead.h"
 #include "larp/gpu/pipeline_neighbors.h"
+#include "larp/gpu/pipeline_seed.h"
 #include "larp/gpu/live_pipeline.h"
 #include "larp/core/hash.h"
+#include "larp/core/pipeline_note.h"
 #include "larp/gpu/mesh_pair.h"
 #include "larp/gpu/device.h"
 #include "larp/gpu/pipeline_parts.h"
@@ -39,7 +45,7 @@ namespace {
 
 template <class F>
 F at(ob::This o, usize slot) {
-  return reinterpret_cast<F>(o->table()[slot]);
+  return std::bit_cast<F>(o->table()[slot]);
 }
 u32 let_go(ob::This o) { return at<u32 (*)(ob::This)>(o, 2)(o); }
 
@@ -132,6 +138,7 @@ void fresh_pipeline_cache() {
   for (const auto& entry : std::filesystem::directory_iterator(cache_dir(), ec))
     if (entry.path().filename() != "shaders") old.push_back(entry.path());
   for (const Path& path : old) std::filesystem::remove_all(path, ec);
+  std::filesystem::create_directories(cache_dir());
   pl::use_pipeline_cache(cache_dir());
 }
 
@@ -311,10 +318,23 @@ TEST(gpu_pipeline_queue_takes_the_asked_for_first) {
 
 TEST(gpu_direct_word_plan_without_list_srv) {
   pl::Translated t;
+  t.host.stage = shader::HwStage::Cs;
   t.host.user_data.push_back({12, 3, static_cast<shader::RootType>(shader::resource::kUserTableWord), 8});
   const auto plan = pl::Plan::of(t);
   CHECK(plan.lists && plan.tables.size() == 1 && plan.tables.front().slot == 3);
+  CHECK(plan.cpu_table_words);
   CHECK(pl::root_dwords(t.host, nullptr) == 16);
+  t.host.root_srvs = {gpu::kSlotTables};
+  CHECK(!pl::Plan::of(t).cpu_table_words);
+  t.host.root_srvs.clear();
+  t.host.user_data.push_back({1, 3, shader::RootType::Table, 0});
+  CHECK(!pl::Plan::of(t).cpu_table_words);
+  t.host.user_data.pop_back();
+  t.host.table_cbvs.push_back({4, 0, 8, 0});
+  CHECK(!pl::Plan::of(t).cpu_table_words);
+  t.host.table_cbvs.clear();
+  t.host.stage = shader::HwStage::Ps;
+  CHECK(!pl::Plan::of(t).cpu_table_words);
 }
 
 TEST(gpu_table_cbv_plan_and_root_budget) {
@@ -558,6 +578,11 @@ TEST(gpu_pipeline_live_ownership_and_retry) {
   }
   CHECK(made == 1);
   for (const auto& p : owners) CHECK(p && p == owners[0]);
+  {
+    const pl::blobs::detail::CachedOnly only;
+    CHECK(!pl::blobs::detail::warming().first);  // host live-sharing gate
+    CHECK(cache.acquire(7, create) == owners[0] && made == 1);
+  }
   auto other = cache.acquire(8, create);
   CHECK(other && other != owners[0]);
   auto last = owners[0];
@@ -600,10 +625,15 @@ TEST(gpu_pipeline_host_pipelines_by_the_workers) {
   const ob::This dev = gpu::device::device();
   using Compute = ob::Hresult (*)(ob::This, const pl::ComputeHead*, const ob::Iid*, ob::This*);
   using Stream = ob::Hresult (*)(ob::This, const pl::StreamDesc*, const ob::Iid*, ob::This*);
+  // The worker pool and menu hold may have already run in another test.
+  pl::make::detail::set_phases_done(false);
+  pl::make::detail::forget_world_frames();
   const auto before = pl::make::detail::counts();
+  const auto before_warmup = pl::blobs::in_play_counts();
+  const auto worker_before = pl::blobs::worker_in_play_counts();
   const u64 made = pl::blobs::made(), loaded = pl::blobs::loaded();
 
-  // A compute pipeline is made by a worker and kept.
+  // A compute pipeline is made by a worker during warmup and kept.
   const auto c = container(0x300);
   const pl::ComputeHead head{nullptr, {c.data(), c.size()}};
   ob::This compute = nullptr;
@@ -614,6 +644,8 @@ TEST(gpu_pipeline_host_pipelines_by_the_workers) {
   CHECK(host->compute && host->pso != nullptr && host->root != nullptr && host->stages.size() == 1);
   CHECK(host->name == pl::named(pl::shaders_of(compute)) && !host->stages[0].user_data);
   CHECK(pl::blobs::made() == made + 1 && pl::quad_pipeline(compute) == nullptr);
+  CHECK(pl::blobs::in_play_counts() == before_warmup);
+  CHECK(pl::blobs::worker_in_play_counts() == worker_before);
   // A second owner takes either a fresh driver object from disk or the
   // resident one. Blob accounting must reflect only actual driver calls.
   const bool sharing = pl::detail::env("LARP_SHARE_LIVE_PSO") == "1";
@@ -655,9 +687,29 @@ TEST(gpu_pipeline_host_pipelines_by_the_workers) {
 
   // The pipeline an earlier run listed (the created-lists test) was queued at
   // the first creation; with the queue empty the title gets its input.
-  CHECK(until([] { return pl::make::detail::listed_queued() && pl::making() == 0 && !pl::holding_input(); }));
+  REQUIRE(until([] { return pl::make::detail::listed_queued() && pl::making() == 0 && !pl::holding_input(); }));
   CHECK(pl::host_counts()[3] == 0);
   pl::wait_until_all_made();
+
+  // The first high-draw frames establish play. A new graphics PSO is
+  // compiled by a worker, without a draw asking the title thread to make it.
+  const auto play_stream = graphics_stream(vs, ps, 1);
+  const pl::StreamDesc play_desc{sizeof play_stream, reinterpret_cast<const u8*>(&play_stream)};
+  const auto before_play = pl::blobs::in_play_counts();
+  ob::This play_graphics = nullptr;
+  pl::note_gameplay_frames(120);
+  CHECK(pl::make::world_loaded());
+  const auto play_result = at<Stream>(dev, 86)(dev, &play_desc, &pl::kPipelineIids[0], &play_graphics);
+  const bool play_finished = until([] { return pl::making() == 0; });
+  pl::make::detail::forget_world_frames();
+  REQUIRE(play_result == 0 && play_graphics != nullptr && play_finished);
+  const auto after_play = pl::blobs::in_play_counts();
+  const auto worker_after = pl::blobs::worker_in_play_counts();
+  CHECK(worker_after.first == worker_before.first && worker_after.second.n == worker_before.second.n + 1);
+  CHECK(pl::blobs::made() == made + 3);
+  CHECK(after_play.first == before_play.first && after_play.second.n == before_play.second.n + 1);
+  if (play_graphics != nullptr) CHECK(let_go(play_graphics) == 0);
+
   pl::save_pipeline_cache();
   CHECK(pl::removal_note().starts_with("pipelines: "));
   CHECK(let_go(compute) == 0 && let_go(graphics) == 0 && let_go(twice) == 0);
@@ -666,6 +718,8 @@ TEST(gpu_pipeline_host_pipelines_by_the_workers) {
   // root signatures shared by their bytes and the device's other interface
   // (kept for the process outside tests), then the device.
   pl::make::detail::forget_shared();
+  pl::manifest::detail::detach_loaded();
+  CHECK(pl::manifest::mode() == pl::manifest::Mode::Off);
   pl::detail::forget_host();
   CHECK(g_host->Release() == held_by_others);
   g_host = nullptr;
@@ -677,24 +731,33 @@ namespace {
 namespace fs = std::filesystem;
 
 // A folder of a test's own under the temporary folder, empty.
+// Removes `dir` behind \\?\: fs::remove_all stops at the first entry past
+// MAX_PATH, and the blob store's entries may be (a deep temporary folder).
+void remove_tree(const Path& dir) {
+  std::error_code ec;
+  fs::remove_all(Path(L"\\\\?\\" + fs::absolute(dir).lexically_normal().native()), ec);
+}
 Path scratch(std::string_view name) {
   const Path dir = check::temp_dir() / "larp-unit-pipeline-test-scratch" / name;
+  remove_tree(dir);
   std::error_code ec;
-  fs::remove_all(dir, ec);
   fs::create_directories(dir, ec);
   return dir;
 }
-void drop_scratch() {
-  std::error_code ec;
-  fs::remove_all(check::temp_dir() / "larp-unit-pipeline-test-scratch", ec);
-}
+void drop_scratch() { remove_tree(check::temp_dir() / "larp-unit-pipeline-test-scratch"); }
 
+// `path` behind \\?\ from 248 characters on, as the blob store opens its
+// entries, so a deep temporary folder's entries are read and written.
+Path long_form(const Path& path) {
+  if (path.native().size() < MAX_PATH - 12 || path.native().starts_with(L"\\\\?\\")) return path;
+  return Path(L"\\\\?\\" + fs::absolute(path).lexically_normal().native());
+}
 std::string read_text(const Path& path) {
-  std::ifstream in(path, std::ios::binary);
+  std::ifstream in(long_form(path), std::ios::binary);
   return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 void write_text(const Path& path, std::string_view text, bool append = false) {
-  std::ofstream out(path, std::ios::binary | (append ? std::ios::app : std::ios::trunc));
+  std::ofstream out(long_form(path), std::ios::binary | (append ? std::ios::app : std::ios::trunc));
   out.write(text.data(), static_cast<std::streamsize>(text.size()));
 }
 std::span<const u8> bytes_of(std::string_view text) { return {reinterpret_cast<const u8*>(text.data()), text.size()}; }
@@ -852,6 +915,46 @@ TEST(gpu_pipeline_title_samplers_are_distinct) {
   CHECK(sm::identity() == "unordered" && sm::places(nullptr, std::span(&s, 1)).empty() && !sm::take_run_own());
 }
 
+// As in pipeline_host, the sampler places extend the root bytes only for
+// naming a cached blob. The same serialized signature must skip a pre-generation
+// entry, while pipelines without static samplers keep their existing key.
+TEST(gpu_pipeline_sampler_generation_separates_blob_names) {
+  namespace sm = pl::samplers::detail;
+  namespace mf = pl::manifest;
+  constexpr std::array<u8, 3> signature{1, 2, 3};
+  constexpr std::array<u8, 2> code{4, 5};
+  const std::span<const u8> stages[] = {code};
+  const auto named = [&](std::span<const u8> places) {
+    std::vector<u8> root(signature.begin(), signature.end());
+    root.insert(root.end(), places.begin(), places.end());
+    return pl::blobs::name("compute", root, stages, "");
+  };
+  CHECK(named(sm::encode({})) == pl::blobs::name("compute", signature, stages, ""));
+
+  constexpr std::string_view tag = "sampler places";
+  constexpr std::string_view key = "0123456789abcdef0123456789abcdef";
+  for (const u32 place : {0u, 1u, 7u, 24u}) {
+    std::vector<u8> legacy(tag.begin(), tag.end());
+    legacy.insert(legacy.end(), {static_cast<u8>(place), 0, 0, 0});
+    std::vector<u8> generation_one(tag.begin(), tag.end());
+    generation_one.insert(generation_one.end(), {1, 0, 0, 0, static_cast<u8>(place), 0, 0, 0});
+    const sm::Place fixed[] = {{place, std::nullopt}};
+    const auto previous = named(legacy);
+    const auto current = named(sm::encode(fixed));
+    CHECK(current == named(generation_one) && current != previous);
+
+    mf::Entries entries;
+    CHECK(mf::detail::described_into(entries, key, previous, false));
+    CHECK(mf::detail::described_into(entries, key, current, false));
+    REQUIRE(entries.size() == 1);
+    CHECK(pl::detail::hex(entries.begin()->second) == current);
+    const sm::Place local[] = {{place, sm::RunNumber{9, 0}}};
+    const auto run_only = named(sm::encode(local));
+    CHECK(run_only != current);
+    CHECK(mf::detail::described_into(entries, key, run_only, true) && entries.empty());
+  }
+}
+
 // ---- pipeline/manifest.rs ----
 
 TEST(gpu_pipeline_warm_manifest) {
@@ -913,9 +1016,13 @@ TEST(gpu_pipeline_warm_manifest) {
   REQUIRE(env.size() == 4);
   CHECK(env[0].first == "LARP_PRELOADX" && env[1].first == "LARP_SHADER_REPLACE" &&
         env[2].first == "Larp_Pipeline_Blobs" && env[3].first == "VKD3D_CONFIG");
+  CHECK(!mf::detail::affects_blobs("LARP_COMMITTED_GUARD"));
+  CHECK(!mf::detail::affects_blobs("larp_committed_guard"));
+  CHECK(mf::detail::affects_blobs("LARP_COMMITTED_GUARD_EXTRA"));
   for (const std::string_view input : shader::kSwitches) CHECK(mf::detail::affects_blobs(input));
   CHECK(mf::detail::affects_blobs("LARP_SHADER_REPLACE") && mf::detail::affects_blobs("LARP_PIPELINE_BLOBS"));
   CHECK(!mf::detail::affects_blobs("LARP_TRACY_FINE") && !mf::detail::affects_blobs("LARP_TRACY_WAIT"));
+  CHECK(!mf::detail::affects_blobs("LARP_EXPOSURE_WAIT"));
 
   // The file round-trips and reads safely.
   const auto name = [](u8 n) {
@@ -1024,7 +1131,7 @@ std::string entry_bytes(std::string_view blob) {
 }
 void write_entry(const Path& folder, std::string_view blob) {
   std::error_code ec;
-  fs::create_directories(entry_path(folder).parent_path(), ec);
+  fs::create_directories(long_form(entry_path(folder).parent_path()), ec);
   write_text(entry_path(folder), entry_bytes(blob));
 }
 bool persisted(const bl::detail::Store& store, std::string_view blob) {
@@ -1038,11 +1145,18 @@ struct Driver {
   std::vector<std::string> calls;
   // Whether the creation was passed over.
   bool request(const bl::detail::Store& store, std::string_view own, bool warmup) {
+    return request(&store, own, warmup);
+  }
+  bool request(const bl::detail::Store* store, std::string_view own, bool warmup) {
     void* out = nullptr;
+    const crash::PipelineScope parent("pipeline setup", "test");
+    bl::label("test");
     const auto [hr, skipped] = bl::unless_on_disk(warmup, [&] {
       return bl::detail::pipeline_in(
-          &store, kPso, "graphics",
+          store, kPso, "graphics",
           [&](const std::vector<u8>* cached, void** pso) -> ob::Hresult {
+            CHECK(std::string_view(crash::pipeline_note.data()) ==
+                  (cached ? "graphics cached test" : "graphics fresh test"));
             if (cached == nullptr) {
               calls.emplace_back("compiled");
             } else if (const std::string had(cached->begin(), cached->end()); had == own) {
@@ -1061,6 +1175,8 @@ struct Driver {
           },
           &out);
     });
+    CHECK(std::string_view(crash::pipeline_note.data()) == "pipeline setup test");
+    bl::label("");
     std::string* const made = static_cast<std::string*>(out);
     if (skipped)
       CHECK(hr == bl::kAbort && made == nullptr);
@@ -1097,6 +1213,55 @@ void a_b_a(std::string_view name, const bl::WindowsIdentity& identity_b) {
   }
 }
 }  // namespace
+
+TEST(gpu_pipeline_blobs_write_when_only_the_final_name_fits) {
+  const auto id = identity_a();
+  const Path root = check::temp_dir() / "long-blob";
+  const auto scope = bl::detail::store_entries(*disk_store(root, id));
+  REQUIRE(scope.has_value());
+  const usize base = entry_path(*scope).native().size();
+  // Keep the final path just under MAX_PATH. A PID appended to it overflows.
+  constexpr usize target = 257;
+  Path padded = root;
+  if (base < target) padded += std::string(target - base, 'd');
+  const auto store = disk_store(padded, id);
+  REQUIRE(entry_path(*bl::detail::store_entries(*store)).native().size() == std::max(target, base));
+  Driver driver;
+  CHECK(!driver.request(*store, kBlobA, true) && driver.called({"compiled"}));
+  REQUIRE(persisted(*store, kBlobA));
+  CHECK(driver.request(*store, kBlobA, true) && driver.called({}));
+}
+
+// An entry past MAX_PATH is written and read back, as Rust's std::fs does
+// it (a cache folder deep enough that its entries are 300 characters).
+TEST(gpu_pipeline_blobs_write_and_read_past_max_path) {
+  const auto id = identity_a();
+  const Path root = scratch("blobs-long-path");
+  const usize base = entry_path(*bl::detail::store_entries(*disk_store(root, id))).native().size();
+  constexpr usize target = 300;
+  // Folders of 100 characters at most (a folder's name may be up to 255).
+  Path deep = root;
+  for (usize at = base; at < target;) {
+    const usize part = std::min<usize>(target - at, 100);
+    deep /= std::string(part, 'd');
+    at += part + 1;
+  }
+  const u64 written_before = bl::detail::counts().written;
+  {
+    const auto store = disk_store(deep, id);
+    REQUIRE(entry_path(*bl::detail::store_entries(*store)).native().size() >= target);
+    Driver driver;
+    CHECK(!driver.request(*store, kBlobA, true) && driver.called({"compiled"}));
+    REQUIRE(until([] { return bl::detail::counts().queue == 0; }));
+  }
+  CHECK(bl::detail::counts().written >= written_before + 1);
+  // A store made now has nothing queued: a warmup hit is the entry on disk.
+  const auto again = disk_store(deep, id);
+  Driver driver;
+  CHECK(driver.request(*again, kBlobA, true) && driver.called({}));
+  CHECK(!driver.request(*again, kBlobA, false) && driver.called({"accepted " + std::string(kBlobA)}));
+  drop_scratch();
+}
 
 TEST(gpu_pipeline_blobs_are_scoped_by_adapter_driver_and_capture) {
   auto other = identity_a();
@@ -1229,6 +1394,255 @@ TEST(gpu_pipeline_blobs_corrupt_or_refused_is_repaired_once) {
   }
   CHECK(bl::take_last_name() == std::optional<std::string>(kPso) && !bl::take_last_name());
   drop_scratch();
+}
+
+TEST(gpu_pipeline_history_saves_share_one_interval_during_a_stalled_frame) {
+  bl::detail::SaveInterval interval;
+  std::atomic<int> saves{0};
+  const auto enqueue = [&] {
+    saves.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  };
+  const auto drawn = [] { return true; };
+  const auto clean = [] { return false; };
+  interval.request(19'999, 0, drawn, enqueue);
+  interval.request(20'000, 0, clean, enqueue);
+  CHECK(saves.load() == 0);
+  {
+    std::vector<std::jthread> waiters;
+    for (int i = 0; i < 8; ++i) {
+      waiters.emplace_back([&] { interval.request(20'000, 0, drawn, enqueue); });
+    }
+  }
+  CHECK(saves.load() == 1);
+  interval.request(19'900, 0, drawn, enqueue);  // Another thread sampled its clock earlier.
+  interval.request(39'999, 0, drawn, enqueue);
+  CHECK(saves.load() == 1);
+  interval.request(40'000, 0, drawn, enqueue);
+  interval.request(60'000, 1, clean, enqueue);  // New blobs, no new catalog keys.
+  interval.request(80'000, 1, clean, enqueue);
+  CHECK(saves.load() == 3);
+  interval.request(80'000, 2, clean, [] { return false; });
+  interval.request(80'001, 2, clean, enqueue);
+  CHECK(saves.load() == 3);
+  interval.request(100'000, 2, clean, enqueue);
+  CHECK(saves.load() == 4);
+}
+
+TEST(gpu_pipeline_wait_reports_file_backed_load_and_overlapping_creation) {
+  const auto store = disk_store(scratch("blobs-wait-file"), identity_a());
+  const auto entries = bl::detail::store_entries(*store);
+  REQUIRE(entries.has_value());
+  write_entry(*entries, kBlobA);
+  bl::WaitCreations title;
+  bool created = false;
+  int token = 0;
+  void* out = nullptr;
+  const auto hr = bl::in_play(
+      [&] {
+        return bl::detail::pipeline_in(
+            store.get(), kPso, "graphics",
+            [&](const std::vector<u8>* cached, void** pso) -> ob::Hresult {
+              if (!cached) return ob::kInvalidArg;
+              // This worker finishes before the cached call returns. Neither
+              // an entry nor an exit snapshot alone can see it.
+              std::jthread worker([&] {
+                int other = 0;
+                void* made = nullptr;
+                const auto result = bl::detail::pipeline_in(
+                    nullptr, kPso, "compute",
+                    [&](const std::vector<u8>*, void** target) {
+                      *target = &other;
+                      return ob::kOk;
+                    },
+                    {}, &made);
+                created = result == ob::kOk && made == &other;
+              });
+              worker.join();
+              *pso = &token;
+              return ob::kOk;
+            },
+            {}, &out);
+      },
+      &title);
+  CHECK(hr == ob::kOk && out == &token && created);
+  CHECK(title.loaded == 1 && title.file_loads == 1 && title.compiled == 0);
+  CHECK(title.other_scopes >= 1 && title.callback_us <= title.loaded_us);
+  drop_scratch();
+}
+
+TEST(gpu_pipeline_wait_creations_are_local_to_the_active_make) {
+  const auto workers = bl::worker_in_play_counts();
+  Driver driver;
+  const auto store = memory_store(scratch("blobs-title-wait"), kCap);
+  bl::WaitCreations cold, warm, fallback;
+  const auto before = bl::in_play_counts();
+  bl::in_play(
+      [&] {
+        bl::in_play([&] { driver.request(*store, kBlobA, false); }, &cold);
+        // An in-play worker contributes to the totals while the enclosing
+        // title-thread sample records its own calls.
+        bool created = false;
+        std::jthread worker([&] {
+          int token = 0;
+          void* out = nullptr;
+          const auto hr = bl::in_play([&] {
+            return bl::detail::pipeline_in(
+                nullptr, kPso, "graphics",
+                [&](const std::vector<u8>*, void** pso) {
+                  *pso = &token;
+                  return ob::kOk;
+                },
+                {}, &out);
+          }, nullptr, bl::Maker::Worker);
+          created = hr == ob::kOk && out == &token;
+        });
+        worker.join();
+        CHECK(created);
+        driver.request(*store, kBlobA, false);
+      },
+      &warm);
+  CHECK(driver.called({"compiled", "accepted " + std::string(kBlobA)}));
+  CHECK(cold.compiled == 1 && cold.loaded == 0 && cold.loaded_us == 0);
+  CHECK(warm.loaded == 1 && warm.compiled == 0 && warm.compiled_us == 0);
+  CHECK(warm.file_loads == 0 && warm.callback_us <= warm.loaded_us);
+
+  // A refused cached create is not a hit. Only its successful fallback
+  // contributes time. A fast fake driver can take zero microseconds.
+  bl::in_play([&] { driver.request(*store, kBlobB, false); }, &fallback);
+  CHECK(driver.called({"rejected " + std::string(kBlobA), "compiled"}));
+  CHECK(fallback.compiled == 1 && fallback.loaded == 0 && fallback.loaded_us == 0);
+  CHECK(fallback.file_loads == 0 && fallback.callback_us == 0 && fallback.lookup_us == 0 && fallback.other_scopes == 0);
+  const auto after = bl::in_play_counts();
+  CHECK(after.first.n == before.first.n + 1 && after.second.n == before.second.n + 3);
+  const auto worker_end = bl::worker_in_play_counts();
+  CHECK(worker_end.first == workers.first && worker_end.second.n == workers.second.n + 1);
+  // A successful cached creation on a worker belongs to both totals.
+  // Restoring the previous scope excludes the next request.
+  bl::in_play([&] { driver.request(*store, kBlobB, false); }, nullptr, bl::Maker::Worker);
+  const auto cached = bl::worker_in_play_counts();
+  CHECK(cached.first.n == workers.first.n + 1 && cached.second == worker_end.second);
+  const auto all = bl::in_play_counts();
+  CHECK(all.first.n == after.first.n + 1 && all.second == after.second);
+  driver.request(*store, kBlobB, false);
+  CHECK(bl::in_play_counts() == all && bl::worker_in_play_counts() == cached);
+  CHECK(bl::take_last_name() == std::optional<std::string>(kPso));
+  drop_scratch();
+}
+
+TEST(gpu_pipeline_ahead_requires_a_valid_blob_and_driver_acceptance) {
+  const Path root = scratch("blobs-ahead");
+  Driver driver;
+  const auto probe = [&](const bl::detail::Store* store) {
+    const bl::detail::CachedOnly only;
+    return driver.request(store, kBlobA, false);
+  };
+  const auto before = bl::made();
+  const auto loaded = bl::loaded();
+  const auto passed = bl::passed_over_count();
+  const auto skipped = pl::manifest::skipped();
+  CHECK(probe(nullptr) && driver.called({}));  // blobs disabled
+  CHECK(!bl::take_last_name());
+  for (bool pix : {false, true}) {
+    auto id = identity_a();
+    id.pix = pix;
+    const auto store = disk_store(root, id);
+    const auto folder = *bl::detail::store_entries(*store);
+    CHECK(probe(store.get()) && driver.called({}));  // missing
+    write_entry(folder, kBlobA);
+    std::string damaged = entry_bytes(kBlobA);
+    damaged.back() ^= 1;
+    write_text(entry_path(folder), damaged);
+    CHECK(bl::detail::store_on_disk(*store, kPso));
+    CHECK(probe(store.get()) && driver.called({}));  // present, bad digest
+    CHECK(!bl::take_last_name());
+    write_entry(folder, kBlobB);
+    CHECK(probe(store.get()) && driver.called({"rejected " + std::string(kBlobB)}));
+    CHECK(!bl::take_last_name() && read_text(entry_path(folder)) == entry_bytes(kBlobB));
+    write_entry(folder, kBlobA);
+    CHECK(!probe(store.get()) && driver.called({"accepted " + std::string(kBlobA)}));
+    CHECK(bl::take_last_name() == std::optional<std::string>(kPso));
+  }
+  CHECK(bl::made() == before && bl::loaded() == loaded + 2);
+  CHECK(bl::passed_over_count() == passed && pl::manifest::skipped() == skipped);
+  // A successful HRESULT without a PSO must also stop mesh fallback.
+  const auto store = disk_store(root, identity_a());
+  {
+    const bl::detail::CachedOnly only;
+    usize calls = 0;
+    void* out = nullptr;
+    const auto hr = bl::detail::pipeline_in(
+        store.get(), kPso, "mesh",
+        [&](const std::vector<u8>* cached, void**) -> ob::Hresult {
+          CHECK(cached != nullptr);
+          ++calls;
+          return ob::kOk;
+        },
+        {}, &out);
+    CHECK(hr == bl::kAbort && calls == 1 && out == nullptr && bl::passed_over());
+    CHECK(!bl::take_last_name());
+  }
+  CHECK(!bl::passed_over());
+  const auto memory = memory_store(root, kCap);
+  CHECK(probe(memory.get()) && driver.called({}));
+  CHECK(!driver.request(*memory, kBlobA, false) && driver.called({"compiled"}));
+  CHECK(!probe(memory.get()) && driver.called({"accepted " + std::string(kBlobA)}));
+  // A later ordinary request still repairs a refused entry.
+  CHECK(!driver.request(*store, kBlobB, false));
+  CHECK(driver.called({"rejected " + std::string(kBlobA), "compiled"}) && persisted(*store, kBlobB));
+  (void)bl::take_last_name();
+  drop_scratch();
+}
+
+TEST(gpu_pipeline_ahead_miss_hands_off_without_losing_real_requests) {
+  using namespace pl::make;
+  namespace d = pl::make::detail;
+  for (const auto hint : {WarmHint::None, WarmHint::Neighbor, WarmHint::World}) {
+    for (const bool before_release : {false, true}) {
+      Driver driver;
+      d::Queue q;
+      const auto p = pending("vertex", "ahead probe");
+      REQUIRE(p->claim_inline());
+      REQUIRE(!p->select_warmup(WarmHint::Family));
+      REQUIRE(p->release_if_unasked(false));
+      REQUIRE(q.push(p, kQueued) == std::optional(true) && q.pop(2) == p);
+      const auto request = [&] {
+        if (hint == WarmHint::None)
+          p->asked.store(42);
+        else
+          (void)p->select_warmup(hint);
+        return q.push(p, hint == WarmHint::None ? kRequested : kQueued);
+      };
+      bool resumed = false;
+      {
+        const d::Making maker(p->maker, 3);
+        const bool kept = ahead::detail::load_or_handoff(
+            *p,
+            [&] {
+              if (before_release) CHECK(!request());
+              const bool miss = driver.request(nullptr, kBlobA, false);
+              CHECK(miss && driver.called({}));
+              return !miss;
+            },
+            [&](bool released) {
+              CHECK(released != before_release);
+              CHECK(!p->made.get());
+              if (released) {
+                CHECK(!p->warmed.load() && p->deferred.load() && p->queue_state.load() == kNotQueued);
+                CHECK(d::queue_skips_warmed(p->warmed.load(), false, p->deferred.load()));
+                CHECK(request() == std::optional(true) && q.pop(5) == p);
+              }
+              CHECK(p->queue_state.load() == kMaking);
+              CHECK(!driver.request(nullptr, kBlobA, false) && driver.called({"compiled"}));
+              CHECK(p->made.set(std::make_unique<pl::HostPipeline>()));
+              resumed = true;
+            });
+        CHECK(!kept && resumed && p->made.get() && *p->made.get());
+      }
+      CHECK(p->maker.load() == (before_release ? 0u : 6u));
+    }
+  }
+  (void)bl::take_last_name();
 }
 
 TEST(gpu_pipeline_blobs_retained_in_process_keep_to_their_cap) {
@@ -1595,7 +2009,84 @@ TEST(gpu_pipeline_created_seed_is_checked_against_the_files) {
   drop_scratch();
 }
 
+TEST(gpu_pipeline_created_later_saves_preserve_other_writers_and_retry_contention) {
+  const Path dir = scratch("catalog-writers");
+  const auto first = cr::detail::make_catalog(), second = cr::detail::make_catalog();
+  std::set<std::string> expected;
+  const auto note = [&](cr::detail::Catalog& catalog, std::string_view source) {
+    const auto shader = pl::shader("compute", bytes_of(source));
+    cr::Record record(false);
+    record.shader(*shader);
+    const std::vector<std::pair<std::string_view, std::string_view>> named = {{"compute", shader->hash}};
+    const std::string key = pl::make::key_of(named, nullptr);
+    expected.insert(key);
+    cr::detail::note_in(catalog, key, record, pl::Shaders{shader});
+  };
+  const auto saved = [&](cr::detail::Catalog& catalog, usize added) {
+    const auto result = cr::detail::save_in(catalog, dir);
+    return result && result->has_value() && **result == cr::Saved{added, expected.size()};
+  };
+  note(*first, "writer one");
+  REQUIRE(saved(*first, 1));
+  note(*second, "writer two");
+  REQUIRE(saved(*second, 1));
+  const auto list = read_text(dir / cr::kFile), shaders = read_text(dir / cr::kShadersFile);
+  // The first writer's cached append offsets now point inside the other writer's files.
+  note(*first, "writer one again");
+  REQUIRE(saved(*first, 1));
+  CHECK(read_text(dir / cr::kFile).starts_with(list));
+  CHECK(read_text(dir / cr::kShadersFile).starts_with(shaders));
+  note(*second, "writer one again");
+  CHECK(saved(*second, 0));
+
+  // A process that stops between the two appends changes only the shader store.
+  write_text(dir / cr::kShadersFile, std::string_view("\x05\0\0\0spare", 9), true);
+  const auto before = read_text(dir / cr::kFile), store = read_text(dir / cr::kShadersFile);
+  note(*second, "retry after contention");
+  const std::string drawn(32, 'a');
+  cr::detail::note_drawn_in(*second, drawn);
+  cr::detail::note_quad_in(*second, drawn);
+  for (const auto name : {cr::kFile, cr::kShadersFile}) {
+    const HANDLE busy = CreateFileW((dir / name).c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(busy != INVALID_HANDLE_VALUE);
+    const auto blocked = cr::detail::save_in(*second, dir);
+    CHECK(CloseHandle(busy) != 0);
+    CHECK(blocked && !blocked->has_value());
+    CHECK(read_text(dir / cr::kFile) == before && read_text(dir / cr::kShadersFile) == store);
+  }
+  REQUIRE(saved(*second, 1));
+  CHECK(read_text(dir / cr::kShadersFile).starts_with(store));
+  CHECK(read_text(dir / cr::kDrawnFile) == drawn + "\n" && read_text(dir / cr::kQuadsFile) == drawn + "\n");
+  std::set<std::string> actual;
+  auto listed = cr::read_listed(dir, [&](std::shared_ptr<pl::make::Pending> p) {
+    CHECK(actual.insert(p->key()).second);
+    return p;
+  });
+  CHECK(listed && listed->without_shader == 0 && actual == expected);
+  drop_scratch();
+}
+
 // ---- pipeline/make.rs ----
+
+TEST(gpu_pipeline_hold_waits_for_listing_and_a_quiet_queue) {
+  using namespace std::chrono_literals;
+  using pl::make::detail::HoldIdle;
+  const auto start = HoldIdle::Clock::time_point{};
+  HoldIdle idle;
+  // Empty while reading is not the end of warmup, even after a long pause.
+  CHECK(!idle.ready(false, 0, 5, start, 3s));
+  CHECK(!idle.ready(false, 0, 5, start + 4s, 3s));
+  CHECK(!idle.ready(true, 0, 5, start + 5s, 3s));
+  CHECK(!idle.ready(true, 1, 5, start + 8s, 3s));
+  CHECK(!idle.ready(true, 0, 6, start + 9s, 3s));
+  // The last small batch finished entirely between two empty samples.
+  CHECK(!idle.ready(true, 0, 7, start + 12s, 3s));
+  CHECK(!idle.ready(true, 0, 7, start + 14999ms, 3s));
+  CHECK(idle.ready(true, 0, 7, start + 15s, 3s));
+  CHECK(!idle.ready(true, 1, 7, start + 16s, 0ms));
+  CHECK(idle.ready(true, 0, 8, start + 17s, 0ms));
+}
 
 TEST(gpu_pipeline_make_policies) {
   using namespace pl::make;
@@ -1684,6 +2175,218 @@ TEST(gpu_pipeline_make_policies) {
   const auto bad = d::parse_leave_out(" , all,not-a-hash,0x,1234, ");
   CHECK(bad.first.empty() && bad.second == std::vector<std::string>({"all", "not-a-hash", "0x", "1234"}));
   CHECK(d::parse_leave_out(std::nullopt).first.empty() && d::parse_leave_out(" , ").second.empty());
+}
+
+TEST(gpu_pipeline_failed_worker_starts_do_not_consume_steady_slots) {
+  namespace d = pl::make::detail;
+  // Only the last three slots start. The first two successes must stay
+  // when the hold ends, while priority still refers to the original slot.
+  std::vector<larp::usize> staying;
+  const auto successes = d::start_workers(6, [&](larp::usize slot, larp::usize rank) {
+    if (slot < 3) return false;
+    CHECK(!d::leaves(rank, 2, true));
+    if (!d::leaves(rank, 2, false)) staying.push_back(slot);
+    return true;
+  });
+  CHECK(successes == 3);
+  CHECK((staying == std::vector<larp::usize>{3, 4}));
+  CHECK(d::start_workers(4, [](auto, auto) { return false; }) == 0);
+}
+
+TEST(gpu_pipeline_without_workers_hands_off_warmup_to_the_first_draw) {
+  using namespace pl::make;
+  for (bool defer : {false, true}) {
+    const auto p = pending("pixel", "warmer handed back first");
+    REQUIRE(p->claim_inline());
+    REQUIRE(p->release_if_unasked(false, defer));
+    p->asked.store(7);
+    REQUIRE(p->claim_inline());
+    CHECK(p->queue_state.load() == kMaking);
+    CHECK(!p->claim_inline());
+    CHECK(!p->release_if_unasked(false, defer));
+
+    const auto q = pending("pixel", "first draw arrived during warmup");
+    REQUIRE(q->claim_inline());
+    q->asked.store(7);
+    CHECK(!q->claim_inline());
+    CHECK(!q->release_if_unasked(false, defer));
+    CHECK(q->queue_state.load() == kMaking);
+  }
+
+  const auto queued = pending("pixel", "an existing queue owns this request");
+  queued->queue_state.store(kRequested);
+  CHECK(!queued->claim_inline());
+  CHECK(queued->queue_state.load() == kRequested);
+}
+
+TEST(gpu_pipeline_world_load_spends_a_slot_only_on_new_residency) {
+  using namespace pl::make;
+  namespace d = pl::make::detail;
+  std::atomic<u64> marked{0};
+  static std::atomic<bool> low{false};
+  low.store(false);
+  static std::atomic<u64> samples{0};
+  samples.store(0);
+  const auto mark = [&](const std::shared_ptr<Pending>& p) {
+    return d::mark_world_load(*p, marked, low, [] { samples.fetch_add(1); });
+  };
+  const auto resident = pending("pixel", "already resident");
+  REQUIRE(resident->made.set(std::make_unique<pl::HostPipeline>()));
+  const auto failed = pending("pixel", "terminal failure");
+  REQUIRE(failed->made.set(nullptr));
+  const auto asked = pending("pixel", "first ask already wins");
+  asked->asked.store(2);
+  const auto ranked = pending("pixel", "ranked neighbor");
+  ranked->select_warmup(WarmHint::Neighbor);
+  CHECK(!mark(resident) && !mark(failed) && !mark(asked) && !mark(ranked));
+  CHECK(ranked->warm_hint.load() == WarmHint::Neighbor && marked.load() == 0 && samples.load() == 0);
+
+  const auto p = pending("pixel", "deferred then created twice");
+  REQUIRE(p->release_if_unasked(false, true));
+  CHECK(!d::mark_world_load(*p, marked, low, [] { low.store(true); }));
+  CHECK(!mark(p) && p->deferred.load() && marked.load() == 0);
+  low.store(false);
+  CHECK(mark(p) && !mark(p));
+  CHECK(!p->deferred.load() && p->warm_hint.load() == WarmHint::World);
+  CHECK(marked.load() == 1 && samples.load() == 1);
+  CHECK(!p->release_if_unasked(false));
+
+  marked.store(kWorldLoadMax - 1);
+  const auto a = pending("pixel", "last slot a"), b = pending("pixel", "last slot b");
+  a->select_warmup(WarmHint::Family);
+  b->select_warmup(WarmHint::Family);
+  std::barrier start(3);
+  {
+    std::jthread first([&] {
+      start.arrive_and_wait();
+      (void)mark(a);
+    });
+    std::jthread second([&] {
+      start.arrive_and_wait();
+      (void)mark(b);
+    });
+    start.arrive_and_wait();
+  }
+  CHECK(a->wants_residency() != b->wants_residency());
+  CHECK(marked.load() == kWorldLoadMax);
+  CHECK(!mark(pending("pixel", "over budget")) && samples.load() == 1);
+}
+
+TEST(gpu_pipeline_late_residency_survives_both_warmup_orders) {
+  using namespace pl::make;
+  namespace d = pl::make::detail;
+  for (WarmHint hint : {WarmHint::Neighbor, WarmHint::World}) {
+    const auto p = pending("pixel", "selection during a manifest hit");
+    REQUIRE(p->claim_inline());
+    REQUIRE(!p->wants_residency());
+    REQUIRE(p->needs_blob_only(false));
+    CHECK(!p->select_warmup(hint));
+    CHECK(!p->release_if_unasked(false, true));
+    CHECK(!p->release_if_unasked(false));
+    CHECK(p->queue_state.load() == kMaking);
+    CHECK(!p->select_warmup(WarmHint::Family));
+    CHECK(p->warm_hint.load() == hint);
+    CHECK(d::kept_under_commit_guard(p->wants_residency(), false));
+    CHECK(!d::kept_under_commit_guard(p->wants_residency(), true));
+
+    for (bool deferred : {false, true}) {
+      const auto q = pending("pixel", "release followed by a resident request");
+      REQUIRE(q->claim_inline());
+      REQUIRE(q->release_if_unasked(false, deferred));
+      CHECK(q->select_warmup(hint) == deferred);
+      CHECK(!d::queue_skips_warmed(q->warmed.load(), q->wants_residency(), q->deferred.load()));
+      REQUIRE(q->claim_inline());
+      CHECK(!q->release_if_unasked(false));
+    }
+  }
+}
+
+TEST(gpu_pipeline_family_selection_revisits_only_deferred_blobs) {
+  using namespace pl::make;
+  namespace d = pl::make::detail;
+  d::Queue queue;
+  const auto p = pending("pixel", "deferred before selection");
+  REQUIRE(queue.push(p, kQueued) == std::optional(true) && queue.pop(0) == p);
+  const auto eligible_for_ahead = [&] {
+    return ahead::detail::candidate(p->computes(), p->base != nullptr, p->made.get() != nullptr,
+                                    p->warmed.load(), p->asked.load() != kNotAsked, p->queue_state.load() == kNotQueued);
+  };
+  REQUIRE(p->release_if_unasked(false, true));
+  CHECK(!eligible_for_ahead());
+  CHECK(p->queue_state.load() == kNotQueued && !p->warmed.load());
+  CHECK(d::queue_skips_warmed(p->warmed.load(), false, p->deferred.load()));
+  CHECK(!d::queue_skips_warmed(p->warmed.load(), true, p->deferred.load()));
+  CHECK(p->select_warmup(WarmHint::Family));
+  CHECK(p->warm_hint.load() == WarmHint::Family);
+  CHECK(!d::queue_skips_warmed(p->warmed.load(), p->wants_residency(), p->deferred.load()));
+  REQUIRE(queue.push(p, kQueued) == std::optional(true) && queue.pop(0) == p);
+  CHECK(p->needs_blob_only(false) && p->release_if_unasked(false));
+  CHECK(!p->select_warmup(WarmHint::Family));
+  CHECK(p->warmed.load() && !p->deferred.load() && eligible_for_ahead());
+
+  const auto q = pending("pixel", "selection before deferral");
+  REQUIRE(queue.push(q, kQueued) == std::optional(true) && queue.pop(0) == q);
+  CHECK(!q->select_warmup(WarmHint::Family));
+  CHECK(!q->release_if_unasked(false, true));
+  CHECK(q->queue_state.load() == kMaking && q->needs_blob_only(false));
+  CHECK(q->release_if_unasked(false) && q->warmed.load());
+
+  const auto r = pending("pixel", "first draw wins");
+  r->asked.store(5);
+  CHECK(!r->release_if_unasked(false, true));
+  CHECK(!r->deferred.load() && !r->warmed.load() && !r->needs_blob_only(false));
+}
+
+TEST(gpu_pipeline_amd_warmup_commit_hysteresis) {
+  pl::make::detail::WarmupCommit guard;
+  constexpr u64 low = u64{4} << 30;
+  constexpr u64 resume = u64{6} << 30;
+  CHECK(!guard.update(low) && !guard.requested_only(2));
+  CHECK(guard.update(low - 1) && guard.requested_only(2));
+  CHECK(!guard.requested_only(0) && !guard.requested_only(1));
+  CHECK(!guard.update(resume - 1) && guard.requested_only(2));
+  CHECK(guard.update(resume) && !guard.requested_only(2));
+  CHECK(!guard.update(low + 1) && !guard.requested_only(2));
+  CHECK(guard.update(0) && guard.requested_only(3));
+  // Sampling failed or the menu released. Workers can immediately take all lanes.
+  CHECK(guard.update(std::nullopt) && !guard.requested_only(3));
+  CHECK(!guard.update(std::nullopt));
+}
+
+TEST(gpu_pipeline_amd_warmup_low_commit_keeps_jobs_available) {
+  using namespace pl::make;
+  namespace d = pl::make::detail;
+  d::WarmupCommit guard;
+  REQUIRE(guard.update(u64{3} << 30));
+  d::Queue queue;
+  // Programs are interned by bytes. Distinct inputs keep their stages distinct.
+  const auto graphics = pending("vertex", "warmup-vs"), compute = pending("compute", "warmup-cs");
+  REQUIRE(!graphics->computes() && compute->computes());
+  const auto draw = pending("pixel", "asked");
+  for (const auto& p : {graphics, compute, draw}) REQUIRE(queue.push(p, kQueued) == std::optional(true));
+  // The first two slots fail, leaving twelve workers. Even if all ten
+  // extra workers ask first, no job is stranded with one of them.
+  std::vector<usize> active;
+  const auto started = d::start_workers(14, [&](usize slot, usize rank) {
+    if (slot < 2) return false;
+    if (guard.requested_only(rank))
+      CHECK(queue.pop(slot, guard.requested_only(rank)) == nullptr);
+    else
+      active.push_back(slot);
+    return true;
+  });
+  REQUIRE(started == 12 && (active == std::vector<usize>{2, 3}));
+  for (const auto& p : {graphics, compute, draw}) CHECK(p->queue_state.load() == kQueued && p->maker.load() == 0);
+
+  // A promotion still wakes an extra worker. A stale duplicate cannot
+  // let it claim speculative work behind the request.
+  REQUIRE(queue.push(draw, kRequested) == std::optional(false));
+  queue.push_front_requested(draw);
+  CHECK(queue.pop(4, guard.requested_only(2)) == draw && draw->maker.load() == 5);
+  CHECK(queue.pop(5, guard.requested_only(3)) == nullptr);
+  CHECK(queue.pop(active[0], guard.requested_only(0)) == compute);
+  CHECK(queue.pop(active[1], guard.requested_only(1)) == graphics);
+  CHECK(queue.pop(active[0]) == nullptr);
 }
 
 TEST(gpu_pipeline_make_queue_lanes_and_makers) {
@@ -1777,6 +2480,58 @@ TEST(gpu_pipeline_make_queue_lanes_and_makers) {
     p->maker.store(2);
     (void)p->made.set(nullptr);
     CHECK(!d::boost_maker_in(*p, locks, marks, raise) && raised.size() == 1);
+  }
+  {
+    using larp::gpu::pipeline::neighbors::MeshAlternates;
+    MeshAlternates a;
+    int state[10]{};
+    a.note("m", "p", state, 0, false);
+    a.note("m", "p", state, 1, false);
+    a.note("n", "p", state, 2, true);
+    a.note("n", "p", state + 1, 3, false);
+    a.note("n", "p", state + 2, 4, true);
+    CHECK(a.select().empty());
+    a.note("m", "p", state + 3, 5, false);
+    a.note("n", "other", state + 3, 6, true);
+    CHECK(a.select().empty());
+    a.note("n", "p", state + 3, 7, false);
+    const auto hits = a.select();
+    REQUIRE(hits.size() == 1);
+    CHECK(hits[0].shaders == 0 && hits[0].graphics == 4);
+    auto wide = a;
+    for (unsigned i = 4; i < 10; ++i) wide.note("n", "p", state + i, i, true);
+    CHECK(wide.select().empty());
+    auto known = a;
+    known.note("m", "p", state + 2, 8, false);
+    CHECK(known.select().empty());
+    a.note("z", "p", state, 9, true);
+    CHECK(a.select().empty());
+    MeshAlternates bounded;
+    for (unsigned i = 0; i < 100; ++i) {
+      const auto pixel = std::to_string(i);
+      for (unsigned j = 0; j < 2; ++j) {
+        bounded.note("x", pixel, state + j, 1, false);
+        bounded.note("y", pixel, state + j, 2, false);
+      }
+      bounded.note("x", pixel, state + 2, 3, true);
+    }
+    CHECK(bounded.select().size() == 64);
+  }
+  {
+    using larp::gpu::pipeline::neighbors::Families;
+    Families families(2);
+    families.note("mesh:a;pixel:b;", false);
+    families.note("mesh:a;pixel:b;", true);
+    families.note("mesh:a;pixel:c;", false);
+    for (int i = 0; i < 33; ++i) families.note("wide", i == 0);
+    for (int i = 0; i < 32; ++i) families.note("edge", i == 0);
+    CHECK(!families.select("wide", false));
+    CHECK(!families.select("mesh:a;pixel:c;", false));
+    CHECK(!families.select("vertex:a;pixel:b;", false));
+    CHECK(!families.select("mesh:a;pixel:b;", true));
+    CHECK(families.select("mesh:a;pixel:b;", false));
+    CHECK(families.select("edge", false));
+    CHECK(!families.select("edge", false));
   }
   {
     using larp::gpu::pipeline::neighbors::Ranked;
@@ -1892,12 +2647,12 @@ TEST(gpu_pipeline_make_queue_lanes_and_makers) {
           d::passed_over_counted(false, false) == std::pair(false, false));
     // One kept (the world's load) is never passed over by the manifest.
     const auto w = pending("pixel", "world load");
-    w->world.store(true);
-    const bool kept = d::kept_under_commit_guard(w->world.load(), false);
+    w->select_warmup(pl::make::WarmHint::World);
+    const bool kept = d::kept_under_commit_guard(w->wants_residency(), false);
     CHECK(!w->needs_blob_only(kept));
     for (const auto mode : {pl::manifest::Mode::Off, pl::manifest::Mode::On, pl::manifest::Mode::Verify})
       CHECK(pl::manifest::warm_decision(mode, w->needs_blob_only(kept), true, true) == pl::manifest::Warm::Normal);
-    const bool pressed = d::kept_under_commit_guard(w->world.load(), true);
+    const bool pressed = d::kept_under_commit_guard(w->wants_residency(), true);
     CHECK(w->needs_blob_only(pressed) &&
           pl::manifest::warm_decision(pl::manifest::Mode::On, true, true, true) == pl::manifest::Warm::Skip);
   }
@@ -1923,4 +2678,158 @@ TEST(mesh_pair_requires_both_exact_sources_and_intact_outputs) {
   CHECK(!pair::decode(packed, key));
   b[24] = 30;
   CHECK(!pair::decode(pair::encode(key, b, a), key));
+}
+
+TEST(gpu_pipeline_seed) {
+  using pl::DrawSeed;
+  const std::string id(32, 'a');
+  CHECK(DrawSeed::parse(id + "\r\n" + id + "\n").size() == 1);
+  CHECK(DrawSeed::parse(id + "\n" + id).empty());
+  CHECK(DrawSeed::parse(id + "\n" + std::string(32, 'x') + "\n").empty());
+  CHECK(DrawSeed::parse(std::string(34 * DrawSeed::limit + 1, 'x')).empty());
+  const Path folder = scratch("draw-seed");
+  CHECK(DrawSeed::read(folder).bases.empty());
+  write_text(folder / "drawn-pipelines.txt", id + "\n");
+  write_text(folder / "quad-pipelines.txt", id + "\r\n" + std::string(32, 'b') + "\n");
+  const auto loaded = DrawSeed::read(folder);
+  CHECK(loaded.bases.size() == 1 && loaded.bases.contains(id));
+  CHECK(loaded.quads == loaded.bases);
+  write_text(folder / "drawn-pipelines.txt", id);
+  CHECK(DrawSeed::read(folder).quads.empty());
+  drop_scratch();
+  DrawSeed seed;
+  auto key = [](usize i) {
+    const auto digits = std::to_string(i);
+    return std::string(32 - digits.size(), '0') + digits;
+  };
+  pl::SeedOverlap overlap;
+  for (usize i = 0; i < DrawSeed::min_profile; ++i) {
+    seed.bases.emplace(key(i));
+    if (i + 1 < DrawSeed::min_profile) CHECK(overlap.observe(seed, key(i)));
+  }
+  CHECK(!overlap.ready());
+  CHECK(!overlap.observe(seed, id));
+  for (usize i = 0; i < 20; ++i) CHECK(overlap.observe(seed, key(0)));
+  CHECK(!overlap.ready());
+  for (usize i = 1; i < DrawSeed::min_matches; ++i) CHECK(overlap.observe(seed, key(i)));
+  CHECK(overlap.ready());
+  CHECK(!overlap.observe(seed, id));
+}
+
+TEST(gpu_pipeline_sibling_prediction_survives_a_shared_pipeline) {
+  namespace nb = pl::neighbors;
+  auto state = std::make_shared<pl::GraphicsState>();
+  const auto shared = std::make_shared<pl::GraphicsState>();
+  const auto second = std::make_shared<pl::GraphicsState>();
+  const auto missing = std::make_shared<pl::GraphicsState>();
+  second->sample_mask = 1;
+  missing->sample_mask = 2;
+  CHECK(state->describe() == shared->describe() && state.get() != shared.get());
+  const std::weak_ptr<const pl::GraphicsState> interned = state;
+  {
+    nb::ListedStates ids;
+    // The first row came from the title. Its pipeline key matches but its
+    // state lives outside the list's intern table.
+    ids.note(0, state, shared.get());
+    ids.note(1, second, second.get());
+    ids.note(2, state, state.get());
+    CHECK(ids.get(0, shared.get()) == ids.get(2, state.get()));
+    CHECK(ids.get(1, second.get()) == second.get());
+    nb::MeshAlternates plan;
+    plan.note("m", "p", ids.get(0, shared.get()), 0, false);
+    plan.note("m", "p", second.get(), 1, false);
+    plan.note("n", "p", state.get(), 2, false);
+    plan.note("n", "p", second.get(), 3, false);
+    plan.note("n", "p", missing.get(), 4, true);
+    state.reset();
+    CHECK(!interned.expired());
+    const auto selected = plan.select();
+    REQUIRE(selected.size() == 1);
+    CHECK(selected.front().shaders == 0 && selected.front().graphics == 4);
+  }
+  CHECK(interned.expired());
+}
+
+TEST(gpu_pipeline_drawn_family_index_keeps_order_and_limits) {
+  using pl::neighbors::Families;
+  std::vector<std::pair<std::string, bool>> rows{
+      {"unused", false}, {"first", false}, {"second", false}, {"third", false},
+      {"third", true}, {"second", true}, {"first", true}, {"", true}, {"", false}};
+  // A hit at the end of the list still enables the earlier members. Count
+  // every row, including multiple draws and the first undrawn member.
+  for (int i = 0; i < 31; ++i) {
+    rows.emplace_back("edge", false);
+    rows.emplace_back("wide", false);
+  }
+  rows.emplace_back("wide", true);
+  rows.emplace_back("edge", true);
+  rows.emplace_back("wide", true);
+
+  for (usize cap : {0u, 1u, 2u, 4096u}) {
+    Families complete(cap), sparse(cap);
+    std::vector<pl::neighbors::PriorDraw> history;
+    for (const auto& [key, drawn] : rows) {
+      complete.note(key, drawn);
+      history.push_back({drawn, false});
+    }
+    sparse.note_history(history, [&](usize i) -> const std::string& { return rows[i].first; });
+    usize selected = 0;
+    for (const auto& [key, drawn] : rows) {
+      const bool expected = complete.select(key, drawn);
+      CHECK((!drawn && sparse.select(key, false)) == expected);
+      if (expected) ++selected;
+    }
+    CHECK(selected == std::min<usize>(cap, 34));
+  }
+}
+
+TEST(gpu_pipeline_family_profile_overlap) {
+  pl::DrawSeed seed;
+  pl::DrawSeed::Keys local;
+  for (usize i = 0; i < pl::DrawSeed::min_profile; ++i) {
+    local.insert("a" + std::to_string(i));
+    seed.bases.insert("b" + std::to_string(i));
+  }
+  pl::FamilyHistory imported, both, sparse;
+  for (usize i = 0; i < pl::DrawSeed::min_matches; ++i) {
+    CHECK(imported.observe({}, seed, "b" + std::to_string(i)));
+    CHECK(both.observe(local, seed, (i % 2 ? "a" : "b") + std::to_string(i)));
+    CHECK(sparse.observe({"one"}, seed, "one"));
+    CHECK(!sparse.observe(local, seed, "missing"));
+  }
+  CHECK(imported.ready());
+  CHECK(!both.ready());
+  CHECK(!sparse.ready());
+  for (usize i = 0; i < pl::DrawSeed::min_matches; ++i)
+    CHECK(both.observe(local, seed, "a" + std::to_string(i)));
+  CHECK(both.ready());
+}
+
+TEST(gpu_pipeline_store_access) {
+  using Access = pl::detail::StoreAccess;
+  auto program = [](std::initializer_list<u32> words) {
+    shader::NativeProgram p;
+    p.code.resize(words.size() * sizeof(u32));
+    std::memcpy(p.code.data(), words.begin(), p.code.size());
+    return p;
+  };
+  auto classify = [](std::initializer_list<shader::NativeProgram> programs) {
+    return pl::detail::store_access({programs.begin(), programs.size()});
+  };
+  constexpr u32 end = 0xbf810000;
+  const auto buffer = program({0xe0700000, 0, end});
+  const auto image = program({0xf0200000, 0, end});
+  const auto global = program({0xdc708000, 0, end});
+  const auto scratch = program({0xdc704000, 0, end});
+  auto malformed = program({end});
+  malformed.code.push_back(0);
+  CHECK((classify({program({end}), scratch}) == Access{}));
+  CHECK((classify({buffer}) == Access{true, false, false}));
+  CHECK((classify({image}) == Access{false, false, true}));
+  CHECK((classify({buffer, image}) == Access{true, false, true}));
+  CHECK((classify({global}) == Access{true, true, false}));
+  CHECK((classify({program({0xbe802004})}) == Access{true, true, false}));
+  CHECK((classify({image, global}) == Access{true, true, true}));
+  CHECK((classify({buffer, malformed}) == Access{true, true, true}));
+  CHECK((classify({}) == Access{true, true, true}));
 }

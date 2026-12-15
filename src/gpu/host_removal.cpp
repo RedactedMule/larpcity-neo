@@ -27,9 +27,10 @@ RemovalCalls filled(const RemovalCalls& calls) {
   fill(r.page_fault, real.page_fault);
   fill(r.breadcrumbs, real.breadcrumbs);
   fill(r.dred_on, real.dred_on);
+  fill(r.numeric_dred, real.numeric_dred);
   fill(r.shadow_near, real.shadow_near);
   fill(r.near_heaps, real.near_heaps);
-  fill(r.list_of, real.list_of);
+  fill(r.lists_of, real.lists_of);
   fill(r.notes_of, real.notes_of);
   fill(r.pipelines_of, real.pipelines_of);
   fill(r.stored, real.stored);
@@ -113,12 +114,27 @@ std::string debug_set(const std::set<std::string, std::less<>>& items) {
   return out + "}";
 }
 
-// The run whose command list is `list` (none: null or not one of them).
-std::optional<usize> run_of(std::span<const list::HostList* const> runs, const ID3D12GraphicsCommandList* list) {
-  if (list == nullptr) return std::nullopt;
-  for (usize i = 0; i < runs.size(); ++i)
-    if (c().list_of(*runs[i]) == list) return i;
-  return std::nullopt;
+// An auxiliary pointer identifies a possible owner. Multiple
+// owners or roles for a single pointer cannot be resolved from a breadcrumb.
+struct ListMatch {
+  std::optional<usize> owner;
+  std::string_view role;  // Empty for a primary or absent match.
+};
+
+ListMatch match_list(std::span<const DredLists> runs, const ID3D12CommandList* target) {
+  if (!target) return {};
+  ListMatch found{};
+  for (usize i = 0; i < runs.size(); ++i) {
+    const auto& r = runs[i];
+    const std::pair<const ID3D12CommandList*, std::string_view> lists[] = {
+        {r.primary, {}}, {r.prelude, "prelude"}, {r.copyback, "copyback"}, {r.compute_mirror, "compute-mirror"}};
+    for (const auto& [list, role] : lists) {
+      if (list != target) continue;
+      if (found.owner) return {std::nullopt, "ambiguous"};
+      found = {i, role};
+    }
+  }
+  return found;
 }
 
 static_assert(sizeof(D3D12_AUTO_BREADCRUMB_OP) == sizeof(i32));
@@ -177,15 +193,30 @@ void reset_target_views_for_tests() noexcept { views().let_go(); }
 
 }  // namespace detail
 
-std::string removal_data(const Host& host, std::span<const list::HostList* const> runs) {
+namespace {
+
+// Keep the existing per-chain bound. An empty result and a truncated list are both significant.
+// Do not dereference either name or the associated object, which can already have been freed.
+std::string allocation_types(const D3D12_DRED_ALLOCATION_NODE1* node) {
+  std::string out = "[";
+  for (usize i = 0; node != nullptr && i < 8; ++i, node = node->pNext) {
+    if (i != 0) out += ",";
+    out += std::format("{}", static_cast<i32>(node->AllocationType));
+  }
+  if (node != nullptr) out += ",...";
+  return out + "]";
+}
+
+std::string collect_removal_data(const Host& host, std::span<const list::HostList* const> runs, bool lookup_ranges) {
   if (!c().has_dred(host.device)) {
     // vkd3d-proton has only the settings, as stubs: no data.
     return c().dred_on() ? std::string("; no device-removed data from this D3D12") : std::string();
   }
   std::string text;
   std::optional<u64> fault_va;
-  if (const std::optional<D3D12_DRED_PAGE_FAULT_OUTPUT1> fault = c().page_fault(host.device);
-      fault.has_value() && fault->PageFaultVA != 0) {
+  const bool numeric = c().numeric_dred();
+  const auto fault = c().page_fault(host.device);
+  if (fault.has_value() && fault->PageFaultVA != 0) {
     const u64 raw = fault->PageFaultVA;
     // What we name is matched against the address the GPU used: Intel's runtime hands it back cut to 48 bits.
     const u64 va = sign_extended_fault(raw).value_or(raw);
@@ -194,6 +225,18 @@ std::string removal_data(const Host& host, std::span<const list::HostList* const
     if (va != raw) {
       text += std::format(" (read as {:#x}: the runtime gave the address without its sign-extended top 16 bits)", va);
     }
+  }
+  if (numeric) {
+    if (!fault.has_value()) {
+      text += "; page fault query unavailable";
+    } else {
+      if (!fault_va.has_value()) text += "; page fault query returned no address";
+      text += std::format("; DRED allocation types existing={} recently-freed={}",
+                          allocation_types(fault->pHeadExistingAllocationNode),
+                          allocation_types(fault->pHeadRecentFreedAllocationNode));
+    }
+  } else if (fault.has_value() && fault_va.has_value()) {
+    const u64 va = *fault_va;
     const std::pair<const char*, const D3D12_DRED_ALLOCATION_NODE1*> heads[] = {
         {"inside", fault->pHeadExistingAllocationNode},
         {"inside freed", fault->pHeadRecentFreedAllocationNode},
@@ -207,8 +250,11 @@ std::string removal_data(const Host& host, std::span<const list::HostList* const
       }
       if (!names.empty()) text += std::format("; {} {}", what, debug_list(names));
     }
-    text += c().shadow_near(va);
-    text += c().near_heaps(va);
+    // A failing upload or descriptor creation can still own one of these locks.
+    if (lookup_ranges) {
+      text += c().shadow_near(va);
+      text += c().near_heaps(va);
+    }
   }
   // The plain output: the extended one (with marker texts) came back without stopped lists on this host.
   const std::expected<D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT, WinError> crumbs = c().breadcrumbs(host.device);
@@ -217,34 +263,88 @@ std::string removal_data(const Host& host, std::span<const list::HostList* const
     // reason: it is not.
     if (!c().dred_on()) {
       text +=
-          "; no breadcrumbs: device-removed data is off (LARP_D3D12_DRED=1 records the command each list stopped at "
-          "and the faulting address)";
+          "; no breadcrumbs: device-removed data is off (LARP_D3D12_DRED=1 requests command progress and "
+          "page fault details)";
       return text;
     }
-    text += std::format("; no breadcrumbs ({})", error_text(crumbs.error()));
+    const auto reason = numeric ? hresult_text(crumbs.error().code()) : error_text(crumbs.error());
+    text += std::format("; no breadcrumbs ({})", reason);
     return text;
   }
   // Every list's progress (done/count), in the runtime's order.
   std::vector<std::string> progress;
+  std::vector<DredLists> lists;
+  lists.reserve(runs.size());
+  for (const auto* run : runs) lists.push_back(run ? c().lists_of(*run) : DredLists{});
+  // Keep the counter and identity used in the table for the details below.
+  struct Record {
+    const D3D12_AUTO_BREADCRUMB_NODE* node;
+    u32 done;
+    ListMatch match;
+  };
+  std::vector<Record> records;
+  bool matched_aux = false;
+  // DRED retains multiple recordings made with the same command list. A pointer
+  // match alone cannot tell which recording the run's marker notes describe.
+  std::vector<u32> matches(runs.size());
+  usize repeated = 0;
   for (const D3D12_AUTO_BREADCRUMB_NODE* p = crumbs->pHeadAutoBreadcrumbNode; p != nullptr; p = p->pNext) {
     const u32 done = p->pLastBreadcrumbValue != nullptr ? *p->pLastBreadcrumbValue : 0;
-    const std::optional<usize> index = run_of(runs, p->pCommandList);
-    progress.push_back(std::format("{}/{} {}", done, p->BreadcrumbCount,
-                                   index.has_value() ? std::format("Some({})", *index) : std::string("None")));
+    const ListMatch match = match_list(lists, p->pCommandList);
+    records.push_back({p, done, match});
+    std::string label = "None";
+    if (match.owner && match.role.empty()) {
+      if (++matches[*match.owner] == 2) ++repeated;
+      label = std::format("Some({})", *match.owner);
+    } else if (match.owner) {
+      matched_aux = true;
+      label = std::format("Aux({} owner={})", match.role, *match.owner);
+    } else if (!match.role.empty()) {
+      label = "Ambiguous";
+    }
+    const std::string completed = p->pLastBreadcrumbValue ? std::to_string(done) : "?";
+    progress.push_back(std::format("{}/{} {}", completed, p->BreadcrumbCount, label));
   }
   text += std::format("; breadcrumbs (done/count, list) {}", debug_list(progress));
-  // No list in flight and no faulting address: the GPU was not stopped in a command of ours.
-  if (progress.empty() && !fault_va.has_value()) {
-    text +=
-        "; no list was in flight and no page fault: the device was removed outside our command lists (on NVIDIA "
-        "check the shader heap: larp.exe nv-profile)";
+  if (matched_aux) {
+    text += "; auxiliary matches indicate possible owner runs. DRED can retain earlier recordings";
   }
-  for (const D3D12_AUTO_BREADCRUMB_NODE* p = crumbs->pHeadAutoBreadcrumbNode; p != nullptr; p = p->pNext) {
-    const u32 done = p->pLastBreadcrumbValue != nullptr ? *p->pLastBreadcrumbValue : 0;
+  if (repeated != 0) {
+    text += std::format("; DRED list indices matching multiple records={}. Recording identities are uncertain", repeated);
+  }
+  if (!numeric && progress.empty() && !fault_va.has_value()) {
+    text += "; DRED returned no command lists or page fault address. The failing operation is unknown";
+  }
+  // DRED can report many lists with no completed operations, including queued work. Keep the
+  // full progress table and every partial list. Limit the speculative details for zero progress.
+  constexpr usize kZeroDetails = 8;
+  usize without_progress = 0;
+  for (const auto& [p, done, match] : records) {
     if (done < p->BreadcrumbCount && p->pCommandHistory != nullptr) {
+      if (done == 0 && ++without_progress > kZeroDetails) continue;
+      if (match.owner && !match.role.empty())
+        text += std::format("; DRED {} list (possible owner {})", match.role, *match.owner);
+      const char* label = p->pLastBreadcrumbValue == nullptr ? "progress counter unavailable for a list, "
+                          : done == 0 ? "no progress reported for a list, " : "a list stopped at command ";
+      const std::string completed = p->pLastBreadcrumbValue ? std::to_string(done) : "?";
+      // DRED retains the last 64K operations in a ring, even as the count
+      // keeps increasing. Once wrapped, marker ordinals no longer line up
+      // with our notes. Report only a retained op, never an overwritten one.
+      constexpr u32 kHistory = 65536;
+      if (p->BreadcrumbCount > kHistory) {
+        text += std::format("; {}{} of {}", label, completed, p->BreadcrumbCount);
+        if (done < p->BreadcrumbCount - kHistory) {
+          text += " (history overwritten)";
+        } else {
+          text += std::format(" (op {} in wrapped history)", static_cast<i32>(p->pCommandHistory[done % kHistory]));
+        }
+        continue;
+      }
       const std::span<const i32> history(reinterpret_cast<const i32*>(p->pCommandHistory), p->BreadcrumbCount);
-      text += std::format("; a list stopped at command {} of {} (op {})", done, p->BreadcrumbCount, history[done]);
-      const std::optional<usize> run = run_of(runs, p->pCommandList);
+      text += std::format("; {}{} of {} (op {})", label, completed, p->BreadcrumbCount, history[done]);
+      // An auxiliary list has its own marker ordering. Never borrow the primary list's
+      // notes or pipelines for it, for an ambiguous match, or in numeric mode.
+      const std::optional<usize> run = numeric || !match.role.empty() ? std::nullopt : match.owner;
       // The k-th marker command is the k-th note.
       std::vector<std::pair<u32, std::string>> markers;
       if (run.has_value()) {
@@ -265,8 +365,21 @@ std::string removal_data(const Host& host, std::span<const list::HostList* const
       }
     }
   }
+  if (without_progress > kZeroDetails) {
+    text += std::format("; {} lists with command history and no reported progress. Showing details for the first {}. "
+                        "Their first operation does not identify the cause of removal",
+                        without_progress, kZeroDetails);
+  }
   return text;
 }
+
+}  // namespace
+
+std::string removal_data(const Host& host, std::span<const list::HostList* const> runs) {
+  return collect_removal_data(host, runs, true);
+}
+
+std::string early_removal_data(const Host& host) { return collect_removal_data(host, {}, false); }
 
 std::optional<std::string> log_messages(const Host& host) {
   void* queue = host.messages;

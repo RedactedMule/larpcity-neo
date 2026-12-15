@@ -1,6 +1,8 @@
 // See gpu/draw.h. Port of larp-gpu draw.rs at 06c7b857, gpu-draw-2: the
 // state that needs no host.
 #include "larp/gpu/draw.h"
+#include "larp/gpu/host_list.h"
+#include "larp/gpu/tablefill.h"
 
 #include <algorithm>
 #include <cmath>
@@ -22,7 +24,11 @@ DrawHooks g_hooks;
 usize side(bool compute) noexcept { return compute ? 1 : 0; }
 
 void add(u32 counter, u64 by) {
-  if (g_hooks.tablefill_add != nullptr) g_hooks.tablefill_add(counter, by);
+  const auto fn = g_hooks.tablefill_add;
+  if (fn == tablefill::draw_add) [[likely]]
+    tablefill::draw_add(counter, by);
+  else if (fn)
+    fn(counter, by);
 }
 
 }  // namespace
@@ -48,7 +54,7 @@ u64 dispatched() noexcept { return counters::dispatched.load(kRelaxed); }
 // ---- Built, SlotTable ----
 
 void Built::reuse() {
-  constants.clear();
+  constants.clear_bounded(kKeepBytes);
   made = false;
   prior = false;
   owed = 0;
@@ -106,12 +112,12 @@ void Seen::begin(const HostList* host, u64 live_now) {
     clear();
     live = live_now;
   }
-  const u64 id = g_hooks.host_list_id(host);
+  const u64 id = list::draw_query<list::draw_id>(g_hooks.host_list_id, host);
   if (list != id) {
     list = id;
     empty_list_bits();
-    refresh = g_hooks.host_list_refresh_key(host).second;
-    textures = g_hooks.host_list_texture_writes(host);
+    refresh = list::draw_query<list::draw_refresh_key>(g_hooks.host_list_refresh_key, host).second;
+    textures = list::draw_query<list::draw_texture_writes>(g_hooks.host_list_texture_writes, host);
   }
 }
 
@@ -158,7 +164,7 @@ void Seen::made_ready(const HostList* host, usize n, Steady steady) {
 }
 
 void Seen::refreshes_now(const HostList* host) {
-  const u64 epoch = g_hooks.host_list_refresh_key(host).second;
+  const u64 epoch = list::draw_query<list::draw_refresh_key>(g_hooks.host_list_refresh_key, host).second;
   if (epoch != refresh) {
     refresh = epoch;
     read.clear();
@@ -168,7 +174,7 @@ void Seen::refreshes_now(const HostList* host) {
 }
 
 void Seen::textures_now(const HostList* host) {
-  const u64 writes = g_hooks.host_list_texture_writes(host);
+  const u64 writes = list::draw_query<list::draw_texture_writes>(g_hooks.host_list_texture_writes, host);
   if (writes != textures) {
     textures = writes;
     texture.clear();
@@ -247,13 +253,15 @@ void Sent::constants(const HostList* list, bool compute, u32 param, std::span<co
 
 Span32 constant_span(const std::vector<u32>* prev, std::span<const u32> next) {
   if (prev == nullptr || prev->size() != next.size()) return {0, next.size()};
-  if (std::equal(prev->begin(), prev->end(), next.begin())) return {0, 0};
-  usize first = 0;
-  while ((*prev)[first] == next[first]) ++first;
-  usize tail = 0;
   const usize n = next.size();
+  const u32* const a = prev->data();
+  const u32* const b = next.data();
+  const auto mismatch = std::mismatch(prev->begin(), prev->end(), next.begin());
+  const usize first = static_cast<usize>(mismatch.first - prev->begin());
+  if (first == n) return {0, 0};
+  usize tail = 0;
   // Rust: old[first + 1..] reversed, zipped with new reversed.
-  while (tail < n - (first + 1) && (*prev)[n - 1 - tail] == next[n - 1 - tail]) ++tail;
+  while (tail < n - (first + 1) && a[n - 1 - tail] == b[n - 1 - tail]) ++tail;
   return {first, n - tail};
 }
 
@@ -464,8 +472,11 @@ void map_hud_scissors_into(std::vector<Rect>& output, std::span<const Rect> sour
     const f32 right = viewport.x + static_cast<f32>(r.right) * viewport.width / 3840.0f;
     const f32 top = viewport.y + static_cast<f32>(r.top) * viewport.height / 2160.0f;
     const f32 bottom = viewport.y + static_cast<f32>(r.bottom) * viewport.height / 2160.0f;
-    output.push_back(Rect{to_i32(std::floor(left)), to_i32(std::floor(top)), to_i32(std::ceil(right)),
-                          to_i32(std::ceil(bottom))});
+    // Rounding outward must not reopen a zero-width or zero-height clip.
+    const i32 x = to_i32(std::floor(left));
+    const i32 y = to_i32(std::floor(top));
+    output.push_back(Rect{x, y, r.left == r.right ? x : to_i32(std::ceil(right)),
+                          r.top == r.bottom ? y : to_i32(std::ceil(bottom))});
   }
 }
 
@@ -546,15 +557,15 @@ void State::clear() {
   // (Kept with bounded vectors' room: a list reset forgets them.)
   for (auto& slots : table_slots)
     for (SlotTable& t : slots) t.forget();
-  for (auto& [index_of, b] : persistent) {
+  persistent.for_each([&](const u32&, std::unique_ptr<Built>& b) {
     b->reuse();
     if (built_pool.size() < kBuiltPoolMost) built_pool.push_back(std::move(b));
-  }
-  reuse_map(persistent);
+  });
+  persistent.clear_bounded(kKeepBytes);
   if (lent) lent->reuse();
   singles.first = 0;
   reuse_vec(singles.second);
-  reuse_map(list_views);
+  list_views.clear_bounded(kKeepBytes);
   tables_gone = false;
   reuse_vec(upload_blocks);
   part = 0;

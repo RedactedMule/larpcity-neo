@@ -326,7 +326,7 @@ void op(Mix& m, ls::HostList& list, const std::vector<std::shared_ptr<rs::HostTe
       const usize i = m.below(4);
       list.used_pipeline(kNames[i]);
       std::string joined;
-      for (const std::string& p : list.pipelines) {
+      for (const std::string& p : list.pipeline_names()) {
         if (!joined.empty()) joined += '|';
         joined += p;
       }

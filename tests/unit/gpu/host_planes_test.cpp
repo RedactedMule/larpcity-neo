@@ -254,6 +254,43 @@ TEST(gpu_host_planes_twin_copies) {
   CHECK(rs::g_planes[1].load() == lacked + 1);
 }
 
+// Upstream #5576: a twin copy's range clamped to the shape, an index outside it naming none.
+TEST(gpu_host_planes_twin_copy_indices) {
+  using V = std::vector<u32>;
+  const auto indices = [](const std::array<u32, 6>& sub, u32 mips, u32 slices) {
+    V out;
+    ho::detail::for_each_twin_index(sub, mips, slices, [&](u32 i) { out.push_back(i); });
+    return out;
+  };
+  constexpr u32 kMax = 0xFFFF'FFFFu;
+  // Inside the shape: what the unclamped loops named.
+  const auto unclamped = [](const std::array<u32, 6>& sub, u32 mips, u32 slices) {
+    V v;
+    for (u32 slice = sub[2]; slice < std::min(sub[2] + sub[3], slices); ++slice)
+      for (u32 mip = sub[0]; mip < std::min(sub[0] + sub[1], mips); ++mip) v.push_back(mip + slice * mips);
+    return v;
+  };
+  for (const std::array<u32, 6>& sub : {std::array<u32, 6>{0, 1, 0, 1, 0, 1}, std::array<u32, 6>{1, 2, 0, 3, 0, 1},
+                                        std::array<u32, 6>{0, 4, 2, 1, 0, 1}, std::array<u32, 6>{2, 5, 1, 9, 0, 1}})
+    CHECK(indices(sub, 4, 3) == unclamped(sub, 4, 3));
+  CHECK(indices({1, 2, 1, 2, 0, 1}, 4, 3) == (V{5, 6, 9, 10}));
+  // All that remain, clamped.
+  CHECK(indices({1, kMax, 0, 1, 0, 1}, 4, 3) == (V{1, 2, 3}));
+  CHECK(indices({0, 1, 1, kMax, 0, 1}, 4, 3) == (V{4, 8}));
+  CHECK(indices({3, kMax, 2, kMax, 0, 1}, 4, 3) == (V{11}));
+  // An index names itself inside the shape, none outside it, every one for u32 max.
+  CHECK(indices({11, 0, 0, 0, 0, 0}, 4, 3) == (V{11}));
+  CHECK(indices({12, 0, 0, 0, 0, 0}, 4, 3).empty());
+  CHECK(indices({kMax, 0, 0, 0, 0, 0}, 2, 2) == (V{0, 1, 2, 3}));
+  // A range starting past the shape, of no slices, or of a shape past u32: none.
+  CHECK(indices({4, 1, 0, 1, 0, 1}, 4, 3).empty());
+  CHECK(indices({0, 1, 3, 1, 0, 1}, 4, 3).empty());
+  CHECK(indices({0, 1, 0, 0, 0, 1}, 4, 3).empty());
+  CHECK(indices({0, 1, 0, 1, 0, 1}, kMax, kMax).empty());
+  CHECK(indices({kMax, 0, 0, 0, 0, 0}, 0, kMax).empty());
+  CHECK(indices({kMax, 0, 0, 0, 0, 0}, kMax, 1).empty());
+}
+
 // String::from_utf8_lossy's replacements.
 TEST(gpu_host_planes_utf8_lossy) {
   CHECK(ho::detail::utf8_lossy("ok") == "ok");

@@ -1,6 +1,7 @@
 // `larp nv-profile` (port of apps/larp nvprofile.rs at 06c7b857, itself from
 // Darner's nvprofile.rs, GPL-3.0-or-later): NVIDIA's shader heap for the
 // game, through the driver's own profiles.
+// Path-aware reads adapted from al-elessar's Neo #268 (larp #4313).
 //
 // The driver keeps the compiled code of every pipeline in a heap of 512 MiB
 // by default. Setting `0x001ABC0F` to 1024 or 2048 MiB prevents `0x887A0005`
@@ -114,10 +115,18 @@ struct Api {
 // This program's file name (`larp.exe` if it cannot be told).
 [[nodiscard]] std::string own_name();
 
-// The commands. What each says is appended to `out`, a line at a time; the
-// error is the text to print. `status` reads only.
-[[nodiscard]] std::expected<void, std::string> status(const Api& api, std::span<const std::string> exes,
-                                                      std::string& out);
+// Normalize a DOS or UNC executable path, or a bare name for explicit status.
+// A driver key needs room for its terminating NUL. Never truncate a lookup.
+[[nodiscard]] std::expected<std::string, std::string> lookup_name(std::string_view exe);
+[[nodiscard]] std::expected<std::string, std::string> own_path();
+[[nodiscard]] std::expected<std::vector<std::string>, std::string> status_names(std::string_view own,
+                                                                                std::span<const std::string> extra);
+
+// Only explicit status displays paths, matched application names and profile names.
+// The install command still receives the bare file names from exe_names.
+[[nodiscard]] std::expected<void, std::string> status(const Api& api, std::string_view own,
+                                                      std::span<const std::string> extra, std::string& out,
+                                                      std::string& warn);
 [[nodiscard]] std::expected<void, std::string> install(const Api& api, u32 mb, std::span<const std::string> exes,
                                                        std::string& out);
 [[nodiscard]] std::expected<void, std::string> remove(const Api& api, std::string& out);
@@ -136,8 +145,14 @@ struct Api {
 // read (no NVIDIA driver, or the driver refuses); else the size in MiB of the
 // profile `exe` is in, with nothing for "not set" (the driver's 512 MiB).
 using HeapRead = std::optional<std::optional<u32>>;
-// nvprofile.rs `query_heap_mb`. Reads only.
-[[nodiscard]] HeapRead query_heap_mb(const Api& api, std::string_view exe);
+// The path determines the heap. Only advise --mb if the file name it writes agrees.
+struct StartHeap {
+  HeapRead read;
+  bool same_profile = false;
+};
+// Startup diagnostics never include driver strings or personal paths.
+[[nodiscard]] StartHeap startup_heap(const Api& api, const std::expected<std::string, std::string>& own,
+                                     std::string& out, std::string& warn);
 // The log's line for the heap read at the start (settings/extra.rs
 // `heap_line`), without its `nvidia` column; nothing where nothing was read.
 [[nodiscard]] std::optional<std::string> heap_line(HeapRead read);
@@ -145,12 +160,9 @@ using HeapRead = std::optional<std::optional<u32>>;
 // read and below 1024 MiB; empty otherwise and when `LARP_NO_ADVISOR` is `1`
 // (`no_advisor`: the variable's value, if set).
 [[nodiscard]] std::string heap_advice(HeapRead read, std::optional<std::string_view> no_advisor);
-// What `larp run` does first: reads the heap of this program (`own`, its
-// file name as `own_name` gave it before any mod alias) from the driver and
-// writes the line to stdout (the play.log), as the release's
-// `settings::shader_heap_is`.
-HeapRead read_at_start(std::string_view own);
-// After the menu's choices, when the title is to run: the advice on stderr.
-void advise_at_start(HeapRead read);
+[[nodiscard]] std::string heap_advice(const StartHeap& heap, std::optional<std::string_view> no_advisor);
+// Pass the path captured before a mod alias. Read and report only.
+StartHeap read_at_start(const std::expected<std::string, std::string>& own);
+void advise_at_start(const StartHeap& heap);
 
 }  // namespace larp::app::nvprofile

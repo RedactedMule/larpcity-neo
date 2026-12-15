@@ -32,8 +32,10 @@
 #include "larp/gpu/overlay_perf.h"
 #include "larp/gpu/pager.h"
 #include "larp/gpu/pipeline.h"
+#include "larp/gpu/record_priority.h"
 #include "larp/gpu/reflex.h"
 #include "larp/gpu/resource.h"
+#include "larp/gpu/skinstat.h"
 #include "larp/gpu/slotfree.h"
 #include "larp/gpu/watch.h"
 
@@ -132,7 +134,10 @@ void meter_side(Side which, f64 frames) {
     case Side::BackLine: shadow::back_line(frames); break;
     case Side::PagerLine: pager::line(frames); break;
     case Side::MipsLine: mips::line(frames); break;
-    case Side::SlotfreeLine: slotfree::line(frames); break;
+    case Side::SlotfreeLine:
+      slotfree::line(frames);
+      if (log_cap() >= Level::Debug) skinstat::line(frames);
+      break;
     case Side::MadeLog: made::log(frames); break;
     case Side::AllocatorsLog: allocators::log(frames); break;
     case Side::ReflexLine: reflex::line(); break;
@@ -141,11 +146,9 @@ void meter_side(Side which, f64 frames) {
     case Side::EveryReport:
       if (void (*const report)() = every_report()) report();
       break;
-    // Release patches 0207 and 0208: list.rs's record_priority_line and pipeline.rs's gameplay notes are not ported
-    // yet (their own defaults are off / do nothing to the release's pipelines until then).
-    case Side::RecordPriorityLine:
-    case Side::PipelineGameplayFrames:
-    case Side::PipelineNonGameplayWindow: break;
+    case Side::RecordPriorityLine: list::record_priority_line(); break;
+    case Side::PipelineGameplayFrames: pipeline::note_gameplay_frames(static_cast<u64>(frames)); break;
+    case Side::PipelineNonGameplayWindow: pipeline::note_non_gameplay_window(); break;
   }
 }
 
@@ -157,7 +160,9 @@ void meter_plot([[maybe_unused]] std::string_view name, [[maybe_unused]] f64 val
 std::optional<std::array<std::array<u64, 4>, 2>> meter_video_memory_groups() {
   Host* const h = host_if_initialized();
   if (h == nullptr) return std::nullopt;
-  return video_memory_groups(h->adapter);
+  const auto groups = video_memory_groups(h->adapter);
+  if (groups) hostmem::report_pressure(*groups);
+  return groups;
 }
 
 }  // namespace

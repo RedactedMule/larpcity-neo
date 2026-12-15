@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "check.h"
@@ -183,6 +184,143 @@ TEST(gpu_rt_record_write_copies_constants) {
   CK(g_uavs.size() == 1 && g_uavs[0] == 0x40100);
   CK(rt::pos(rt::kXWritten).load() == written + 1);
   rt::set_job_calls(saved);
+}
+
+// Upstream larp #5464.
+TEST(gpu_rt_record_an_update_keeps_the_builds_flags_and_geometry) {
+  rt::GeometryDesc g;
+  g.vertex_format = 6;
+  g.vertex_count = 9;
+  g.index_format = 57;
+  g.index_count = 12;
+  const auto of = [](const rt::GeometryDesc& d) { return rt::geometry_signature(false, 1, {&d, 1}); };
+  const u64 built = of(g);
+  // Other addresses are what an update is for.
+  rt::GeometryDesc moved = g;
+  moved.vertex_start = 0x1000;
+  moved.index_buffer = 0x2000;
+  moved.vertex_stride = 24;
+  CK(of(moved) == built);
+  const auto changed = [&](auto&& change) {
+    rt::GeometryDesc d = g;
+    change(d);
+    return of(d) != built;
+  };
+  CK(changed([](auto& d) { d.flags = 1; }) && changed([](auto& d) { d.vertex_format = 2; }));
+  CK(changed([](auto& d) { d.vertex_count = 10; }) && changed([](auto& d) { d.index_format = 42; }));
+  CK(changed([](auto& d) { d.index_count = 15; }) && changed([](auto& d) { d.transform3x4 = 0x3000; }));
+  CK(rt::geometry_signature(true, 4, {}) != rt::geometry_signature(true, 5, {}));
+
+  rt::Structure s;
+  s.updatable = true;
+  s.build_flags = 0x5;
+  s.geometry = built;
+  CK(rt::update_compatible(s, false, 0x25, built));
+  CK(!rt::update_compatible(s, true, 0x25, built));
+  CK(!rt::update_compatible(s, false, 0x29, built));
+  CK(!rt::update_compatible(s, false, 0x25, built + 1));
+  s.updatable = false;
+  CK(!rt::update_compatible(s, false, 0x25, built));
+}
+
+TEST(gpu_rt_record_builds_wait_only_where_their_bytes_meet) {
+  rt::Writing w;
+  CK(!w.needs_barrier({0x1000, 0x2000}, {0x10000, 0x11000}));
+  CK(!w.needs_barrier({0x2000, 0x3000}, {0x11000, 0x12000}));
+  // Scratch that meets: a barrier, and what came before it no longer counts.
+  CK(w.needs_barrier({0x1800, 0x2800}, {0x12000, 0x13000}));
+  CK(w.scratch.size() == 1 && w.dest.size() == 1);
+  CK(!w.needs_barrier({0x1000, 0x1800}, {0x10000, 0x11000}));
+  // A destination that meets.
+  CK(w.needs_barrier({0x4000, 0x5000}, {0x12800, 0x13800}));
+}
+
+namespace {
+// What record_jobs told the list, in order: 'b' a UAV barrier alone, 'B' a full build, 'U' an update in place.
+std::string g_said;
+std::string said_of(std::vector<rt::Job> jobs) {
+  g_said.clear();
+  (void)rt::record_jobs(rt::Ready{}, nullptr, std::move(jobs), false);
+  return g_said;
+}
+}  // namespace
+
+TEST(gpu_rt_record_updates_of_another_shape_are_built_in_full) {
+  const rt::JobCalls jobs_saved = rt::job_calls();
+  const rt::RecordCalls record_saved = rt::record_calls();
+  std::optional<rt::Map> map_saved;
+  rt::with_map([&](std::optional<rt::Map>& m) { map_saved.swap(m); });
+  rt::JobCalls j;
+  j.list4 = [](const ls::HostList*) -> void* { return &g_said; };
+  j.barriers = [](void*, std::span<const rt::Barrier>) { g_said += 'b'; };
+  rt::set_job_calls(j);
+  rt::RecordCalls r;
+  static u64 room;
+  room = 0x1000;
+  r.build_room = [](u64, const rt::HostRef&) { return room; };
+  r.build = [](void*, const rt::BuildDesc& d, const rt::PostbuildDesc*) {
+    g_said += (d.inputs.flags & 0x20) != 0 && d.source == d.dest ? 'U' : d.source == 0 ? 'B' : '?';
+  };
+  rt::set_record_calls(r);
+
+  const auto job = [](u64 dest, u32 flags, u32 vertices, u64 scratch) {
+    rt::Job b;
+    b.dest = dest;
+    b.flags = flags;
+    b.count = 1;
+    rt::GeometryDesc g;
+    g.vertex_format = 6;
+    g.vertex_count = vertices;
+    b.geometries.push_back(g);
+    b.info = {0x1000, 0x100, 0x80};
+    b.block = res(7);
+    b.scratch = std::pair<u64, u64>{scratch, 0x100};
+    return b;
+  };
+  // Each call: a barrier, its builds, a barrier.
+  CK(said_of({job(0x10000, 0x1, 9, 0x100)}) == "bBb");
+  CK(said_of({job(0x10000, 0x21, 9, 0x100)}) == "bUb");
+  CK(said_of({job(0x10000, 0x21, 9, 0x100)}) == "bUb");
+  // Other counts, then other flags, than it was last built with: in full, and updates of that go on.
+  CK(said_of({job(0x10000, 0x21, 12, 0x100)}) == "bBb");
+  CK(said_of({job(0x10000, 0x21, 12, 0x100)}) == "bUb");
+  CK(said_of({job(0x10000, 0x25, 12, 0x100)}) == "bBb");
+  // A standing 42,112-byte structure can take an update, but its replacement
+  // requiring 64,896 bytes must not touch the adjacent structure.
+  room = 42112;
+  auto compact = job(0x50000, 1, 9, 0x100);
+  compact.info.result = room;
+  CK(said_of({compact}) == "bBb");
+  auto next = job(0x50000 + room, 1, 9, 0x200);
+  CK(said_of({next}) == "bBb");
+  auto update = job(0x50000, 0x21, 9, 0x100);
+  update.info.result = 64896;
+  CK(said_of({update}) == "bUb");
+  update.geometries.front().vertex_count = 12;
+  const u64 refused = rt::c(rt::kCLarger).load();
+  CK(said_of({update}).empty());
+  CK(rt::with_map_read([&](const std::optional<rt::Map>& m) {
+    return m && !m->contains(compact.dest) && m->contains(next.dest);
+  }));
+  compact.span = std::pair<rt::Held, u64>{res(8), room - 1};
+  CK(said_of({compact}).empty());
+  compact.span->second = room + 1;
+  --room;
+  CK(said_of({compact}).empty());
+  ++room;
+  CK(said_of({compact}) == "bBb");
+  room = 0;
+  CK(said_of({next}).empty());
+  CK(rt::c(rt::kCLarger).load() == refused + 4);
+  room = 0x1000;
+  // Two builds of a call apart, on one scratch, and to one place.
+  CK(said_of({job(0x20000, 0x1, 9, 0x100), job(0x30000, 0x1, 9, 0x200)}) == "bBBb");
+  CK(said_of({job(0x20000, 0x1, 9, 0x100), job(0x30000, 0x1, 9, 0x180)}) == "bBbBb");
+  CK(said_of({job(0x20000, 0x1, 9, 0x100), job(0x20000, 0x21, 9, 0x200)}) == "bBbUb");
+
+  rt::with_map([&](std::optional<rt::Map>& m) { map_saved.swap(m); });
+  rt::set_record_calls(record_saved);
+  rt::set_job_calls(jobs_saved);
 }
 
 TEST(gpu_rt_record_install_fills_its_entries) {

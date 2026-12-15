@@ -122,3 +122,55 @@ TEST(gfx10_scan_features) {
   CHECK(!g::decode(overlap).has_value());
   CHECK(g::scan_features(overlap) == F::all());
 }
+
+TEST(gfx10_control_truncated_predecessor) {
+  const g::Instruction add{0, g::Encoding::Sop2, 0, {kAdd}};
+  const auto before = [&](usize at) -> const g::Instruction* { return at == 4 ? &add : nullptr; };
+  const auto stop = g::control({4, g::Encoding::Sop1, 0x20, {kSetpc}}, 8, before);
+  REQUIRE(stop.has_value());
+  CHECK(stop->kind == g::Flow::Stop);
+  CHECK(!g::control({4, g::Encoding::Sop1, 0x20, {}}, 8, before));
+}
+
+TEST(gfx10_consteval_dispatch_and_traits) {
+  // Dense table bounds, promoted VOP3 subranges, unallocated gaps, and Exp.
+  CHECK(g::name(g::Encoding::Exp, 0) == std::optional<std::string_view>("exp"));
+  CHECK(g::name(g::Encoding::Exp, 0xFFFF) == std::optional<std::string_view>("exp"));
+  CHECK(g::name(g::Encoding::Sop2, 0x36) == std::optional<std::string_view>("s_mul_hi_i32"));
+  CHECK(!g::name(g::Encoding::Sop2, 0x37) && !g::name(g::Encoding::Sop2, 0xFFFF));
+  CHECK(g::name(g::Encoding::Vop3, 0xFF) == g::name(g::Encoding::Vopc, 0xFF));
+  CHECK(g::name(g::Encoding::Vop3, 0x13C) == g::name(g::Encoding::Vop2, 0x3C));
+  CHECK(g::name(g::Encoding::Vop3, 0x180 + 0x68) == g::name(g::Encoding::Vop1, 0x68));
+  CHECK(!g::name(g::Encoding::Vop3, 0x13F) && !g::name(g::Encoding::Vop3, 0x380) && !g::name(g::Encoding::Vop3, 0x400));
+
+  // Implied extra-dword traits: VOP2 madmk/fmaak/fmamk_f16 and SOPK s_setreg_imm32_b32 vs s_setreg_b32.
+  const auto extra_ops = g::decode(bytes({
+      (0x20u << 25) | 256u,
+      0x3F80'0000u,  // v_madmk_f32 v0, v0, lit, v0 (2 dwords without src0==0xFF)
+      (0x2Du << 25) | 256u,
+      0x4000'0000u,  // v_fmaak_f32 (2 dwords)
+      (0x37u << 25) | 256u,
+      0x0000'3C00u,                  // v_fmamk_f16 (2 dwords)
+      0xB000'0000u | (0x13u << 23),  // s_setreg_b32 (1 dword)
+      0xB000'0000u | (0x15u << 23),
+      0x1234'5678u,  // s_setreg_imm32_b32 (2 dwords)
+      kEnd,
+  }));
+  REQUIRE(extra_ops.has_value());
+  CHECK(offsets(*extra_ops) == (Offsets{0, 8, 16, 24, 28, 36}));
+  REQUIRE(extra_ops->size() == 6);
+  CHECK((*extra_ops)[3].words.size() == 1 && (*extra_ops)[4].words.size() == 2);
+
+  // Stop variants, SOPK s_call_b64 branch, and VOP3-promoted v_movreld_b32 feature flag.
+  for (u32 stop_op : {0x1u, 0x1Bu, 0x1Eu, 0x1Fu}) {
+    const auto stopped = g::decode(bytes({0xBF80'0000u | (stop_op << 16), kData}));
+    REQUIRE(stopped.has_value());
+    CHECK(stopped->size() == 1);
+  }
+  const auto call = g::decode(bytes({0xB000'0001u | (0x16u << 23) /* s_call_b64 +1 */, kEnd, kEnd}));
+  REQUIRE(call.has_value());
+  CHECK(offsets(*call) == (Offsets{0, 4, 8}));
+
+  const auto vop3_movrel = bytes({0xD400'0000u | ((0x180u + 0x42u) << 16), 256u, kEnd});
+  CHECK(g::scan_features(vop3_movrel) == (g::CodeFeatures{false, true, false}));
+}

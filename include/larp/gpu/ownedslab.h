@@ -179,6 +179,10 @@ struct Slabs {
   }
 };
 
+// Between sequential device tests, relinquish the allocator's current heap.
+// Live placements retain their own accounting until their last reference goes.
+void release_heap_for_tests() noexcept;
+
 }  // namespace detail
 
 // What a heap for copies asks of parts not ported yet.

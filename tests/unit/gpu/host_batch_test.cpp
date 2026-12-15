@@ -92,6 +92,28 @@ TEST(gpu_host_batch_merges_and_flushes_one) {
   CK(g_said == " u0:0x1040+0x100 e2:1 u1:0x2000+0x10" && batch.gathered().empty() && !batch.has(b));
 }
 
+TEST(gpu_host_batch_reuse_after_swap_and_flush) {
+  const Saved saved;
+  const auto a = stand(0), b = stand(1), c = stand(2);
+  ho::Batch batch;
+  batch.add(a, 0x1000, 4, 0);
+  batch.add(b, 0x2000, 4, 0);
+  batch.add(c, 0x3000, 4, 0);
+  batch.add(a, 0x1004, 4, 0);
+  batch.flush_one(a);  // The cached slot now contains c.
+  batch.add(a, 0x1010, 8, 0);
+  batch.add_exact(a, 0x1020, 4, 0);
+  batch.add(c, 0x3004, 4, 0);
+  batch.flush_one(c);
+  batch.flush_one(a);
+  batch.flush();
+  CK(g_said == " u0:0x1000+0x8 u2:0x3000+0x8 u0:0x1010+0x8 e0:1 u1:0x2000+0x4");
+  batch.add(b, 0x2010, 8, 0);
+  batch.add(b, 0x2020, 8, 0);
+  batch.flush();
+  CK(g_said.ends_with(" u1:0x2010+0x18") && batch.gathered().empty());
+}
+
 TEST(gpu_host_batch_run_deferred_steps) {
   const Saved saved;
   const auto a = stand(0);

@@ -399,7 +399,7 @@ ho::ShowCalls show_stand_ins() {
     return a;
   };
   c.settle_now = [](usize why) { say(std::format("settle_now {}", why)); };
-  c.dlssfg_before_resize = [] { say("dlssfg::before_resize"); };
+  c.dlssfg_before_resize = [] { say("dlssfg::before_resize"); return true; };
   c.dlssfg_present = [](const ho::Host&, void* swap, const rs::HostTexture& shown, std::span<const ho::Laid> over,
                         std::array<u32, 2> size, std::array<u32, 2> window, i32 format, bool plain) {
     std::vector<std::string> o;

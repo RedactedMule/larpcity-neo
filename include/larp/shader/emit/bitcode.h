@@ -16,12 +16,14 @@
 // bitcode/opt.rs (optimise, usage, int_k; src/shader/emit/opt.cpp).
 #pragma once
 
+#include <array>
 #include <compare>
 #include <map>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -176,6 +178,30 @@ struct Const {
   // Aggregate: constant indices.
   std::vector<u32> fields;
   friend auto operator<=>(const Const&, const Const&) = default;
+};
+
+// Hashes for the lookup-only interning tables (type_ids_, const_ids_): never iterated, so the hash order does
+// not reach the module.
+namespace detail {
+inline usize hash_mix(usize h, u64 v) noexcept {
+  const u64 x = (static_cast<u64>(h) ^ v) * 0x9E37'79B9'7F4A'7C15ull;
+  return static_cast<usize>(x ^ (x >> 29));
+}
+}  // namespace detail
+struct TypeDefHash {
+  usize operator()(const TypeDef& d) const noexcept {
+    usize h = detail::hash_mix(d.kind, (static_cast<u64>(d.n) << 32) | d.of.id);
+    if (d.name) h = detail::hash_mix(h, std::hash<std::string>{}(*d.name));
+    for (const Ty t : d.list) h = detail::hash_mix(h, t.id);
+    return detail::hash_mix(h, d.list.size());
+  }
+};
+struct ConstKeyHash {
+  usize operator()(const std::pair<Ty, Const>& k) const noexcept {
+    usize h = detail::hash_mix(k.first.id, (static_cast<u64>(k.second.kind) << 56) ^ static_cast<u64>(k.second.value));
+    for (const u32 f : k.second.fields) h = detail::hash_mix(h, f);
+    return detail::hash_mix(h, k.second.fields.size());
+  }
 };
 
 struct Op {
@@ -411,6 +437,9 @@ class Module {
 
   // The value of an integer constant; nothing for anything else.
   [[nodiscard]] std::optional<i64> int_value(V v) const;
+  // The float a value is when it is a constant, through bitcasts: a float constant, or an i32 constant's bits
+  // (Rust main's Module::float_k, used by the ray query's validity check, 9d77f0d4 + 3c5225dc).
+  [[nodiscard]] std::optional<f32> float_k(V v) const;
 
   // Gives constant `old` the content of `to` (both stay valid).
   void replace_const(V old, V to);
@@ -442,6 +471,8 @@ class Module {
   V extract(usize block, V agg, u32 index);
   V call(usize block, V f, std::vector<V> args);
 
+  // Only the lowering of a raw view has the host bias guarantee.
+  void note_view_address(V address, V offset, V bias) { views_.push_back({address, offset, bias}); }
   // Consecutive scalar SRV reads emitted for ONE s_buffer_load. The
   // unshifted base becomes easier to bound after phi and cast folding.
   void note_smem(V base, u32 lane, V load, V value) {
@@ -467,6 +498,18 @@ class Module {
   Md md_value(V v);
   Md md_node(std::vector<std::optional<Md>> ops);
   void named_md(std::string_view name, std::vector<Md> nodes);
+
+  // LARP_JOIN_EDGES (emit::join_edges, the AMD flavor): a block with no phi
+  // and no instruction that only jumps on (the lowering gives every forward
+  // edge into a join a block of its own, for what it computes on that edge,
+  // and most stay empty) is left out: the block before it goes straight on
+  // and the target's phis name that block. A loop whose exits all lead to one
+  // join then has one exit block, as DXC's code has. Not where the block
+  // before already reaches the target (its two sides would be one block with
+  // two values), nor for the entry. Exact: no instruction moves. A block left
+  // out keeps no way in, so write() (blocks reached from the entry) leaves it
+  // out. The AMD line's bitcode.rs (ca64b8f7, ported from cool_fox 1e316adbe).
+  void skip_empty_edges();
 
   // Gives every loop one latch (split_shared_latches, unify_latches) and
   // changes nothing else: no value is rerouted or left undefined.
@@ -539,6 +582,7 @@ class Module {
   Ty ty(TypeDef def);
   [[nodiscard]] const TypeDef* type_def(Ty t) const noexcept;
   V constant(Ty ty, Const c);
+  V int_const_made(Ty ty, i64 v);
   V push(usize block, Ty ty, Op op);
   V fail() const noexcept;
   [[nodiscard]] bool live(std::vector<bool>& out) const;
@@ -560,13 +604,37 @@ class Module {
   [[nodiscard]] const char* well_formed() const;
 
   std::vector<TypeDef> types_;
-  std::map<TypeDef, u32> type_ids_;
+  std::unordered_map<TypeDef, u32, TypeDefHash> type_ids_;
   std::vector<std::pair<Ty, Const>> consts_;
-  std::map<std::pair<Ty, Const>, u32> const_ids_;
+  std::unordered_map<std::pair<Ty, Const>, u32, ConstKeyHash> const_ids_;
+  // Memos in front of `ty` and `constant` for the scalar types and constants (bitcode.cpp).
+  static constexpr u32 kNoId = 0xffff'ffffu;
+  struct ScalarKey {
+    u32 ty;
+    Const::Kind kind;
+    i64 value;
+    friend bool operator==(const ScalarKey&, const ScalarKey&) = default;
+  };
+  struct ScalarKeyHash {
+    usize operator()(const ScalarKey& k) const noexcept {
+      return detail::hash_mix(detail::hash_mix(k.ty, k.kind), static_cast<u64>(k.value));
+    }
+  };
+  std::array<u32, 65> int_ids_ = make_no_ids();
+  u32 void_id_ = kNoId;
+  u32 float_id_ = kNoId;
+  std::unordered_map<ScalarKey, u32, ScalarKeyHash> scalar_ids_;
+  static constexpr std::array<u32, 65> make_no_ids() {
+    std::array<u32, 65> a{};
+    a.fill(kNoId);
+    return a;
+  }
   std::vector<Global> globals_;
   std::vector<Func> funcs_;
   std::map<std::string, u32, std::less<>> func_ids_;
   std::vector<Inst> insts_;
+  struct ViewAddress { V address, offset, bias; };
+  std::vector<ViewAddress> views_;
   struct SmemWord { V base; u32 lane; V load, value; };
   std::vector<SmemWord> smem_;
   std::vector<Block> blocks_;

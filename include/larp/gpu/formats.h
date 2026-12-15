@@ -27,6 +27,8 @@ struct ResourceDesc {
   u32 sample_quality;
   u32 layout;
   u32 flags;
+
+  friend constexpr bool operator==(const ResourceDesc&, const ResourceDesc&) = default;
 };
 static_assert(sizeof(ResourceDesc) == 56 && offsetof(ResourceDesc, format) == 32 && offsetof(ResourceDesc, flags) == 48);
 

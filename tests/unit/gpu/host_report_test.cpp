@@ -287,5 +287,6 @@ TEST(gpu_host_report_vkd3d_options_are_whole_names) {
   CK(!ho::vkd3d_reports_faults_from(""));
   CK(ho::private_resident_from(true, 5) == 5u);
   CK(!ho::private_resident_from(true, 0));
+  CK(!ho::private_resident_from(true, ~u64{0}));
   CK(!ho::private_resident_from(false, 5));
 }

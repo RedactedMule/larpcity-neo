@@ -121,7 +121,7 @@ void real_release(IUnknown* object) {
 D3D12_RESOURCE_DESC real_desc(ID3D12Resource* resource) { return resource->GetDesc(); }
 
 usize real_dsv(ID3D12Resource* texture, const D3D12_DEPTH_STENCIL_VIEW_DESC& desc) {
-  const auto dsv = list::list_hooks().host_dsv;
+  const auto dsv = list::list_hooks_view().host_dsv;
   return dsv != nullptr ? dsv(texture, &desc) : 0;
 }
 

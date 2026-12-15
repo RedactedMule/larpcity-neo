@@ -66,6 +66,10 @@ inline constexpr u32 kAliasParts = 54;
 // bytes: the texels are as wide), the written texture's layout first.
 struct Through {
   ID3D12Resource* buffer = nullptr;  // a reference of its own, let go of with it
+  // The textures it was made for, the written one and the view's: it is made again when either is another since
+  // (upstream larp #1998).
+  resource::ResourceDesc written{};
+  resource::ResourceDesc read{};
   std::vector<std::pair<Footprint, Footprint>> parts;
   void (*let_go)(ID3D12Resource* buffer) = nullptr;
   Through() = default;

@@ -110,6 +110,7 @@ TEST(sparse_a_buffers_life) {
   Saved s;
   World& w = s.w;
   constexpr u64 kC = sp::kTile;
+  CK(sp::geometry_can_tile());
   std::shared_ptr<sp::Sparse> b = sp::Sparse::make(5 * kC + 1, kC, 0, sp::Class::Geometry);
   CK(b != nullptr);
   CK(b->width() == 6 * kC);
@@ -153,6 +154,7 @@ TEST(sparse_a_buffers_life) {
   // Below the tier its class needs: none.
   sp::detail::reset_tier();
   w.tier = 1;
+  CK(!sp::geometry_can_tile());
   CK(!sp::Sparse::make(kC, kC, 0, sp::Class::Geometry));
   CK(sp::Sparse::make(kC, kC, 0, sp::Class::Positions) != nullptr);
   w.order.clear();

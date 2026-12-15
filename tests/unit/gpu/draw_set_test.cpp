@@ -42,6 +42,13 @@ void hooks() {
   dr::set_draw_hooks(h);
 }
 
+// Each draw case must install its own hooks, including in a filtered run.
+struct ScopedDraw {
+  dr::DrawHooks saved = dr::draw_hooks();
+  ScopedDraw() { hooks(); }
+  ~ScopedDraw() { dr::set_draw_hooks(saved); }
+};
+
 std::unique_ptr<pl::HostPipeline> pipe(u32 samples, u32 mask, bool stores) {
   auto p = std::make_unique<pl::HostPipeline>();
   p->samples = samples;
@@ -71,7 +78,7 @@ TEST(gpu_draw_quad_classes) {
 }
 
 TEST(gpu_draw_masked_out_and_quad_variant) {
-  hooks();
+  const ScopedDraw draw;
   const auto p = pipe(1, 1, false);
   const auto writer = pipe(1, 1, true);
   const auto variant = pipe(1, 1, false);
@@ -91,7 +98,7 @@ TEST(gpu_draw_masked_out_and_quad_variant) {
 }
 
 TEST(gpu_draw_set_tables_and_constants) {
-  hooks();
+  const ScopedDraw draw;
   dr::State s;
   s.set_table(false, 2, 0x31);
   CK(s.table_slots[0].size() == 3 && s.table_slots[0][2].described.kind == dr::Described::Kind::Persistent);
@@ -109,7 +116,7 @@ TEST(gpu_draw_set_tables_and_constants) {
 }
 
 TEST(gpu_draw_replay_sets_again) {
-  hooks();
+  const ScopedDraw draw;
   g_said.clear();
   dr::State s;
   s.set_topology(nullptr, 5);
@@ -124,6 +131,7 @@ TEST(gpu_draw_replay_sets_again) {
 }
 
 TEST(gpu_draw_helpers) {
+  const ScopedDraw draw;
   const auto p = pipe(1, 1, false);
   const std::array<u32, 3> g = dr::groups_of(*p, {17, 8, 3});
   CK(g[0] == 3 && g[1] == 1 && g[2] == 3);

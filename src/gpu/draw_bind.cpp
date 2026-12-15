@@ -15,6 +15,7 @@
 #include "larp/gpu/draw_ready.h"
 #include "larp/gpu/draw_roots.h"
 #include "larp/gpu/draw_tables.h"
+#include "larp/gpu/host_list.h"
 #include "larp/gpu/list.h"
 #include "larp/gpu/pipeline.h"
 #include "larp/shader/emit/shader.h"
@@ -40,7 +41,8 @@ struct BindReal {
     return descriptor::host::memo_scope(reinterpret_cast<usize>(list));
   }
   bool pass_state_left(const HostList* list) const {
-    return h.host_list_pass_state_left != nullptr && h.host_list_pass_state_left(list);
+    return h.host_list_pass_state_left &&
+           list::draw_query<list::draw_pass_state_left>(h.host_list_pass_state_left, list);
   }
   bool draws_by_pipeline() const { return h.cardzones_draws_by_pipeline != nullptr && h.cardzones_draws_by_pipeline(); }
   template <class F>
@@ -66,7 +68,7 @@ struct BindReal {
   // Interface and holds it as an IUnknown).
   template <class T>
   static void keep(const HostList* list, T* object) {
-    if (const auto f = list::list_hooks().host_list_keep) f(list, reinterpret_cast<ID3D12Resource*>(object));
+    if (const auto f = list::list_hooks_view().host_list_keep) f(list, reinterpret_cast<ID3D12Resource*>(object));
   }
   void descriptor_heaps(const HostList* list, std::span<const Heap> heaps) const {
     if (h.descriptor_heaps != nullptr) h.descriptor_heaps(list, heaps);
@@ -101,7 +103,19 @@ struct BindReal {
   }
   static u32 table_word(const State& st, bool compute, u8 slot, u32 dword,
                         std::span<const std::pair<u8, u32>> made) {
-    if (const auto word = direct_table_word(st, compute, slot, dword, made)) return *word;
+    using namespace shader::resource;
+    static_assert(kIndexMask + 1 == descriptor::host::kUncappedViews);
+    const bool packed = (dword & kRequestBias) != 0;
+    if (const auto word = direct_table_word(st, compute, slot, dword & ~kRequestBias, made)) {
+      if (!packed || (*word & shader::emit::shader::kConstantsInHeap)) return *word;
+      // Both staged and list-owned slots remain alive until the list ends.
+      // Resolve after per-stage substitutions, separately for every bind.
+      const auto heap = st.heaps[0];
+      if (heap && *word <= kIndexMask) {
+        const auto* host = descriptor::host_heap(descriptor::heap_of(reinterpret_cast<object::This>(heap)));
+        if (host) return pack_bias(*word, host->held_shift(*word));
+      }
+    }
     static std::once_flag flag;
     warn_once(flag, "draw: unbound direct table entry, using the null view");
     return shader::emit::shader::view_title_limit();
@@ -115,8 +129,8 @@ struct BindReal {
       const At at = d.kind == Described::Kind::Persistent ? At{true, static_cast<u32>(d.value)} : At{false, view.slot};
       const Built& b = built_ref(st, compute, at);
       const u32 k = view.dword / 8;
-      if (const auto it = b.constants.find(k); it != b.constants.end() && k < b.words.size())
-        return draw::root_view(list, b.words[k], it->second, view);
+      if (const TableConstants* const tc = b.constants.find(k); tc != nullptr && k < b.words.size())
+        return draw::root_view(list, b.words[k], *tc, view);
     }
     // Null view or an entry beyond the table.
     return draw::root_view(list, 0, TableConstants{}, view);

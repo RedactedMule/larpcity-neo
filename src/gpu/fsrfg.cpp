@@ -3,6 +3,7 @@
 
 #include <format>
 #include <mutex>
+#include <new>
 
 #include "larp/core/log.h"
 
@@ -76,8 +77,12 @@ struct Context::Handle {
     // configures the context off first to flush its replacement swap chain's work, which there is none of here.
     const u32 result = api->destroy(&handle, nullptr);
     if (result != ffx::kOk) {
-      say(2, std::format("frame generation: the context could not be destroyed result={} generator={}", result,
-                         ffx::name(library)));
+      try {
+        say(2, std::format("frame generation: the context could not be destroyed result={} generator={}", result,
+                           ffx::name(library)));
+      } catch (const std::bad_alloc&) {
+        // Reporting this failure must not terminate the rest of presenter teardown.
+      }
     }
   }
 };

@@ -4,11 +4,13 @@
 // ports' install().
 #include <Windows.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <system_error>
 
+#include "larp/core/log.h"
 #include "larp/gpu/barriers.h"
 #include "larp/gpu/cardzones.h"
 #include "larp/gpu/draw.h"
@@ -162,6 +164,9 @@ void install() {
   n.command_list = &command_list;
   n.after_foreign = &after_foreign;
   n.hold = &hold;
+  n.create_clock = nullptr;
+  const auto intervals = env("LARP_FRAME_INTERVALS");
+  if (intervals && *intervals == "1") n.create_clock = []() noexcept { return std::chrono::steady_clock::now(); };
   set_ngx_calls(n);
 
   fsr::FsrCalls f = fsr::fsr_calls();
@@ -175,6 +180,7 @@ void install() {
   f.command_list = &command_list;
   f.after_foreign = &after_foreign;
   f.hold = &hold;
+  f.trace_first_dispatch = log_cap() >= Level::Debug;
   fsr::set_fsr_calls(f);
 
   DlssCalls d = dlss_calls();

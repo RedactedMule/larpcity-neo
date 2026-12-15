@@ -32,12 +32,16 @@ struct EntriesReal {
   const HostList* list = nullptr;
   const descriptor::host::HostHeap* host = nullptr;
   usize heap_key = 0;
+  const std::array<u64, 4>* pre_record = nullptr;
 
   std::optional<u32> dynamic(u32 n) const { return host->dynamic(n); }
   std::optional<u32> single() const { return draw::single(*state, heap_key, *host); }
   void null_raw_at(u32 index) const { host->null_raw_at(index); }
   u32 title_null() const noexcept { return host->title_null(); }
-  std::optional<descriptor::Record> staged_record(u64 handle) const { return descriptor::staged_record(handle); }
+  std::optional<descriptor::Record> staged_record(u64 handle) const {
+    if (pre_record) return descriptor::staged_record_from(descriptor::record_words(*pre_record));
+    return descriptor::staged_record(handle);
+  }
   std::optional<descriptor::stage::Quick> quick(const descriptor::Record& r) const { return descriptor::stage::quick(r); }
   std::optional<usize> numbered(u32 word) const { return descriptor::stage::numbered(word); }
   descriptor::stage::Got take(const descriptor::Record& r) const { return descriptor::stage::take(r, state->live); }
@@ -51,7 +55,10 @@ struct EntriesReal {
     descriptor::host::Kept kept = host->make_held(index, v);
     if (kept) state->held.push_back(held_ref(std::move(kept)));
   }
-  std::optional<View> view(u64 handle) const { return descriptor::view(handle); }
+  std::optional<View> view(u64 handle) const {
+    if (pre_record) return descriptor::view_from(descriptor::record_words(*pre_record));
+    return descriptor::view(handle);
+  }
   static bool retain_constants() { return shader::emit::table_cbv_limit() != 0; }
   static std::optional<std::pair<u64, u32>> constant(const View& v) {
     if (const auto* c = std::get_if<descriptor::Constant>(&v)) return std::pair<u64, u32>{c->address, c->size};
@@ -105,7 +112,15 @@ std::optional<u32> twin_entry(State& state, const HostList* list, const descript
 std::optional<Entry> list_entry(State& state, const HostList* list, std::optional<u32> title,
                                 const descriptor::host::HostHeap& host, usize heap_key, bool staged_here, u64 handle,
                                 ViewKind kind, bool read, std::optional<std::pair<Own, u32>> kept) {
-  EntriesReal a{&state, list, &host, heap_key};
+  EntriesReal a{&state, list, &host, heap_key, nullptr};
+  return list_entry_by(a, state.seen, list, title, staged_here, handle, kind, read, kept);
+}
+
+std::optional<Entry> list_entry_with_record(State& state, const HostList* list, std::optional<u32> title,
+                                            const descriptor::host::HostHeap& host, usize heap_key, bool staged_here,
+                                            u64 handle, const std::array<u64, 4>* pre_record, ViewKind kind, bool read,
+                                            std::optional<std::pair<Own, u32>> kept) {
+  EntriesReal a{&state, list, &host, heap_key, pre_record};
   return list_entry_by(a, state.seen, list, title, staged_here, handle, kind, read, kept);
 }
 

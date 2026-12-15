@@ -89,6 +89,18 @@ struct Transition {
   i32 after = 0;
 };
 
+using PlaneOver = std::pair<ID3D12Resource*, i32>;  // a title plane's texture and the format it is read in
+
+// NotSubmitted permits immediate reuse. Tracked requires the indicated fence value.
+// Uncertain means ExecuteCommandLists ran but the following Signal failed.
+enum class Submission : u8 { NotSubmitted, Tracked, Uncertain };
+struct RunResult {
+  Submission state = Submission::NotSubmitted;
+  std::string error;  // Only needed before execution.
+  i32 signal_hr = 0;
+  bool clock_failed = false;  // The timing clock is independent of the presentation fence.
+};
+
 struct DlssfgCalls {
   // mfg::effective_max_generated. Unset: the raw count.
   u32 (*effective_max_generated)(u32 raw) = nullptr;
@@ -176,7 +188,12 @@ struct DlssfgCalls {
                                                  ID3D12CommandAllocator* allocator) = nullptr;
   // Host::run_own: the closed list on the graphics queue behind everything sent to it, `fence` signalled `value`
   // behind it (the Rust's card_sent of the graphics queue is host's: host-21). Unset: kNoHostDevice.
-  std::expected<void, std::string> (*run_own)(ID3D12GraphicsCommandList* list, void* fence, u64 value) = nullptr;
+  RunResult (*run_own)(ID3D12GraphicsCommandList* list, void* fence, u64 value) = nullptr;
+  // Hold the title's copy sources for the independent presentation fence.
+  std::shared_ptr<void> (*hold_sources)(ID3D12Resource* shown, std::span<const PlaneOver> planes) = nullptr;
+  // A failed run_own can follow ExecuteCommandLists. Only a queue signal may be retried.
+  bool (*signal_only)(void* fence, u64 value) = nullptr;
+  bool (*device_removed)() = nullptr;
   // The swap chain's current buffer (GetCurrentBackBufferIndex, GetBuffer), a reference (let go through release).
   // Unset: kNoHostDevice.
   std::expected<ID3D12Resource*, std::string> (*back_buffer)(void* swap_chain) = nullptr;
@@ -391,6 +408,9 @@ using Instant = std::chrono::steady_clock::time_point;
 
 // Why a generation failed where NGX's evaluation returned `result`.
 [[nodiscard]] std::string evaluation_failure(u32 result);
+// Only CreateFeature's FeatureNotSupported is a refusal of this NGX session.
+// FeatureNotFound describes a handle. Other sizes or formats may still work.
+[[nodiscard]] constexpr bool unsupported_creation(u32 result) noexcept { return result == 0xBAD0'0001u; }
 // `generator` goes off at the next present and stays off; `to_try` is asked only by the call that gives it up.
 void give_up(Generator generator, std::string why, const std::function<std::optional<std::string>()>& to_try);
 [[nodiscard]] std::string give_up_line(Generator generator, std::string_view why, bool named,
@@ -462,6 +482,8 @@ struct Inputs {
   bool vectors_jittered = false;
   bool vectors_at_output = false;
   std::optional<Camera> camera;
+  // Depth and motion can have different active areas. Each must fit its own copy.
+  [[nodiscard]] bool valid_sampling_inputs() const noexcept;
   // What View::of reads of them.
   [[nodiscard]] ViewInputs view_inputs() const noexcept { return ViewInputs{planes, fov, depth_inverted}; }
 };
@@ -617,8 +639,15 @@ void reset_features_for_tests() noexcept;
 // What a part 3c call that needs the host's device says where none is set.
 inline constexpr std::string_view kNoHostDevice = "no host device";
 
+namespace detail {
+// Called by the host with presenting_state().lock held. May unlock while probing or
+// disposing a retained owner. False keeps both generation and DXGI resize blocked.
+[[nodiscard]] bool release_if_ready(std::unique_lock<std::mutex>& held);
+}  // namespace detail
+
+enum class DeferredReason : u8 { None, Signal, Allocation, Fence };
+
 // Our pictures shown in turn between the title's presents, on lists of our own behind a fence of ours.
-using PlaneOver = std::pair<ID3D12Resource*, i32>;  // a title plane's texture and the format it is read in
 struct Presenting {
   // The swap chain (IDXGISwapChain3) and our fence (ID3D12Fence): a reference each, let go through
   // DlssfgCalls::release_object.
@@ -627,7 +656,7 @@ struct Presenting {
   std::array<u32, 2> window_size{};
   i32 window_format = 0;
   void* fence = nullptr;
-  // The value last signalled behind a list of ours.
+  // The last fence target, including one whose submission is still uncertain.
   u64 sent = 0;
   std::vector<OwnList> lists;
   std::shared_ptr<Pictures> pictures;
@@ -636,6 +665,10 @@ struct Presenting {
   std::optional<Made> refused;
   // Things lists of ours name, each until our fence passes its value.
   std::vector<std::pair<u64, std::shared_ptr<void>>> retiring;
+  // At most one list can fail after submission. Keep its captures without
+  // growing the retirement vector, and transfer the acquired GetBuffer reference.
+  std::shared_ptr<void> retained;
+  ID3D12Resource* retained_back = nullptr;
   // The pictures still to show of the title's last frame, with their times.
   std::deque<std::pair<Instant, Shown>> waiting;
   // The title's last present, and the time between its presents.
@@ -665,7 +698,7 @@ struct Presenting {
   // the lists ran.
   void land();
   // Records with `record` into a list of ours whose last run has finished (a new one if none has), runs it on the
-  // graphics queue and signals our fence behind it. False if there was no list or it did not run. The card's
+  // graphics queue and signals our fence behind it. False on failure, even after submission. The card's
   // time in the list goes under `name`.
   bool run(const char* name,
            const std::function<void(ID3D12GraphicsCommandList* list, cardzones::OwnerLanded& zones)>& record);
@@ -678,8 +711,10 @@ struct Presenting {
   // The title's next frame is here: of what still waits, the generated pictures are let go and the title's own
   // picture is shown now.
   void catch_up();
-  // Waits until every list of ours has run (bounded: 2 s).
-  void wait();
+  // A timeout or a missing completion value leaves the list in flight.
+  [[nodiscard]] bool wait();
+  // Stop presenting from this owner and retain it until completion or confirmed device loss.
+  void defer_release(DeferredReason reason, i32 hr = 0) noexcept;
   // Our pictures for a frame of this size and format, with `count` generated ones, and our copies for the planes
   // `over` it (null: not made).
   [[nodiscard]] std::shared_ptr<Pictures> pictures_for(std::array<u32, 2> size, i32 format, usize count,
@@ -687,7 +722,8 @@ struct Presenting {
 
  private:
   Presenting() = default;
-  void let_go() noexcept;
+  friend bool detail::release_if_ready(std::unique_lock<std::mutex>& held);
+  void let_go(std::unique_lock<std::mutex>* held = nullptr) noexcept;
 };
 
 namespace detail {
@@ -697,6 +733,12 @@ struct PresentingState {
   std::mutex lock;
   std::optional<Presenting> presenting;
   std::condition_variable waiting;
+  // Only the off fast path reads draining outside the lock. At most one owner can wait.
+  std::atomic<bool> draining{false};
+  bool polling = false, retry_signal = false, device_lost = false;
+  DeferredReason reason = DeferredReason::None;
+  i32 signal_hr = 0;
+  u64 uncertain_submissions = 0, deferred_released = 0, recovery_errors = 0;
   std::atomic<u64> presented{0};
   std::atomic<u64> late{0};
   std::atomic<u64> dropped{0};
@@ -736,9 +778,9 @@ void forget_inputs();
 // detail::presenting_state()'s, under its lock. (The Rust's `switch`.)
 u32 switch_to(std::optional<Presenting>& presenting, void* swap_chain, std::array<u32, 2> size, i32 format,
               Generator generator, u32 wanted);
-// The swap chain's buffers are about to be made again: nothing of ours waits to be shown, and no list of ours that
-// names a buffer still runs.
-void before_resize();
+// Drop scheduled pictures and wait before making the swap chain's buffers again.
+// False defers a resize while an uncertain submission may still name a buffer.
+bool before_resize();
 // How the pacer waits on presenting_state()'s condition variable with `held` (its lock): at most `at_most`, or
 // until told (nullopt). False: the pacer ends (the refdiff's budget; the real wait is always true).
 using PacerWait = std::function<bool(std::unique_lock<std::mutex>& held, std::optional<Nanos> at_most)>;

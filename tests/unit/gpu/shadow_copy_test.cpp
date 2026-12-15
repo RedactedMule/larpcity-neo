@@ -2,19 +2,29 @@
 // the arithmetic (gpu/shadow.h), so these go through a copy's own functions
 // with stand-ins for the hooks, and the refdiff mode gpu-shadow-copy runs it
 // against the Rust's lines.
+#include "larp/gpu/shadow_copy.h"
+
 #include <atomic>
+#include <cstddef>
 #include <cstring>
-#include <thread>
-#include <tuple>
 #include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
+#include <tuple>
+#include <type_traits>
 #include <vector>
 
 #include "check.h"
-#include "larp/gpu/shadow_copy.h"
+
+#if defined(_WIN32)
+#include <unknwn.h>
+#undef small
+#undef near
+#undef far
+#endif
 
 using namespace larp;
 namespace sh = larp::gpu::shadow;
@@ -59,7 +69,8 @@ void fresh() {
     if (!g_watched) return std::nullopt;
     sh::Writes w;
     w.now = g_now++;
-    for (auto it = g_journal.lower_bound(from / kPage); it != g_journal.end() && it->first < (to + kPage - 1) / kPage; ++it)
+    for (auto it = g_journal.lower_bound(from / kPage); it != g_journal.end() && it->first < (to + kPage - 1) / kPage;
+         ++it)
       w.written.emplace_back(it->first, it->second);
     return w;
   };
@@ -130,6 +141,33 @@ TEST(gpu_shadow_copy_shader_writes_go_back_as_runs) {
   const sh::Range r{a, a + n};
   copy->copy_back_done(std::span<const sh::Range>(&r, 1));
   CK(!copy->writes_pending());
+}
+
+TEST(gpu_shadow_pending_across_submissions) {
+  fresh();
+  g_watched = false;
+  Title t;
+  std::vector<u8> data(kPage, 0);
+  auto copy = sh::Shadow::make(nullptr, data.data(), 0x1000'0000, t.start(), kPage);
+  const usize a = t.start() + 16, b = t.start() + 64;
+  const sh::Range left{a, a + 16}, right{b, b + 16};
+  const auto complete = [&](const sh::Range& r) { copy->copy_back_done(std::span(&r, 1)); };
+  const auto held = [&](const sh::Range& r) { return copy->take_exact(std::span(&r, 1))[2]; };
+  sh::preparing(11);
+  copy->closing(a, 16);
+  CK(copy->writes_pending() && held(left) == 16);
+  copy->writing(a, 16);
+  copy->writing(b, 16);
+  sh::take_snapshots();
+  sh::preparing(12);
+  copy->writing(a, 16);
+  complete(left);
+  CK(copy->writes_pending() && held(left) == 16 && held(right) == 16);
+  complete(right);
+  CK(copy->writes_pending() && copy->update(a, 16) == 0 && held(right) == 0);
+  complete(left);
+  CK(!copy->writes_pending() && held(left) == 0 && copy->update(a, 16) == 16);
+  sh::preparing(0);
 }
 
 TEST(gpu_shadow_copy_a_lists_uses_hold_and_defer) {
@@ -228,4 +266,112 @@ TEST(gpu_shadow_copy_wide_copies_and_finds_whole_pieces) {
     want.emplace_back(lo, hi - lo);
   }
   CK(found[0] == want);
+}
+
+namespace {
+
+template <typename T>
+concept CanComHold = requires { typename sh::com::ComHold<T>; };
+
+struct ThrowingMove {
+  ThrowingMove() = default;
+  ThrowingMove(ThrowingMove&&) noexcept(false) {}
+};
+static_assert(!CanComHold<ThrowingMove>);
+
+struct MoveProbe {
+  std::atomic<int>* alive = nullptr;
+  u64 tag = 0;
+
+  MoveProbe() noexcept = default;
+  MoveProbe(std::atomic<int>* a, u64 t) noexcept : alive(a), tag(t) {
+    if (alive != nullptr) alive->fetch_add(1, std::memory_order_relaxed);
+  }
+  MoveProbe(const MoveProbe&) = delete;
+  MoveProbe& operator=(const MoveProbe&) = delete;
+  MoveProbe(MoveProbe&& other) noexcept
+      : alive(std::exchange(other.alive, nullptr)), tag(std::exchange(other.tag, 0)) {}
+  MoveProbe& operator=(MoveProbe&& other) noexcept {
+    if (this != &other) {
+      reset();
+      alive = std::exchange(other.alive, nullptr);
+      tag = std::exchange(other.tag, 0);
+    }
+    return *this;
+  }
+  ~MoveProbe() { reset(); }
+
+  void reset() noexcept {
+    if (alive != nullptr) alive->fetch_sub(1, std::memory_order_relaxed);
+    alive = nullptr;
+    tag = 0;
+  }
+};
+static_assert(CanComHold<MoveProbe>);
+static_assert(std::is_standard_layout_v<sh::com::ComHold<MoveProbe>>);
+static_assert(offsetof(sh::com::ComHold<MoveProbe>, vtbl) == 0);
+
+}  // namespace
+
+TEST(gpu_shadow_copy_com_hold_lifetime_and_unknown_abi) {
+  std::atomic<int> alive{0};
+
+  // Attach refuses without taking a reference: the value is let go before hold returns.
+  const bool refused = sh::com::ComHold<MoveProbe>::hold(MoveProbe{&alive, 11}, [&](void* u) {
+    CK(u != nullptr && alive.load() == 1);
+    return false;
+  });
+  CK(!refused && alive.load() == 0);
+
+  // Attach adds and releases a reference of its own, then refuses: still let go cleanly.
+  const bool transient = sh::com::ComHold<MoveProbe>::hold(MoveProbe{&alive, 22}, [&](void* u) {
+    const auto* const vtbl = *static_cast<const sh::com::UnknownVtbl* const*>(u);
+    CK(vtbl->add_ref(u) == 2);
+    CK(vtbl->release(u) == 1);
+    return false;
+  });
+  CK(!transient && alive.load() == 0);
+
+#if defined(_WIN32)
+  // Attach through real Windows IUnknown vtable calls, as SetPrivateDataInterface does.
+  IUnknown* kept = nullptr;
+  const bool attached = sh::com::ComHold<MoveProbe>::hold(MoveProbe{&alive, 0xC0DE}, [&](void* u) {
+    auto* const unk = static_cast<IUnknown*>(u);
+    CK(unk->AddRef() == 2);
+    kept = unk;
+    return true;
+  });
+  CK(attached && kept != nullptr && alive.load() == 1);
+  CK(sh::com::ComHold<MoveProbe>::of(kept)->value()->tag == 0xC0DE);
+
+  // QueryInterface contract: null out -> E_POINTER; null or unknown IID -> E_NOINTERFACE and *out = null;
+  // IID_IUnknown -> S_OK and an added reference.
+  CK(kept->QueryInterface(IID_IUnknown, nullptr) == E_POINTER);
+  void* bad = reinterpret_cast<void*>(uptr{0xdead});
+  static constexpr GUID kOther = {0x12345678, 0x9abc, 0xdef0, {1, 2, 3, 4, 5, 6, 7, 8}};
+  CK(kept->QueryInterface(kOther, &bad) == E_NOINTERFACE && bad == nullptr);
+  bad = reinterpret_cast<void*>(uptr{0xbeef});
+  const auto* const raw_vtbl = *reinterpret_cast<const sh::com::UnknownVtbl* const*>(kept);
+  CK(raw_vtbl->query_interface(kept, nullptr, &bad) == sh::com::kNoInterface && bad == nullptr);
+
+  IUnknown* queried = nullptr;
+  CK(kept->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&queried)) == S_OK);
+  CK(queried == kept && alive.load() == 1);
+
+  // Concurrent AddRef / Release across threads preserves the held value until the final reference drops.
+  std::vector<std::thread> threads;
+  for (usize t = 0; t < 4; ++t) {
+    threads.emplace_back([kept] {
+      for (usize i = 0; i < 1000; ++i) {
+        kept->AddRef();
+        kept->Release();
+      }
+    });
+  }
+  for (auto& t : threads) t.join();
+  CK(alive.load() == 1);
+
+  CK(queried->Release() == 1 && alive.load() == 1);
+  CK(kept->Release() == 0 && alive.load() == 0);
+#endif
 }

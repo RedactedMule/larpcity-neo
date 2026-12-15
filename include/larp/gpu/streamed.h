@@ -15,6 +15,8 @@
 // registry holds ranges there.
 #pragma once
 
+#include <atomic>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <utility>
@@ -83,6 +85,71 @@ void install();
 namespace detail {
 // The windows are as at the start (tests).
 void reset() noexcept;
+
+// Keep the previous complete set of pager windows readable while a writer
+// fills the next one. As in upstream #5538, the fields are atomic so even
+// a reader overtaken by two publications has no data race.
+struct WindowSlot {
+  struct Copy {
+    std::atomic<usize> cpu{0}, size{0}, gpu{0};
+
+    [[nodiscard]] Windows load() const noexcept {
+      return {cpu.load(std::memory_order_relaxed), size.load(std::memory_order_relaxed),
+              gpu.load(std::memory_order_relaxed)};
+    }
+  };
+  std::atomic<u64> seq{0};
+  Copy copies[2];
+  mutable std::mutex write_lock;
+
+  // The caller acquired 'first' from seq. Check the full sequence, not
+  // just which copy is current: the same copy can have been filled again.
+  [[nodiscard]] std::optional<Windows> read_at(u64 first) const noexcept {
+    const Windows w = copies[first & 1].load();
+    // If a load saw a later overwrite, pair with the fence in note: the
+    // publication switching away from this copy must already be visible.
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (seq.load(std::memory_order_relaxed) != first) return std::nullopt;
+    return w;
+  }
+
+  [[nodiscard]] Windows snapshot() const noexcept {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+      if (const auto w = read_at(seq.load(std::memory_order_acquire))) return *w;
+    }
+    // Repeated changes during the three loads: stop retrying. Nothing
+    // holding this lock calls out to another module or waits on the GPU.
+    const std::lock_guard hold(write_lock);
+    return copies[seq.load(std::memory_order_relaxed) & 1].load();
+  }
+
+  [[nodiscard]] std::optional<Windows> windows() const noexcept {
+    const Windows w = snapshot();
+    return w.size != 0 ? std::optional(w) : std::nullopt;
+  }
+
+  [[nodiscard]] std::optional<usize> alias(usize at) const noexcept {
+    const auto w = windows();
+    if (!w) return std::nullopt;
+    const usize bound = w->bound(at);
+    return bound != at ? std::optional(bound) : std::nullopt;
+  }
+
+  // The usual placement tells us the same windows again.
+  bool note(Windows w) {
+    if (read_at(seq.load(std::memory_order_acquire)) == w) return false;
+    const std::lock_guard hold(write_lock);
+    const u64 at = seq.load(std::memory_order_relaxed);
+    if (copies[at & 1].load() == w) return false;
+    Copy& next = copies[(at + 1) & 1];
+    std::atomic_thread_fence(std::memory_order_release);
+    next.cpu.store(w.cpu, std::memory_order_relaxed);
+    next.size.store(w.size, std::memory_order_relaxed);
+    next.gpu.store(w.gpu, std::memory_order_relaxed);
+    seq.store(at + 1, std::memory_order_release);
+    return true;
+  }
+};
 }  // namespace detail
 
 }  // namespace larp::gpu::streamed

@@ -17,6 +17,24 @@ using ui::Item;
 using ui::Kind;
 using ui::Tone;
 
+// Another program may have changed the file since this page opened. Only a missing
+// file can start from a template. Preserve an existing file if the read fails.
+Result<Ini> ini_for_edit(const Path& file, std::string_view initial) {
+  if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND)
+    return Ini::parse(initial);
+  const Result<std::string> text = read_file(file);
+  if (!text) return fail(text.error());
+  return Ini::parse(*text);
+}
+
+Result<void> save_edit(const Path& file, const Ini& ini, bool& backed_up) {
+  if (!backed_up) {
+    if (Result<void> saved = backup_file(file); !saved) return saved;
+    backed_up = true;
+  }
+  return write_file(file, ini.text());
+}
+
 // Adds a page's items one after another.
 struct Build {
   std::vector<Item>& out;
@@ -32,7 +50,7 @@ struct Build {
   void group(std::string_view words) { add(Kind::Group, words); }
   void text(std::string_view words) { add(Kind::Text, words); }
   void dim(std::string_view words) { add(Kind::Dim, words); }
-  void mono(std::string_view words) { add(Kind::Mono, words); }
+  void mono(std::string_view words, bool localize = false) { add(Kind::Mono, words).localize = localize; }
   void banner(std::string_view words, Tone tone) { add(Kind::Banner, words).tone = tone; }
   void fact(std::string_view label, std::string_view value) { add(Kind::Fact, label).note = wide(value); }
   Item& button(std::string_view id, std::string_view words, bool enabled = true, bool primary = false) {
@@ -77,6 +95,15 @@ std::string exit_text(u32 code) {
   return code < 0x10000 ? std::format("{}", code) : std::format("0x{:08X}", code);
 }
 
+std::string_view exit_detail(const RunEnd& end) noexcept {
+  if (!end.crash_line.empty()) return end.crash_line;
+  if (!end.crash_file.empty()) return "Open the crash report for details.";
+  // The GPU layer uses EXIT_UNSUPPORTED_GPU for missing shader capabilities and ray tracing.
+  if (end.exit_code == 78)
+    return "The selected GPU did not report a required feature. Search logs\\play.log for \"unsupported GPU\".";
+  return "No crash file was saved. See logs\\play.log.";
+}
+
 // The values a key of options.ini is offered with: the script's own, and the file's value when it is another.
 std::vector<std::string> option_values(const State& s, const OptionKey& key) {
   std::vector<std::string> values;
@@ -118,6 +145,7 @@ void page_play(Build& b, const State& s, const Result<LaunchPlan>& plan) {
   b.button("play:go", s.run == Run::Running ? "Running…" : "Play", plan.has_value() && s.run != Run::Running, true)
       .big = true;
   if (!plan && s.run != Run::Running) b.banner(plan.error(), Tone::Warn);
+  if (!s.choices_error.empty()) b.banner(s.choices_error, Tone::Warn);
   switch (s.run) {
     case Run::Idle: break;
     case Run::Running:
@@ -131,10 +159,7 @@ void page_play(Build& b, const State& s, const Result<LaunchPlan>& plan) {
         b.banner("The game ended normally (exit code 0).", Tone::Plain);
         break;
       }
-      b.banner(std::format("The game ended with exit code {}.\n{}", exit_text(s.end.exit_code),
-                           !s.end.crash_line.empty()
-                               ? s.end.crash_line
-                               : std::string("It left no crash file; see logs\\play.log.")),
+      b.banner(std::format("The game ended with exit code {}.\n{}", exit_text(s.end.exit_code), exit_detail(s.end)),
                Tone::Warn);
       b.button("crash:open", "Open crash report", !s.end.crash_file.empty());
       if (s.can_zip)
@@ -240,6 +265,7 @@ void page_this_pc(Build& b, const State& s) {
 
   b.group("Graphics mode");
   if (!s.options_error.empty()) b.banner(s.options_error, Tone::Warn);
+  if (!s.edit_error.empty()) b.banner(s.edit_error, Tone::Warn);
   const std::string recommended = s.report ? recommended_mode(*s.report) : std::string();
   option_row(b, s, "graphics_mode", "Graphics mode",
              std::format("For older and weaker cards. Recommended for 8 GB or less: low for 6 to 8 GB, lowest for 4 GB.{} "
@@ -254,10 +280,46 @@ void page_this_pc(Build& b, const State& s) {
         "was is kept as options.ini.bak.");
 }
 
+// Launcher-only choices. Keep them out of options.ini, which the command scripts also parse.
+constexpr std::string_view kLauncherHeader = "; LarpCity Neo launcher preferences. Safe to delete.\r\n";
+
+struct AdvancedOption {
+  std::string_view key;
+  std::string_view variable;
+  std::string_view enabled;
+  std::string_view label;
+  std::string_view note;
+  enum Scope { All, Native, Nvidia } scope;
+
+  bool available(Flavor flavor) const {
+    return scope == All || flavor == Flavor::Nvidia || (scope == Native && flavor == Flavor::NativeAmd);
+  }
+  bool selected(const Ini& ini) const {
+    const auto value = ini.get(key);
+    return value && same_text(*value, enabled);
+  }
+};
+
+constexpr AdvancedOption kAdvanced[] = {
+    {"fg_backend", "LARP_FG_BACKEND", "streamline", "DLSS frame generation backend",
+     "Enable DLSS frame generation separately. Streamline needs compatible hardware and DLLs in bin\\streamline "
+     "or LARP_STREAMLINE_DIR. The package does not include these DLLs.", AdvancedOption::Nvidia},
+    {"geometry_whole", "LARP_NEO_GEOMETRY_WHOLE", "on", "Whole geometry buffers",
+     "Uses more VRAM. Neo tries whole buffers only with at least 14 GiB of dedicated VRAM and enough free budget.",
+     AdvancedOption::Native},
+    {"audio_decode_thread", "LARP_AUDIO_DECODE_THREAD", "on", "Audio decode workers",
+     "Moves decoding and reverb to worker threads. Return to default if audio starts to lag or break up.",
+     AdvancedOption::Native},
+    {"pso_pack", "LARP_NEO_PSO_PACK", "on", "Packed pipeline cache",
+     "Experimental. Groups new pipeline blobs into fewer files. Existing files stay readable. Neo does not move or "
+     "delete them.", AdvancedOption::All},
+};
+
 void page_settings(Build& b, const State& s) {
   b.heading("Settings");
   const bool running = s.run == Run::Running;
   if (!s.options_error.empty()) b.banner(s.options_error, Tone::Warn);
+  if (!s.edit_error.empty()) b.banner(s.edit_error, Tone::Warn);
   b.group("At start (options.ini)");
   option_row(b, s, "frame_rate", "Frame-rate cap",
              "Frames a second the game aims for. It wins over the cap in settings.ini and in the game's menu.");
@@ -268,6 +330,14 @@ void page_settings(Build& b, const State& s) {
     option_row(b, s, "coherent_views", "coherent_views", "The fix for tearing mouths. default: by the card.");
     option_row(b, s, "no_live_quads", "no_live_quads", "Discarded pixels leave at the discard. default: by the card.");
     option_row(b, s, "cores", "Where the game's threads run", "default is fast; ccd binds the game to the first CCD.");
+  }
+  b.group("Advanced settings (launcher.ini)");
+  b.dim("Applies on the next launch from LarpNeo. Default leaves the runtime in control. Entries in "
+        "bin\\neo-switches.txt take priority.");
+  for (const auto& option : kAdvanced) {
+    if (!option.available(s.flavor)) continue;
+    b.pick(Kind::Choice, std::format("advanced:{}", option.key), option.label,
+           {"default", std::string(option.enabled)}, option.selected(s.launcher_ini) ? 1 : 0, option.note);
   }
   if (!s.have_settings) {
     b.group("The title's settings (settings.ini)");
@@ -441,7 +511,7 @@ ui::Sheet sheet_copy(const State& s) {
   if (!s.copy_plan.lines.empty()) {
     std::string lines;
     for (const std::string& line : s.copy_plan.lines) lines += (lines.empty() ? "" : "\n") + line;
-    b.mono(lines);
+    b.mono(lines, true);  // the launcher's copy preview, not external tool output
   } else if (s.copy_plan.error.empty()) {
     b.text("There is nothing to copy from that folder.");
   }
@@ -502,8 +572,8 @@ void App::load() {
   if (const std::optional<std::string> dir = text_of(root / L"game-dir.txt")) s.game_dir = game_dir_of(*dir);
   s.have_title = s.title && s.game_dir && is_file(*s.game_dir / s.title->program);
 
-  if (const std::optional<std::string> own = text_of(root / L"launcher.ini")) {
-    const Ini ini = Ini::parse(*own);
+  s.launcher_ini = Ini::parse(text_of(root / L"launcher.ini").value_or(std::string()));
+  if (const Ini& ini = s.launcher_ini; !ini.empty()) {
     if (const auto v = ini.get("console"))
       if (const auto c = console_of(*v)) s.console = *c;
     if (const auto v = ini.get("input"))
@@ -537,7 +607,7 @@ void App::load() {
   }
 }
 
-Result<LaunchPlan> App::plan() const {
+Result<LaunchPlan> App::base_plan() const {
   if (!s.have_program) return fail("bin\\larp.exe is not in this folder: put the launcher into the LarpNeo folder.");
   if (!s.package_error.empty()) return fail(s.package_error);
   if (!s.title) return fail(s.title_error);
@@ -558,6 +628,25 @@ Result<LaunchPlan> App::plan() const {
   return plan_launch(request);
 }
 
+Result<LaunchPlan> App::plan() const {
+  auto result = base_plan();
+  if (!result) return result;
+  // Read manual overrides at launch, including edits made while the window was open. Do not
+  // supply any experimental defaults if the file exists but cannot be read.
+  std::optional<Ini> manual;
+  for (const auto& option : kAdvanced) {
+    if (!option.available(s.flavor) || !option.selected(s.launcher_ini)) continue;
+    if (!manual) {
+      auto switches = ini_for_edit(s.root / L"bin" / L"neo-switches.txt", "");
+      if (!switches) return result;
+      manual = std::move(*switches);
+    }
+    if (!manual->get(option.variable))
+      result->env.try_emplace(wide(option.variable), option.enabled == "on" ? L"1" : wide(option.enabled));
+  }
+  return result;
+}
+
 Result<RunEnd> App::play_and_wait() {
   Result<LaunchPlan> p = plan();
   if (!p) return std::unexpected(p.error());
@@ -573,7 +662,7 @@ ui::View App::view() const {
   v.page = static_cast<int>(s.page);
   Build b{v.items};
   switch (s.page) {
-    case Page::Play: page_play(b, s, plan()); break;
+    case Page::Play: page_play(b, s, base_plan()); break;
     case Page::ThisPc: page_this_pc(b, s); break;
     case Page::Settings: page_settings(b, s); break;
     case Page::Tools: page_tools(b, s); break;
@@ -597,30 +686,35 @@ std::map<std::wstring, std::wstring> App::tool_env() const {
 
 void App::save_choices() {
   const Path file = s.root / L"launcher.ini";
-  Ini ini;
-  if (Result<std::string> text = read_file(file)) ini = Ini::parse(*text);
-  else ini = Ini::parse("; LarpCity Neo's launcher: what the Play page was last set to. Safe to delete.\r\n");
-  ini.put("console", name(s.console));
-  ini.put("input", name(s.input));
-  ini.put("intro", s.intro ? "on" : "off");
-  (void)write_file(file, ini.text());
+  s.choices_error.clear();
+  Result<Ini> ini = ini_for_edit(file, kLauncherHeader);
+  if (!ini) {
+    s.choices_error = "Play choices were not saved. " + ini.error();
+    return;
+  }
+  ini->put("console", name(s.console));
+  ini->put("input", name(s.input));
+  ini->put("intro", s.intro ? "on" : "off");
+  if (Result<void> done = write_file(file, ini->text()); !done)
+    s.choices_error = "Play choices were not saved. " + done.error();
+  else
+    s.launcher_ini = std::move(*ini);
 }
 
 void App::set_option(std::string_view key, std::string_view value) {
   if (!option_valid(s.flavor, key, value)) return;
   const Path file = s.root / L"options.ini";
-  // The file as it is now: another program may have changed it since the page was made.
-  Ini ini;
-  if (Result<std::string> text = read_file(file)) ini = Ini::parse(*text);
-  if (!options_saved_) {
-    if (Result<void> saved = backup_file(file); !saved) {
-      s.options_error = saved.error();
-      return;
-    }
-    options_saved_ = true;
+  Result<Ini> ini = ini_for_edit(file, "");
+  if (!ini) {
+    s.edit_error = ini.error();
+    return;
   }
-  ini.put(key, value);
-  if (Result<void> done = write_file(file, ini.text()); !done) s.options_error = done.error();
+  ini->put(key, value);
+  if (Result<void> done = save_edit(file, *ini, options_saved_); !done) {
+    s.edit_error = done.error();
+    return;
+  }
+  s.edit_error.clear();
   load();
 }
 
@@ -628,17 +722,24 @@ void App::set_setting(std::string_view key, std::string_view value) {
   if (s.run == Run::Running) return;
   const Path file = settings_path(s.root);
   Result<std::string> text = read_file(file);
-  if (!text) return;
+  if (!text) {
+    s.edit_error = text.error();
+    return;
+  }
   Ini ini = Ini::parse(*text);
   // The list the file itself gives for the key decides, as it is now.
   bool valid = false;
   for (const SettingDef& def : setting_defs(ini)) valid = valid || (def.key == key && setting_valid(def, value));
-  if (!valid) return;
-  if (!settings_saved_) {
-    if (!backup_file(file)) return;
-    settings_saved_ = true;
+  if (!valid || !ini.set(key, value)) {
+    s.edit_error = "The choices in settings.ini have changed. Check the updated list and try again.";
+    load();
+    return;
   }
-  if (ini.set(key, value)) (void)write_file(file, ini.text());
+  if (Result<void> done = save_edit(file, ini, settings_saved_); !done) {
+    s.edit_error = done.error();
+    return;
+  }
+  s.edit_error.clear();
   load();
 }
 
@@ -937,6 +1038,27 @@ void App::act(const ui::Action& action) {
   }
   if (id == "opt:open") return open_path(s.root / L"options.ini");
   if (id == "set:open") return open_path(settings_path(s.root));
+  if (id.starts_with("advanced:")) {
+    if (action.index != 0 && action.index != 1) return;
+    for (const auto& option : kAdvanced) {
+      if (!option.available(s.flavor) || id.substr(9) != option.key) continue;
+      const Path file = s.root / L"launcher.ini";
+      auto ini = ini_for_edit(file, kLauncherHeader);
+      if (!ini) {
+        s.edit_error = ini.error();
+        return;
+      }
+      ini->put(option.key, action.index == 1 ? option.enabled : "default");
+      if (const auto saved = write_file(file, ini->text()); !saved) {
+        s.edit_error = saved.error();
+        return;
+      }
+      s.launcher_ini = std::move(*ini);
+      s.edit_error.clear();
+      return;
+    }
+    return;
+  }
   if (id.starts_with("opt:")) {
     const std::string_view key = id.substr(4);
     for (const OptionKey& k : option_keys(s.flavor)) {

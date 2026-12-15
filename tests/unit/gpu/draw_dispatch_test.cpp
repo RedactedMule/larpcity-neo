@@ -64,6 +64,8 @@ struct Fake {
   void once_graphics() {}
   void once_mesh_cut(u32) {}
   bool bind(St&, const dr::HostList*, const Pipe&, bool) const { return binds; }
+  std::vector<usize> checked_at;
+  void exposure_wait(const dr::HostList*, const Pipe&) { checked_at.push_back(dispatches.size()); }
   std::array<u32, 3> groups_of(const Pipe&, std::array<u32, 3> n) const { return {n[0] / 64, n[1], n[2]}; }
   std::optional<std::pair<u32, u32>> group_base(const Pipe&) const { return base; }
   template <class F>
@@ -102,6 +104,7 @@ TEST(draw_dispatch_in_parts_over_part_groups) {
   // In threads: groups of the program's size, at once.
   dr::dispatch_by(a, st, nullptr, 150'000, 2, 1, true);
   REQUIRE(a.dispatches.size() == 4);
+  CK((a.checked_at == std::vector<usize>{0, 3}));
   CK((a.dispatches[3] == std::tuple<u32, u32, u32>{150'000 / 64, 2, 1}));
 }
 
@@ -120,6 +123,7 @@ TEST(draw_dispatch_dropped_and_counted) {
   a.binds = false;
   dr::dispatch_by(a, st, nullptr, 1, 1, 1, false);
   CK(a.dropped_ == 2 && a.dispatched_ == 0);
+  CK(a.checked_at.empty());
 }
 
 TEST(draw_dispatch_mesh_cut_and_dropped) {

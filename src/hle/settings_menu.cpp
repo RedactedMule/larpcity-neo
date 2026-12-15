@@ -2,7 +2,7 @@
 // layer's texts (larp-core i18n.rs, English), the wrapping of a text into
 // the panel's lines, and the input kept from the title after the menu
 // closed (larp-hle settings/menu.rs at 06c7b857). The menu itself is
-// src/hle/settings_menu.inc, a part of settings_win.cpp.
+// src/hle/settings_menu.inc, a part of settings.cpp.
 #include "larp/hle/settings_menu.h"
 
 #include <algorithm>
@@ -147,7 +147,12 @@ Swallow Swallow::start(u32 actions, u32 pad_buttons, std::span<const u8> raw_vks
 }
 
 bool Swallow::any_held(u32 held, u32 pad_buttons, std::span<const u8> raw_vks) const noexcept {
-  if ((held & actions_) != 0 || (pad_buttons & pad_buttons_) != 0) return true;
+  // Directions also come from the analog stick, which would keep closing F10
+  // blocked while the stick is held the way it was (upstream #3646). The
+  // physical D-pad buttons and arrow keys are tracked by their own bits and
+  // key codes.
+  constexpr u32 kDirections = menu::UP | menu::DOWN | menu::LEFT | menu::RIGHT;
+  if ((held & actions_ & ~kDirections) != 0 || (pad_buttons & pad_buttons_) != 0) return true;
   return std::any_of(vks_.begin(), vks_.end(),
                      [&](u8 vk) { return std::find(raw_vks.begin(), raw_vks.end(), vk) != raw_vks.end(); });
 }

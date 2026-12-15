@@ -163,7 +163,7 @@
   V shifted(V off, V shift);  // 9876
   V lane_heap_index(const resource::Source& src, bool sampler);  // throws WhyErr  // 9886
   V fetched_index(resource::Site load, u8 first, bool sampler);  // throws WhyErr  // 9949
-  V heap_index(resource::Site load, u8 first, bool sampler);  // throws WhyErr  // 9989
+  V heap_index(resource::Site load, u8 first, bool sampler, std::optional<V>* packed = nullptr);  // throws WhyErr  // 9989
   V heap_slot(RootType root, V addr, bool sampler);  // 10033
   void valu(const ir::Inst& inst, usize b, usize i);  // throws WhyErr  // 10072
   std::pair<V, std::optional<V>> dpp(const ir::Inst& inst, gfx10::Dpp dpp);  // throws WhyErr  // 10139

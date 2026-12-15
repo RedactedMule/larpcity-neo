@@ -138,6 +138,14 @@ struct CardBuffer {
   u64 len = 0;
 };
 [[nodiscard]] std::optional<CardBuffer> card_buffer();
+// Borrowed for the run. Tests must finish all uses before detail::reset().
+struct CardBufferView {
+  ID3D12Resource* buffer = nullptr;
+  u64 gpu = 0;
+  u64 width = 0;
+  u64 len = 0;
+};
+[[nodiscard]] std::optional<CardBufferView> card_buffer_view() noexcept;
 
 // These bytes of title memory, [address, address + len), are final now
 // (`event`: what the title's announcement was). Cut to the heap's range:
@@ -280,7 +288,8 @@ struct OutsidePieces {
 // Upload buffers made for the feed since the start: arenas, buffers of
 // their own; and their bytes.
 [[nodiscard]] std::array<u64, 4> uploads() noexcept;
-// For the tests: the feed as at the start (what it holds is let go).
+// Tests only. Quiesce readers and submissions first. This invalidates
+// all borrows from copy_holding and card_buffer_view.
 void reset();
 
 }  // namespace detail

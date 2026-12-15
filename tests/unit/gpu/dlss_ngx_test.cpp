@@ -4,6 +4,7 @@
 // three call tables, NGX and part 1's state are saved or put back.
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -66,6 +67,8 @@ u32 t_none(dl::Params*, const char*, usize) { return 0xBAD0'0000u; }
 
 std::array<usize, 17> g_table{};
 std::vector<std::unique_ptr<TMap>> g_maps;
+i64 g_create_reads = 0;
+std::vector<std::string> g_create_times;
 int g_evaluated = 0;
 int g_released = 0;
 int g_destroyed = 0;
@@ -165,11 +168,19 @@ TEST(dlss_ngx_context_made_queried_evaluated_held_and_released) {
   g_table[1] = reinterpret_cast<usize>(&t_set_f32);
   g_table[6] = g_table[7] = reinterpret_cast<usize>(&t_set_ptr);
   g_table[9] = g_table[11] = g_table[12] = reinterpret_cast<usize>(&t_get);
-  dl::set_ngx_calls(stand_in());
+  g_create_reads = 0;
+  g_create_times.clear();
+  auto n = stand_in();
+  n.create_clock = []() noexcept {
+    return std::chrono::steady_clock::time_point{} + std::chrono::microseconds{1234 * g_create_reads++};
+  };
+  dl::set_ngx_calls(n);
   dl::DlssCalls d;
   d.ngx_ready = [] { return dl::ngx() != nullptr; };
   d.env = [](const char*) -> std::optional<std::string> { return std::nullopt; };
-  d.log = [](int, const std::string&) {};
+  d.log = [](int level, const std::string& text) {
+    if (level == 1 && text.starts_with("NGX CreateFeature ")) g_create_times.push_back(text);
+  };
   dl::set_dlss_calls(d);
 
   const auto ready = dl::prepare();
@@ -212,6 +223,16 @@ TEST(dlss_ngx_context_made_queried_evaluated_held_and_released) {
   CK(g_evaluated == 1 && g_held.size() == 1 && g_released == 0);
   const dl::detail::Counts c = dl::detail::counts();
   CK(c.evaluated >= 1 && c.created >= 1);
+
+  // Another title cut, then a continuous frame. Both use the same feature.
+  CK(dl::dispatch(&ctx, dsp.data()) == 0);
+  dsp[0x198] = 0;
+  CK(dl::dispatch(&ctx, dsp.data()) == 0);
+  const auto after = dl::detail::counts();
+  CK(after.created == c.created && after.evaluated == c.evaluated + 2 && after.resets == c.resets + 1);
+  CK(g_held.size() == 3 && g_held[0] == g_held[1] && g_held[0] == g_held[2]);
+  CK(g_create_reads == 2);
+  CK(g_create_times == std::vector<std::string>{"NGX CreateFeature feature=super_resolution host_us=1234 result=0x1"});
 
   CK(dl::destroy_context(&ctx, nullptr) == 0 && ctx == nullptr);
   CK(g_released == 0);

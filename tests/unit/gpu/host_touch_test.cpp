@@ -184,3 +184,49 @@ TEST(gpu_host_touch_newest_hazard_and_bracket_counts) {
     }
   }
 }
+
+TEST(gpu_host_touch_meet_orders_cross_queue_rt_writes_only) {
+  ho::Touch none, read, write, both;
+  read.rt_read = true;
+  write.rt_write = true;
+  both.rt_read = both.rt_write = true;
+  CK(ho::meet(write, read).order && ho::meet(read, write).order && ho::meet(write, write).order);
+  CK(ho::meet(both, read).order && ho::meet(read, both).order);
+  CK(!ho::meet(read, read).order && !ho::meet(write, none).order && !ho::meet(none, write).order);
+  CK(!ho::meet(read, none).order && !ho::meet(none, none).order);
+}
+
+TEST(gpu_host_touch_of_reads_the_lists_rt_notes) {
+  const Saved saved;
+  ls::HostList reader, writer;
+  reader.note_rt_read();
+  writer.note_rt_write();
+  CK(reader.dirty.load() && writer.dirty.load());
+  CK(!reader.untouched() && !writer.untouched());
+  CK(!reader.skippable_after_steps() && !writer.skippable_after_steps());
+  const ls::HostList* const runs[] = {&reader, &writer};
+  const ho::Touch t = ho::Touch::of(std::span<const ls::HostList* const>(runs, 1), {}, {}, 0);
+  const ho::Touch u = ho::Touch::of(std::span<const ls::HostList* const>(runs + 1, 1), {}, {}, 0);
+  const ho::Touch both = ho::Touch::of(runs, {}, {}, 0);
+  CK(t.rt_read && !t.rt_write && u.rt_write && !u.rt_read && both.rt_read && both.rt_write);
+  CK(ho::meet(t, u).order && !ho::meet(t, t).order);
+}
+
+TEST(gpu_host_touch_uses_newest_conflicting_rt_fence_and_resets_notes) {
+  const Saved saved;
+  ls::HostList list;
+  list.note_rt_read();
+  list.note_rt_write();
+  list.release();
+  CK(!list.rt_read.load() && !list.rt_write.load());
+  ho::Touch idle, read, write;
+  read.rt_read = true;
+  write.rt_write = true;
+  const ho::FlightAt flights[] = {{2, &write}, {4, &read}, {6, &idle}};
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass) ho::set_touch_calls(ho::real_touch_calls());
+    CK(ho::across(0, read, flights, 0, 0).first == 2);
+    CK(ho::across(0, write, flights, 0, 0).first == 4);
+    CK(ho::across(0, idle, flights, 0, 0).first == 0);
+  }
+}

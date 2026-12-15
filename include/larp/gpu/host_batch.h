@@ -160,6 +160,8 @@ class Batch {
   Gathered& entry(const std::shared_ptr<shadow::Shadow>& shadow);
   std::vector<Gathered> refreshes_;
   std::unordered_map<usize, usize> index_;
+  // An index survives growth. Verify the entry itself after a swap or flush.
+  usize last_at_ = 0;
 };
 
 }  // namespace larp::gpu::host

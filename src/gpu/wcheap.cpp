@@ -466,6 +466,9 @@ void unlocking(const Lock& lock) {
   if (!lock.resource) return;
   const Resource resource = *lock.resource;
   if (!C().meets_wc_heap(lock.ptr, lock.size)) return;
+  // Only a lock that could have opened a heap entry can consume one.
+  // A read or a wrapping range may alias a valid writer at the same pointer.
+  if (lock.mode == 1 || lock.size > ~usize{0} - lock.ptr) return;
   std::optional<bool> seen;
   {
     const std::lock_guard guard(g_open_lock);
@@ -478,7 +481,7 @@ void unlocking(const Lock& lock) {
   }
   // A taken buffer: no final range; the whole buffer goes up from title
   // memory to its copy ahead of the next submission.
-  if (seen && lock.mode != 1 && is_taken(resource)) {
+  if (seen && is_taken(resource)) {
     (void)C().taken_written(static_cast<u64>(resource.memory));
     return;
   }

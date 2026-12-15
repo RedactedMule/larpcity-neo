@@ -21,7 +21,6 @@
 #include <optional>
 #include <string>
 #include <tuple>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -161,15 +160,11 @@ struct Seen {
   }
 };
 
-struct PairHash {
-  usize operator()(const std::pair<u64, u64>& p) const noexcept { return std::hash<u64>{}(p.first * 31 + p.second); }
-};
-
 struct St {
   Seen seen;
   std::pair<usize, std::vector<u32>> singles;
   std::vector<std::tuple<usize, u32, u32>> dynamic;
-  std::unordered_map<std::pair<u64, u64>, u32, PairHash> list_views;
+  dr::ListViews list_views;
   std::vector<u64> held;
 };
 
@@ -404,7 +399,7 @@ void one_case(Mix& m) {
   for (const auto& [h, f, n] : st.dynamic) s += std::format("{}.{}.{},", h, f, n);
   s += "] V[";
   std::vector<std::tuple<u64, u64, u32>> views;
-  for (const auto& [key, v] : st.list_views) views.emplace_back(key.first, key.second, v);
+  st.list_views.for_each([&](const auto& key, u32 v) { views.emplace_back(key.first, key.second, v); });
   std::sort(views.begin(), views.end());
   for (const auto& [h, ch, v] : views) s += std::format("{}.{}:{},", h, ch, v);
   s += "] H[";

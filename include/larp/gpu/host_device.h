@@ -86,6 +86,14 @@ inline constexpr u32 kAdapterSoftware = 2;
 inline constexpr i32 kHighPerformance = 2;
 inline constexpr u32 kFeatureLevel12 = 0xc000;
 
+// Process and system counters at a device startup boundary. Sizes are
+// bytes. A missing reading stays distinct from a measured zero.
+struct DeviceMemory {
+  u64 time_us = 0;  // monotonic
+  std::optional<u64> working_set, private_bytes, private_working_set, shared_commit;
+  std::optional<u64> available, commit_total, commit_limit;
+};
+
 // Objects are opaque pointers holding one reference each, given back by `release`. HRESULTs are i32 (< 0: failed);
 // a failed call that the windows crate turns into an Error takes the thread's error info as it does.
 struct DeviceCalls {
@@ -114,8 +122,11 @@ struct DeviceCalls {
   i32 (*removed_reason)(ID3D12Device* device) = nullptr;
   // The log: `text` is the message, then " name=value" per field (unset: log_text, module larp_gpu::host).
   void (*log)(Level level, std::string_view text) = nullptr;
+  // Startup only. Real calls opt in with LARP_DEVICE_MEMORY_TRACE=1.
+  // Stand-ins supply their own sampler or leave tracing off.
+  DeviceMemory (*device_memory)() = nullptr;
 };
-// The calls in use (unset entries: the real ones on Windows).
+// Unset entries use the real calls on Windows, except the optional sampler.
 [[nodiscard]] const DeviceCalls& device_calls() noexcept;
 // Sets the calls (tests, refdiff); set entries replace the real ones.
 void set_device_calls(const DeviceCalls& calls) noexcept;

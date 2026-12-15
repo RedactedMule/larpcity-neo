@@ -1,10 +1,11 @@
-#include "larp/gpu/poolheap.h"
-
-#include <windows.h>
 #include <d3d12.h>
+#include <windows.h>
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cstdlib>
+#include <string_view>
 #include <format>
 #include <map>
 #include <mutex>
@@ -14,6 +15,7 @@
 #include "larp/core/log.h"
 #include "larp/gpu/cardmem.h"
 #include "larp/gpu/hostmem.h"
+#include "larp/gpu/poolheap.h"
 #include "larp/gpu/resource.h"
 
 namespace larp::gpu::poolheap {
@@ -114,7 +116,9 @@ usize kind(const D3D12_RESOURCE_DESC& desc) noexcept {
   return 1;
 }
 
-constexpr u64 next_multiple_of(u64 v, u64 of) noexcept { return (v + of - 1) / of * of; }
+constexpr u64 next_multiple_of(u64 v, u64 of) noexcept {
+  return (of & (of - 1)) == 0 ? (v + of - 1) & ~(of - 1) : (v + of - 1) / of * of;
+}
 
 // The size and alignment of a texture of `desc` made castable to `casts`,
 // where there are any and the host has the call that says.
@@ -173,17 +177,27 @@ std::optional<Why> lay_out(const std::map<usize, Member>& members, Range range, 
     of.push_back(&it->second);
   }
   const usize heaps_n = one_heap ? 1 : 3;
-  const Packing packing = pack(spans, pages, heaps_n, [&](usize index) -> std::optional<Size> {
-    const Member& m = *of[index];
-    const usize heap = one_heap ? 0 : kind(m.desc);
-    if (m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return Size{next_multiple_of(m.desc.Width, kPage), kPage, heap};
-    const D3D12_RESOURCE_ALLOCATION_INFO info = host->GetResourceAllocationInfo(0, 1, &m.desc);
-    if (info.SizeInBytes == UINT64_MAX || info.Alignment == 0) return std::nullopt;
-    // What it takes made castable, where the host says: no less than that.
-    const auto castable = castable_info(host, m.desc, m.casts);
-    return Size{std::max(info.SizeInBytes, castable ? castable->first : 0),
-                std::max({info.Alignment, castable ? castable->second : 0, u64{kPage}}), heap};
-  });
+  // The reference order reproduces the original offsets. Searching for
+  // tighter layouts can cost more than a frame on large pools.
+  static const Placer placer = [] {
+    const char* mode = std::getenv("LARP_POOLHEAP_FIT");
+    return mode && std::string_view(mode) == "smallest" ? Placer::Smallest : Placer::Reference;
+  }();
+  const Packing packing = pack(
+      spans, pages, heaps_n,
+      [&](usize index) -> std::optional<Size> {
+        const Member& m = *of[index];
+        const usize heap = one_heap ? 0 : kind(m.desc);
+        if (m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+          return Size{next_multiple_of(m.desc.Width, kPage), kPage, heap};
+        const D3D12_RESOURCE_ALLOCATION_INFO info = host->GetResourceAllocationInfo(0, 1, &m.desc);
+        if (info.SizeInBytes == UINT64_MAX || info.Alignment == 0) return std::nullopt;
+        // What it takes made castable, where the host says: no less than that.
+        const auto castable = castable_info(host, m.desc, m.casts);
+        return Size{std::max(info.SizeInBytes, castable ? castable->first : 0),
+                    std::max({info.Alignment, castable ? castable->second : 0, u64{kPage}}), heap};
+      },
+      placer);
   static constexpr D3D12_HEAP_FLAGS kFlags[3] = {D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
                                                  D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
                                                  D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
@@ -208,7 +222,8 @@ std::optional<Why> lay_out(const std::map<usize, Member>& members, Range range, 
     }
     hostmem::heap(hostmem::Pool::AliasPool, heap);
     if (g_hooks.host_name != nullptr)
-      g_hooks.host_name(heap, std::format("the alias pool {:#x}+{:#x}, heap {}", range.first, range.second - range.first, n));
+      g_hooks.host_name(heap,
+                        std::format("the alias pool {:#x}+{:#x}, heap {}", range.first, range.second - range.first, n));
     held += desc.SizeInBytes;
     layout.heaps.push_back(heap);
   }
@@ -242,7 +257,8 @@ std::optional<Placed> place(usize address, const D3D12_RESOURCE_DESC& desc) {
   if (std::none_of(s.layouts.begin(), s.layouts.end(), is)) {
     // The layouts of placements before this one go, and of reservations the
     // title freed: their heaps stay with what is still placed in them.
-    const std::vector<Range> live = g_hooks.regions_pool_ranges != nullptr ? g_hooks.regions_pool_ranges() : std::vector<Range>{};
+    const std::vector<Range> live =
+        g_hooks.regions_pool_ranges != nullptr ? g_hooks.regions_pool_ranges() : std::vector<Range>{};
     const auto lives = [&](Range r) { return std::find(live.begin(), live.end(), r) != live.end(); };
     std::erase_if(s.layouts, [&](const Layout& l) { return !(l.placement == placement && lives(l.range)); });
     std::erase_if(s.refused, [&](const auto& r) {
@@ -278,6 +294,334 @@ std::optional<Placed> place(usize address, const D3D12_RESOURCE_DESC& desc) {
   return Placed{heap, found->second.offset};
 }
 
+// The placer's arithmetic, on one heap's members: constexpr, so that the
+// small layout below is worked out by the compiler.
+
+// Where a member goes among the offsets it fits at: the lowest, or the one
+// that leaves the least room under the next member it may not overlap.
+enum class FitMode : u8 { FirstFit, BestFitGap };
+
+struct Item {
+  u64 size = 0;
+  u64 alignment = 1;
+};
+
+// One heap's members and which of them may not overlap (`conflict.test(a,
+// b)`, symmetric, never a with itself).
+struct Heap {
+  std::vector<Item> items;
+  BitMatrix conflict;
+};
+
+struct Taken {
+  u64 from = 0, to = 0;
+  u32 item = 0;
+};
+
+struct Scratch {
+  std::vector<Taken> placed, apart;
+  std::vector<u64> ends;
+};
+
+// The heap's members placed in `order`, each at the lowest offset (0, or the
+// end of one placed) on its alignment where nothing placed that it may not
+// overlap is (FirstFit), or at the one of those offsets leaving the least
+// room under the next such member (BestFitGap); offsets into `at` (by item).
+// Returns the end of the highest. The ends and the members placed are kept
+// in offset order, so each member's offsets are walked once with the members
+// that start below the walk's far end: O(n) a member.
+template <FitMode Mode>
+constexpr u64 eval_order(const Heap& h, std::span<const u32> order, std::span<u64> at, Scratch& s) {
+  s.placed.clear();
+  s.placed.reserve(order.size());
+  s.apart.resize(order.size());
+  s.ends.assign(1, 0);
+  s.ends.reserve(order.size() + 1);
+  u64 top = 0;
+  for (const u32 i : order) {
+    const Item& it = h.items[i];
+    const std::span<const u64> row = h.conflict.row(i);
+    usize apart_n = 0;
+    for (const Taken& t : s.placed) {
+      s.apart[apart_n] = t;
+      apart_n += static_cast<usize>((row[t.item >> 6] >> (t.item & 63)) & 1);
+    }
+    // s.apart[0, below) start below the candidate's end; `reach` is the
+    // furthest any of them ends.
+    const bool pow2 = (it.alignment & (it.alignment - 1)) == 0;
+    const u64 mask = it.alignment - 1;
+    usize below = 0;
+    u64 reach = 0, best = 0, best_gap = 0;
+    bool found = false;
+    for (const u64 end : s.ends) {
+      const u64 candidate = pow2 ? (end + mask) & ~mask : (end + mask) / it.alignment * it.alignment;
+      while (below < apart_n && s.apart[below].from < candidate + it.size) reach = std::max(reach, s.apart[below++].to);
+      if (reach > candidate) continue;
+      if constexpr (Mode == FitMode::FirstFit) {
+        best = candidate;
+        found = true;
+        break;
+      } else {
+        const u64 gap = below < apart_n ? s.apart[below].from - (candidate + it.size) : ~u64{0};
+        if (!found || gap < best_gap) {
+          best = candidate;
+          best_gap = gap;
+          found = true;
+        }
+      }
+    }
+    // (The last end is that of the highest placed: the member always fits
+    // there.)
+    at[i] = best;
+    const Taken t{best, best + it.size, i};
+    s.placed.insert(std::upper_bound(s.placed.begin(), s.placed.end(), t.from,
+                                     [](u64 from, const Taken& x) { return from < x.from; }),
+                    t);
+    const auto spot = std::lower_bound(s.ends.begin(), s.ends.end(), t.to);
+    if (spot == s.ends.end() || *spot != t.to) s.ends.insert(spot, t.to);
+    top = std::max(top, t.to);
+  }
+  return top;
+}
+
+template <FitMode Mode>
+constexpr u64 eval_order(const Heap& h, std::span<const u32> order, std::span<u64> at) {
+  Scratch s;
+  return eval_order<Mode>(h, order, at, s);
+}
+
+constexpr u64 eval_mode(FitMode mode, const Heap& h, std::span<const u32> order, std::span<u64> at, Scratch& s) {
+  return mode == FitMode::FirstFit ? eval_order<FitMode::FirstFit>(h, order, at, s)
+                                   : eval_order<FitMode::BestFitGap>(h, order, at, s);
+}
+
+// The items in the order of `key` (smallest first), ties by index.
+template <class Key>
+constexpr std::vector<u32> ordered(usize n, Key key) {
+  std::vector<u32> order(n);
+  for (usize i = 0; i < n; ++i) order[i] = static_cast<u32>(i);
+  std::sort(order.begin(), order.end(), [&](u32 a, u32 b) {
+    const auto ka = key(a), kb = key(b);
+    return ka < kb || (!(kb < ka) && a < b);
+  });
+  return order;
+}
+
+// Each item's interference weight: the bytes of those it may not overlap.
+constexpr std::vector<u64> weighted_degrees(const Heap& h) {
+  std::vector<u64> w(h.items.size(), 0);
+  for (usize i = 0; i < h.items.size(); ++i) {
+    const std::span<const u64> row = h.conflict.row(i);
+    for (usize k = 0; k < row.size(); ++k)
+      for (u64 bits = row[k]; bits != 0; bits &= bits - 1)
+        w[i] += h.items[k * 64 + static_cast<usize>(std::countr_zero(bits))].size;
+  }
+  return w;
+}
+
+inline constexpr usize kCliqueSeeds = 64;
+
+struct Clique {
+  u64 bytes = 0;
+  std::vector<u32> items;
+};
+
+// A heavy set of items that pairwise may not overlap (each needs bytes of
+// its own, so the heap takes at least their sum): from each of the largest
+// `kCliqueSeeds`, the largest item that may overlap none of those taken is
+// added while there is one. O(seeds * n^2 / 64).
+constexpr Clique heavy_clique(const Heap& h, std::span<const u32> by_size) {
+  const usize n = h.items.size(), words = h.conflict.words();
+  Clique best;
+  std::vector<u64> open(words);
+  for (usize s = 0; s < std::min(n, kCliqueSeeds); ++s) {
+    Clique c{h.items[by_size[s]].size, {by_size[s]}};
+    std::copy_n(h.conflict.row(by_size[s]).begin(), words, open.begin());
+    for (;;) {
+      usize pick = n;
+      for (usize k = 0; k < words; ++k)
+        for (u64 bits = open[k]; bits != 0; bits &= bits - 1) {
+          const usize j = k * 64 + static_cast<usize>(std::countr_zero(bits));
+          if (pick == n || h.items[j].size > h.items[pick].size) pick = j;
+        }
+      if (pick == n) break;
+      c.bytes += h.items[pick].size;
+      c.items.push_back(static_cast<u32>(pick));
+      const std::span<const u64> row = h.conflict.row(pick);
+      for (usize k = 0; k < words; ++k) open[k] &= row[k];
+    }
+    if (c.bytes > best.bytes) best = std::move(c);
+  }
+  return best;
+}
+
+// Weighted DSATUR (Brelaz 1979, colours as bytes): next the item the most
+// bytes already taken may not overlap, then the one with the most bytes left
+// it may not overlap, then the largest.
+constexpr std::vector<u32> dsatur_order(const Heap& h, std::vector<u64> left) {
+  const usize n = h.items.size();
+  std::vector<u64> saturation(n, 0);
+  std::vector<u8> taken(n, 0);
+  std::vector<u32> order;
+  order.reserve(n);
+  for (usize step = 0; step < n; ++step) {
+    usize pick = n;
+    for (usize j = 0; j < n; ++j) {
+      if (taken[j] != 0) continue;
+      if (pick == n || saturation[j] > saturation[pick] ||
+          (saturation[j] == saturation[pick] &&
+           (left[j] > left[pick] || (left[j] == left[pick] && h.items[j].size > h.items[pick].size))))
+        pick = j;
+    }
+    taken[pick] = 1;
+    order.push_back(static_cast<u32>(pick));
+    const std::span<const u64> row = h.conflict.row(pick);
+    for (usize k = 0; k < row.size(); ++k)
+      for (u64 bits = row[k]; bits != 0; bits &= bits - 1) {
+        const usize j = k * 64 + static_cast<usize>(std::countr_zero(bits));
+        saturation[j] += h.items[pick].size;
+        left[j] -= h.items[pick].size;
+      }
+  }
+  return order;
+}
+
+// `order` with `first` (in their order) moved to its front.
+constexpr std::vector<u32> promoted(std::span<const u32> order, std::span<const u32> first) {
+  std::vector<u32> out(first.begin(), first.end());
+  for (const u32 i : order)
+    if (std::find(first.begin(), first.end(), i) == first.end()) out.push_back(i);
+  return out;
+}
+
+struct HeapLayout {
+  u64 top = 0;
+  // The reference's (largest first, lowest offset).
+  u64 reference = 0;
+  // No layout ends lower than this.
+  u64 bound = 0;
+  std::vector<u64> at;
+  std::vector<u64> reference_at;
+};
+
+inline constexpr usize kVertexRounds = 8, kChainRounds = 4;
+
+// One heap laid out by the portfolio: the reference's order first and each
+// other order after it (both fits each), a layout kept only if it ends
+// strictly lower; the search stops once one reaches the bound. Then the
+// member on top, and the chain of members under it each pushed up by the
+// next, are moved first for a few rounds.
+constexpr HeapLayout place_heap(const Heap& h) {
+  const usize n = h.items.size();
+  HeapLayout out;
+  out.at.assign(n, 0);
+  if (n == 0) return out;
+  Scratch scratch;
+  const auto size_of = [&](u32 i) { return h.items[i].size; };
+  const std::vector<u32> by_size = ordered(n, [&](u32 i) { return ~size_of(i); });
+  out.top = out.reference = eval_order<FitMode::FirstFit>(h, by_size, out.at, scratch);
+  out.reference_at = out.at;
+  const Clique clique = heavy_clique(h, by_size);
+  out.bound = clique.bytes;
+  if (out.top <= out.bound) return out;
+  std::vector<u32> best_order = by_size;
+  FitMode best_mode = FitMode::FirstFit;
+  std::vector<u64> at(n, 0);
+  const auto attempt = [&](const std::vector<u32>& order, FitMode mode) {
+    const u64 top = eval_mode(mode, h, order, at, scratch);
+    if (top >= out.top) return false;
+    out.top = top;
+    out.at = at;
+    best_order = order;
+    best_mode = mode;
+    return true;
+  };
+  attempt(by_size, FitMode::BestFitGap);
+  if (out.top <= out.bound) return out;
+  const std::vector<u64> weight = weighted_degrees(h);
+  std::vector<u32> clique_first = clique.items;
+  std::sort(clique_first.begin(), clique_first.end(),
+            [&](u32 a, u32 b) { return size_of(a) > size_of(b) || (size_of(a) == size_of(b) && a < b); });
+  const std::vector<u32> orders[] = {
+      ordered(n, [&](u32 i) { return std::pair(~h.items[i].alignment, ~size_of(i)); }),
+      ordered(n, [&](u32 i) { return std::pair(~weight[i], ~size_of(i)); }),
+      ordered(n, [&](u32 i) { return ~(size_of(i) + weight[i]); }),
+      promoted(by_size, clique_first),
+      dsatur_order(h, weight),
+  };
+  for (const std::vector<u32>& order : orders)
+    for (const FitMode mode : {FitMode::FirstFit, FitMode::BestFitGap}) {
+      if (out.top <= out.bound) return out;
+      attempt(order, mode);
+    }
+  // The member that ends highest (the first such in the order).
+  const auto critical = [&](std::span<const u32> order, std::span<const u64> where) {
+    u32 c = order[0];
+    for (const u32 i : order)
+      if (where[i] + size_of(i) > where[c] + size_of(c)) c = i;
+    return c;
+  };
+  // Promotions walk from the best layout; a round that is no better is still
+  // walked from (`at` holds the layout tried last).
+  std::vector<u32> walk = best_order;
+  std::vector<u64> walk_at = out.at;
+  for (usize round = 0; round < kVertexRounds && out.top > out.bound; ++round) {
+    const u32 c = critical(walk, walk_at);
+    if (walk[0] == c) break;
+    walk = promoted(walk, std::span<const u32>(&c, 1));
+    attempt(walk, best_mode);
+    walk_at = at;
+  }
+  walk = best_order;
+  walk_at = out.at;
+  for (usize round = 0; round < kChainRounds && out.top > out.bound; ++round) {
+    // From the top member down: each time the member it may not overlap
+    // that ends highest at or below its offset.
+    std::vector<u32> chain{critical(walk, walk_at)};
+    for (;;) {
+      const u32 c = chain.back();
+      usize under = n;
+      for (usize j = 0; j < n; ++j)
+        if (h.conflict.test(c, j) && walk_at[j] + h.items[j].size <= walk_at[c] &&
+            (under == n || walk_at[j] + h.items[j].size > walk_at[under] + h.items[under].size))
+          under = j;
+      if (under == n || std::find(chain.begin(), chain.end(), static_cast<u32>(under)) != chain.end()) break;
+      chain.push_back(static_cast<u32>(under));
+    }
+    std::reverse(chain.begin(), chain.end());
+    const std::vector<u32> next = promoted(walk, chain);
+    if (next == walk) break;
+    walk = next;
+    attempt(walk, best_mode);
+    walk_at = at;
+  }
+  return out;
+}
+
+// Five members of a heap, in MiB: A, B and C of 10 pairwise may not overlap,
+// W of 16 and U of 14 may not overlap each other, and W may not overlap A.
+// The reference places W at 0, U at 16, A at 16, B at 0 and C at 26: 36 MiB.
+// Two sets of 30 MiB (A B C, and W U) bound every layout at 30, which the
+// portfolio reaches.
+consteval std::array<u64, 3> five_members() {
+  Heap h;
+  h.items = {{10, 1}, {10, 1}, {10, 1}, {16, 1}, {14, 1}};
+  h.conflict = BitMatrix(5);
+  constexpr std::pair<u32, u32> kApart[] = {{0, 1}, {0, 2}, {1, 2}, {3, 4}, {0, 3}};
+  for (const auto& [a, b] : kApart) {
+    h.conflict.set(a, b);
+    h.conflict.set(b, a);
+  }
+  const HeapLayout l = place_heap(h);
+  // Nothing that may not overlap does.
+  for (u32 a = 0; a < 5; ++a)
+    for (u32 b = 0; b < 5; ++b)
+      if (h.conflict.test(a, b) && l.at[a] < l.at[b] + h.items[b].size && l.at[b] < l.at[a] + h.items[a].size)
+        return {};
+  return {l.reference, l.top, l.bound};
+}
+static_assert(five_members() == std::array<u64, 3>{36, 30, 30});
+
 }  // namespace
 
 namespace detail {
@@ -291,67 +635,106 @@ std::pair<usize, usize> under(std::span<const Page> pages, usize from, usize to)
   return {first, last};
 }
 
-std::vector<bool> shares_of(const std::vector<std::vector<std::array<usize, 2>>>& pages_of) {
+BitMatrix shares_of(const std::vector<std::vector<std::array<usize, 2>>>& pages_of) {
   const usize n = pages_of.size();
-  std::map<std::array<usize, 2>, std::vector<usize>> by_page;
+  // Every (page, member), sorted: the members on one page are a run.
+  struct On {
+    std::array<usize, 2> page;
+    usize one;
+  };
+  std::vector<On> on;
+  usize total = 0;
+  for (const auto& mine : pages_of) total += mine.size();
+  on.reserve(total);
   for (usize i = 0; i < n; ++i)
-    for (const auto& page : pages_of[i]) by_page[page].push_back(i);
-  std::vector<bool> shares(n * n, false);
-  for (const auto& [page, there] : by_page)
-    for (const usize i : there)
-      for (const usize j : there) shares[i * n + j] = i != j;
+    for (const auto& page : pages_of[i]) on.push_back(On{page, i});
+  std::sort(on.begin(), on.end(),
+            [](const On& a, const On& b) { return a.page < b.page || (a.page == b.page && a.one < b.one); });
+  BitMatrix shares(n);
+  std::vector<u64> run(shares.words(), 0);
+  for (usize from = 0; from < on.size();) {
+    usize to = from + 1;
+    while (to < on.size() && on[to].page == on[from].page) ++to;
+    if (on[to - 1].one != on[from].one) {
+      for (usize k = from; k < to; ++k) run[on[k].one / 64] |= u64{1} << (on[k].one % 64);
+      for (usize k = from; k < to; ++k) {
+        const std::span<u64> row = shares.row(on[k].one);
+        for (usize w = 0; w < row.size(); ++w) row[w] |= run[w];
+      }
+      for (usize k = from; k < to; ++k) run[on[k].one / 64] = 0;
+    }
+    from = to;
+  }
+  for (usize i = 0; i < n; ++i) shares.reset(i, i);
   return shares;
 }
 
-Packing place_all(Sharing sharing, usize heaps_n) {
+namespace {
+
+// place_all and place_min: each heap laid out on its own (members of two
+// heaps never overlap), the reference's layout or the portfolio's where it
+// takes fewer bytes.
+Packing lay_heaps(Sharing sharing, usize heaps_n, Placer placer) {
   std::vector<One>& ones = sharing.ones;
-  const usize n = ones.size();
-  // Largest first, each at the lowest offset (0, or the end of one placed)
-  // where everything placed that it would overlap shares a page with it.
-  std::vector<usize> order(n);
-  for (usize i = 0; i < n; ++i) order[i] = i;
-  // (The ones are in address order: equal sizes stay so.)
-  std::stable_sort(order.begin(), order.end(), [&](usize a, usize b) { return ones[a].size > ones[b].size; });
-  struct Taken {
-    u64 from, to;
-    usize one;
-  };
-  std::vector<std::vector<Taken>> placed(heaps_n);
-  std::vector<std::vector<u64>> ends(heaps_n, std::vector<u64>{0});
-  for (const usize i : order) {
-    One& one = ones[i];
-    std::vector<Taken>& there = placed[one.heap];
-    u64 at = 0;
-    for (const u64 end : ends[one.heap]) {
-      const u64 candidate = next_multiple_of(end, one.alignment);
-      if (std::all_of(there.begin(), there.end(), [&](const Taken& t) {
-            return t.to <= candidate || t.from >= candidate + one.size || sharing.shares[i * n + t.one];
-          })) {
-        at = candidate;
-        break;
-      }
-    }
-    one.offset = at;
-    there.push_back(Taken{at, at + one.size, i});
-    const u64 end = at + one.size;
-    std::vector<u64>& sorted = ends[one.heap];
-    const auto spot = std::lower_bound(sorted.begin(), sorted.end(), end);
-    if (spot == sorted.end() || *spot != end) sorted.insert(spot, end);
-  }
   Packing out;
-  for (const std::vector<Taken>& there : placed) {
-    u64 top = 0, alignment = 0;
-    for (const Taken& t : there) {
-      top = std::max(top, t.to);
-      alignment = std::max(alignment, ones[t.one].alignment);
+  for (usize heap = 0; heap < heaps_n; ++heap) {
+    // Its members, in address order (the reference's ties stay so).
+    std::vector<usize> of;
+    for (usize i = 0; i < ones.size(); ++i)
+      if (ones[i].heap == heap) of.push_back(i);
+    const usize m = of.size();
+    Heap h;
+    h.items.resize(m);
+    h.conflict = BitMatrix(m);
+    u64 alignment = 0;
+    for (usize a = 0; a < m; ++a) {
+      h.items[a] = Item{ones[of[a]].size, ones[of[a]].alignment};
+      alignment = std::max(alignment, ones[of[a]].alignment);
     }
-    if (there.empty()) alignment = kPage;
-    top = next_multiple_of(std::max<u64>(top, kPage), kPage);
-    out.heaps.emplace_back(next_multiple_of(top, alignment), alignment);
+    if (m == ones.size()) {
+      const usize words = h.conflict.words();
+      const u64 tail = m % 64 == 0 ? ~u64{0} : (u64{1} << (m % 64)) - 1;
+      for (usize a = 0; a < m; ++a) {
+        const std::span<const u64> src = sharing.shares.row(a);
+        const std::span<u64> dst = h.conflict.row(a);
+        for (usize w = 0; w < words; ++w) dst[w] = ~src[w];
+        if (words != 0) dst[words - 1] &= tail;
+        h.conflict.reset(a, a);
+      }
+    } else {
+      for (usize a = 0; a < m; ++a)
+        for (usize b = 0; b < m; ++b)
+          if (a != b && !sharing.shares.test(of[a], of[b])) h.conflict.set(a, b);
+    }
+    // The heap's bytes for members that end at `top`.
+    const auto bytes = [&](u64 top) {
+      return next_multiple_of(next_multiple_of(std::max<u64>(top, kPage), kPage), m == 0 ? kPage : alignment);
+    };
+    std::vector<u64> at(m, 0);
+    u64 top = 0;
+    if (placer == Placer::Reference) {
+      const std::vector<u32> by_size = ordered(m, [&](u32 i) { return ~h.items[i].size; });
+      top = eval_order<FitMode::FirstFit>(h, by_size, at);
+    } else {
+      HeapLayout l = place_heap(h);
+      // The reference's layout unless the heap is smaller.
+      const bool smaller = bytes(l.top) < bytes(l.reference);
+      top = smaller ? l.top : l.reference;
+      at = smaller ? std::move(l.at) : std::move(l.reference_at);
+      out.bounds.push_back(l.bound);
+    }
+    for (usize a = 0; a < m; ++a) ones[of[a]].offset = at[a];
+    out.heaps.emplace_back(bytes(top), m == 0 ? kPage : alignment);
   }
   out.ones = std::move(ones);
   return out;
 }
+
+}  // namespace
+
+Packing place_all(Sharing sharing, usize heaps_n) { return lay_heaps(std::move(sharing), heaps_n, Placer::Reference); }
+
+Packing place_min(Sharing sharing, usize heaps_n) { return lay_heaps(std::move(sharing), heaps_n, Placer::Smallest); }
 
 std::array<u64, kCounts> counts() noexcept {
   std::array<u64, kCounts> c{};

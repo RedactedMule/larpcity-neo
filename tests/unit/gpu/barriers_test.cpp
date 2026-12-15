@@ -6,6 +6,7 @@
 #include <d3d12.h>
 
 #include <array>
+#include <bit>
 #include <cstdio>
 #include <memory>
 #include <vector>
@@ -38,6 +39,25 @@ BufferRecord entry(u32 sync_before, u32 sync_after, u32 access_before, u32 acces
   return {{sync_before, sync_after}, {access_before, access_after}, 0x1000, 0, ~u64{0}};
 }
 }  // namespace
+
+TEST(gpu_barriers_exposure_tracks_vendor_platform_and_overrides) {
+  using Mode = br::detail::ExposureMode;
+  for (const bool intel : {false, true}) {
+    for (const bool wine : {false, true}) {
+      const auto mode = !intel ? Mode::None : (wine ? Mode::Histogram : Mode::Full);
+      CHECK(br::detail::exposure_mode(intel, wine, "") == mode);
+      CHECK(br::detail::exposure_mode(intel, wine, "invalid") == mode);
+      CHECK(br::detail::exposure_mode(intel, wine, "  0") == Mode::None);
+      CHECK(br::detail::exposure_mode(intel, wine, "1\t") == Mode::Full);
+    }
+  }
+  const br::Global full{{D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING},
+                        {D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COMMON}};
+  const br::Global histogram{{D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING},
+                             {D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS}};
+  CHECK(br::detail::kMeterWait == full);
+  CHECK(br::detail::kHistogramWait == histogram);
+}
 
 TEST(gpu_barriers_sync_none_is_kept_only_with_no_access) {
   struct Case {
@@ -100,6 +120,20 @@ TEST(gpu_barriers_global_barriers_the_host_takes_and_the_waits) {
   CHECK(!(Global{{1, 1}, {br::kAccessCommon, 0x80}}.global_takes()));
   CHECK((Global{{1, 1}, {0x80, br::kAccessCommon}}.global_takes()));
   CHECK(!(Global{{1, 1}, {kNoAccess, br::kAccessCommon}}.global_takes()));
+  // To any access: from what the common layout holds and from a buffer's bits (an index buffer's), not from another
+  // layout's (upstream larp #2911: a render target, depth written or read, a resolve's destination).
+  CHECK((Global{{1, 1}, {0x10, br::kAccessCommon}}.global_takes()));
+  CHECK((Global{{1, 1}, {0xc00, br::kAccessCommon}}.global_takes()));
+  CHECK((Global{{1, 1}, {0x2, br::kAccessCommon}}.global_takes()));
+  for (const u32 before : {0x8u, 0x20u, 0x40u, 0x1000u, 0x8u | 0x80u})
+    CHECK(!(Global{{1, 1}, {before, br::kAccessCommon}}.global_takes()));
+  {
+    br::detail::Read depth;
+    depth.kept.push_back(Global{{0x2, 0x1}, {0x20, br::kAccessCommon}});
+    depth.host_access();
+    CHECK(depth.any_access == 1 && depth.kept.size() == 1);
+    CHECK((depth.kept[0] == Global{{0x2, 0x1}, {br::kAccessCommon, br::kAccessCommon}}));
+  }
   CHECK(!(Global{{1, 1}, {0x80, kNoAccess}}.global_takes()));
   CHECK(!(Global{{1, 1}, {0x20, 0x80}}.global_takes()));   // depth write to shader resource: two layouts
   CHECK((Global{{1, 1}, {0x400, 0x800}}.global_takes()));   // both the common layout's
@@ -265,11 +299,11 @@ ob::This title_texture(const rs::ResourceDesc& desc, u32 layout) {
   const ob::This dev = gpu::device::device();
   const rs::ResourceDesc1 d1 = rs::ResourceDesc1::from_desc(desc);
   ob::This out = nullptr;
-  const auto create = reinterpret_cast<CreateCommitted3>(dev->table()[127]);
+  const auto create = std::bit_cast<CreateCommitted3>(dev->table()[127]);
   create(dev, &kDefault, 0, &d1, layout, nullptr, nullptr, 0, nullptr, &rs::kResourceIids[0], &out);
   return out;
 }
-u32 drop(ob::This o) { return reinterpret_cast<Release>(o->table()[2])(o); }
+u32 drop(ob::This o) { return std::bit_cast<Release>(o->table()[2])(o); }
 
 // The stand-in host list: the one real list.
 const ls::HostList* const kList = reinterpret_cast<const ls::HostList*>(usize{0x11});
@@ -429,6 +463,19 @@ TEST(gpu_barriers_title_calls_recorded_by_the_host) {
   read = {};
 
   // The host takes every call: the list closes, runs, and the device is still there.
+  using Mode = br::detail::ExposureMode;
+  const auto exposure = [](Mode mode, std::string_view id, u32 expected) {
+    const auto before = g_noted;
+    br::detail::exposure_wait(kList, mode, id);
+    CHECK(g_noted == before + expected);
+  };
+  exposure(Mode::None, "214cae4f6e1ef745", 0);
+  exposure(Mode::Histogram, "214cae4f6e1ef745", 1);
+  exposure(Mode::Histogram, "e622b718b6d9b057", 0);
+  exposure(Mode::Full, "214CAE4F6E1EF745", 2);
+  exposure(Mode::Full, "e622b718b6d9b057", 1);
+  exposure(Mode::Full, "d511f57ab09c0a90", 0);
+  exposure(Mode::Full, "214cae4f6e1ef745a", 0);
   CHECK(SUCCEEDED(plain->Close()));
   ID3D12CommandList* const lists[1] = {plain};
   queue->ExecuteCommandLists(1, lists);

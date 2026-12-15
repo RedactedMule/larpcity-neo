@@ -1,3 +1,4 @@
+#include "larp/shader/emit/amd_compat.h"
 #include "larp/shader/emit/by_hash.h"
 
 #include <algorithm>
@@ -38,8 +39,7 @@ std::vector<const Code*> code_rules(std::span<const u8> code) {
   const u64 fnv = code_key(code);
   std::vector<const Code*> out;
   for (const Code& r : kCode) {
-    if (!(r.every_host || host_uses_wave32())) continue;
-    if (r.len == len && r.fnv == fnv) out.push_back(&r);
+    if (r.len == len && r.fnv == fnv && r.enabled_on(host_uses_wave32(), host_amd())) out.push_back(&r);
   }
   return out;
 }
@@ -180,7 +180,7 @@ std::array<u8, 32> rules_for_keyed(const NativeProgram* program, std::optional<u
 
 std::array<u8, 32> rules_digest(const NativeProgram* program, std::optional<u64> key, u64 h, bool host_wave32,
                                 const ScopedDigests& scoped, std::vector<u64>* tags,
-                                const TranslationOptions* override_options) {
+                                const TranslationOptions* override_options, const NoLiveQuads* quads) {
   Feed f;
   bool any = false;
   const auto tag = [&](u64 t) {
@@ -304,6 +304,14 @@ std::array<u8, 32> rules_digest(const NativeProgram* program, std::optional<u64>
     tag(21);
     any = true;
   }
+  if (program && program->stage == HwStage::Ps && options.heap_first_lane) {
+    tag(29);
+    any = true;
+  }
+  if (program && options.divergent_heap_for(program->stage, h)) {
+    tag(30);
+    any = true;
+  }
   if (options.sdk_layout) {
     tag(24);
     any = true;
@@ -311,6 +319,14 @@ std::array<u8, 32> rules_digest(const NativeProgram* program, std::optional<u64>
   if (options.convert_half) {
     tag(23);
     f.bool_(host_nvidia());
+    any = true;
+  }
+  if (program && program->stage == HwStage::Ps && (quads ? *quads : no_live_quads()).takes(h)) {
+    tag(27);
+    any = true;
+  }
+  if (keep_integer_calls(h)) {
+    tag(26);
     any = true;
   }
   if (options.table_bounds) {
@@ -322,7 +338,7 @@ std::array<u8, 32> rules_digest(const NativeProgram* program, std::optional<u64>
     any = true;
   }
   if (options.compact_half) {
-    tag(20);
+    tag(31);  // Compact half packs the exponent before rounding.
     any = true;
   }
   if (options.fast_minmax || options.mesh_counts || options.native_f16) {

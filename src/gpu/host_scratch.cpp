@@ -135,7 +135,8 @@ ScratchCounters& scratch_counters() noexcept {
 // ---- chunks ----
 
 Chunk::Chunk(Chunk&& other) noexcept
-    : buffer(std::exchange(other.buffer, nullptr)), data(other.data), gpu(other.gpu), card(other.card) {}
+    : buffer(std::exchange(other.buffer, nullptr)), data(other.data), gpu(other.gpu), card(other.card),
+      sampled_spare(other.sampled_spare) {}
 
 Chunk& Chunk::operator=(Chunk&& other) noexcept {
   if (this != &other) {
@@ -144,6 +145,7 @@ Chunk& Chunk::operator=(Chunk&& other) noexcept {
     data = other.data;
     gpu = other.gpu;
     card = other.card;
+    sampled_spare = other.sampled_spare;
   }
   return *this;
 }
@@ -192,6 +194,7 @@ void give_chunks(std::vector<std::pair<Chunk, u64>> chunks) {
   {
     std::lock_guard lock(g_spare_mu);
     for (auto& [chunk, size] : chunks) {
+      chunk.sampled_spare = false;
       if (std::optional<Chunk> back = spare().give(std::move(chunk), size, kSpareMost)) {
         sub(alive()[1], 1);
         sub(alive()[2], size);
@@ -207,6 +210,41 @@ void give_chunks(std::vector<std::pair<Chunk, u64>> chunks) {
     Chunk gone(std::move(chunk));
     (void)gone;
   }
+}
+
+u64 trim_cold_scratch(u64 budget, u64 used) {
+  if (budget == 0) return 0;
+  constexpr u64 margin = u64{128} << 20;
+  const u64 available = used >= budget ? 0 : budget - used;
+  const u64 wanted = available < margin ? margin - available : 0;
+  u64 bytes = 0;
+  std::vector<Chunk> retired;
+  {
+    std::lock_guard lock(g_spare_mu);
+    auto& pool = spare();
+    // Oldest first. Move the owner out before compacting the vector so no
+    // resource is released inside the lock. A take and return resets the mark.
+    auto out = pool.kept.begin();
+    for (auto it = out; it != pool.kept.end(); ++it) {
+      auto& [chunk, size] = *it;
+      if (chunk.card && chunk.sampled_spare && bytes < wanted) {
+        retired.push_back(std::move(chunk));
+        bytes += size;
+        continue;
+      }
+      chunk.sampled_spare = chunk.card;
+      if (out != it) *out = std::move(*it);
+      ++out;
+    }
+    pool.kept.erase(out, pool.kept.end());
+    if (!bytes) return 0;
+    pool.bytes -= bytes;
+    sub(alive()[3], retired.size());
+    sub(alive()[4], bytes);
+    sub(alive()[1], retired.size());
+    sub(alive()[2], bytes);
+  }
+  return bytes;
 }
 
 void budget_taken(usize at) noexcept {
@@ -297,12 +335,18 @@ std::optional<std::pair<u64, u8*>> HostList::scratch(u64 len) const {
 
 std::optional<ScratchPlace> HostList::scratch_view(u64 len) const { return scratch_at(len, true); }
 
-std::optional<ScratchPlace> HostList::scratch_at(u64 len, bool place) const {
+std::optional<ScratchPlace> HostList::scratch_table(u64 len) const {
+  return scratch_at(len, true, ScratchUse::Table);
+}
+
+std::optional<ScratchPlace> HostList::scratch_at(u64 len, bool place, ScratchUse use) const {
   const host::ScratchCalls& c = scratch_calls();
   if (!c.host_present()) return std::nullopt;
-  std::lock_guard lock(scratch_mu);
+  const u64 mask = use == ScratchUse::Table ? 15 : 255;
+  if (len > ~mask) return std::nullopt;
+  len = ((len == 0 ? 1 : len) + mask) & ~mask;
+  OwnerLock lock(scratch_mu);
   host::Scratch& s = scratch_;
-  len = next_multiple_of(len > 1 ? len : 1, 256);
   if (len > host::kScratchChunk) {
     const std::optional<host::ScratchBuffer> b = host::scratch_buffer(len);
     if (!b) return std::nullopt;
@@ -317,9 +361,15 @@ std::optional<ScratchPlace> HostList::scratch_at(u64 len, bool place) const {
   }
   // The chunk in use while `len` fits in what is left of it, else the next one (a list's first chunk may be a
   // small one).
-  while (s.current < s.chunks.size() && s.used + len > s.chunks[s.current].second) {
+  // A general allocation after a table needs its starting offset realigned.
+  if (s.used > ~mask) return std::nullopt;
+  u64 at = (s.used + mask) & ~mask;
+  while (s.current < s.chunks.size()) {
+    const u64 capacity = s.chunks[s.current].second;
+    if (at <= capacity && len <= capacity - at) break;
     s.current += 1;
     s.used = 0;
+    at = 0;
   }
   if (s.current == s.chunks.size()) {
     const u64 size = s.chunks.empty() && len <= host::kScratchFirst ? host::kScratchFirst : host::kScratchChunk;
@@ -327,10 +377,10 @@ std::optional<ScratchPlace> HostList::scratch_at(u64 len, bool place) const {
     if (!chunk) return std::nullopt;
     s.chunks.emplace_back(std::move(*chunk), size);
     s.used = 0;
+    at = 0;
   }
   const host::Chunk& chunk = s.chunks[s.current].first;
-  const u64 at = s.used;
-  s.used += len;
+  s.used = at + len;
   return ScratchPlace{place ? chunk.buffer : nullptr, at, chunk.gpu + at,
                       reinterpret_cast<u8*>(chunk.data + static_cast<usize>(at))};
 }

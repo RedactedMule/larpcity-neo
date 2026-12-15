@@ -9,7 +9,10 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <oaidl.h>
+#include <psapi.h>
 #include <restrictederrorinfo.h>
+
+#include <chrono>
 
 #include "larp/gpu/allocators.h"
 #include "larp/gpu/mfg.h"
@@ -74,6 +77,55 @@ template <class F>
 F system_entry(const wchar_t* dll, const char* name) {
   const HMODULE module = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   return module == nullptr ? nullptr : reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(module, name)));
+}
+
+DeviceMemory real_device_memory() {
+  DeviceMemory out;
+  using namespace std::chrono;
+  out.time_us = static_cast<u64>(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+
+  // EX2 also on SDK targets that only declare EX. Older runtimes may
+  // accept the larger size but fill only the original fields.
+  struct Counters {
+    PROCESS_MEMORY_COUNTERS_EX process{};
+    SIZE_T private_ws = ~SIZE_T{0};
+    ULONG64 shared_commit = ~ULONG64{0};
+  } counters;
+  // psapi.h guards EX2 at a different target level in each Windows SDK.
+#if defined(NTDDI_WIN10_VB) && defined(WDK_NTDDI_VERSION) && NTDDI_VERSION >= WDK_NTDDI_VERSION
+  static_assert(sizeof(Counters) == sizeof(PROCESS_MEMORY_COUNTERS_EX2));
+  static_assert(offsetof(Counters, private_ws) == offsetof(PROCESS_MEMORY_COUNTERS_EX2, PrivateWorkingSetSize));
+  static_assert(offsetof(Counters, shared_commit) == offsetof(PROCESS_MEMORY_COUNTERS_EX2, SharedCommitUsage));
+#endif
+  const auto sample = [&](DWORD size) {
+    counters.process.cb = size;
+    auto* out_counters = reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters);
+    return K32GetProcessMemoryInfo(GetCurrentProcess(), out_counters, size) != 0;
+  };
+  const bool extended = sample(sizeof counters);
+  if (extended || sample(sizeof counters.process)) {
+    out.working_set = counters.process.WorkingSetSize;
+    out.private_bytes = counters.process.PrivateUsage;
+    if (extended && counters.private_ws != 0 && counters.private_ws != ~SIZE_T{0}) {
+      out.private_working_set = counters.private_ws;
+      if (counters.shared_commit != ~ULONG64{0}) out.shared_commit = counters.shared_commit;
+    }
+  }
+
+  PERFORMANCE_INFORMATION info{};
+  info.cb = sizeof info;
+  if (K32GetPerformanceInfo(&info, sizeof info) && info.PageSize != 0) {
+    const auto bytes = [&](u64 pages) -> std::optional<u64> {
+      if (pages > ~u64{0} / info.PageSize) return std::nullopt;
+      return pages * info.PageSize;
+    };
+    out.available = bytes(info.PhysicalAvailable);
+    if (info.CommitLimit != 0) {
+      out.commit_total = bytes(info.CommitTotal);
+      out.commit_limit = bytes(info.CommitLimit);
+    }
+  }
+  return out;
 }
 
 void* real_factory6() {
@@ -251,6 +303,11 @@ DeviceCalls real_device_calls() noexcept {
   c.release = real_release;
   c.set_device_adapter = real_set_device_adapter;
   c.removed_reason = real_removed_reason;
+  const DWORD last_error = GetLastError();
+  wchar_t trace[2]{};
+  if (GetEnvironmentVariableW(L"LARP_DEVICE_MEMORY_TRACE", trace, 2) == 1 && trace[0] == L'1')
+    c.device_memory = real_device_memory;
+  SetLastError(last_error);
   return c;
 }
 

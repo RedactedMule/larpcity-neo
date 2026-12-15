@@ -53,6 +53,7 @@ TEST(gpu_host_list_fill_list_hooks) {
   // gpu-host-9b1's.
   CK(l.host_list_end_at_write && l.host_list_ends_at_write && l.host_list_keep && l.host_list_defer_copy &&
      l.host_list_defer_read_back && l.host_list_defer_write && l.host_list_defer && u.host_list_keep &&
+     l.host_list_holds_twin && l.host_list_hold &&
      u.host_list_hold && d.host_list_first_use && d.host_list_defer_host_read);
   {
     const gpu::shadow::CopyHooks& s = gpu::shadow::copy_hooks();
@@ -84,8 +85,89 @@ TEST(gpu_host_list_fill_list_hooks) {
     CK(list.pipelines.size() == 1);
     list.id_.store(5);
     CK(d.host_list_id(&list) == 5 && d.host_list_refresh_key(&list).first == 5);
+    // Held until the list is reset.
+    auto thing = std::make_shared<int>(1);
+    auto twin = std::make_shared<gpu::resource::Twin>();
+    l.host_list_hold(&list, thing);
+    l.host_list_holds_twin(&list, twin);
+    l.host_list_holds_twin(&list, twin);
+    CK(thing.use_count() == 2 && twin.use_count() == 2);
     l.host_list_pix_end_event(&list);  // none open: nothing recorded
     CK(list.pix_depth() == 0);
+  }
+  {
+    ls::HostList list;
+    list.list = reinterpret_cast<ID3D12GraphicsCommandList*>(usize{0x10});
+    const auto& installed = ls::list_hooks_view();
+    CK(installed.host_list_commands == ls::direct_host_commands);
+    CK(ls::host_commands(&list) == list.list);
+    CK(ls::host_commands(nullptr) == nullptr);
+#ifdef _WIN32
+    // A cached interface is borrowed only with the standard list hook. The
+    // pointers are sentinels and must never receive a COM call.
+    gpu::draw::install_defaults();
+    const auto commands = gpu::draw::draw_hooks();
+    list.list7 = reinterpret_cast<ID3D12GraphicsCommandList7*>(usize{0x30});
+    CK(reinterpret_cast<usize>(commands.mesh_commands(&list)) == 0x30);
+    CK(commands.mesh_commands(nullptr) == nullptr);
+    list.list = nullptr;
+    CK(commands.mesh_commands(&list) == nullptr);
+    commands.depth_bounds(&list, 0.f, 1.f);
+    list.list = reinterpret_cast<ID3D12GraphicsCommandList*>(usize{0x10});
+    static int requested;
+    requested = 0;
+    auto suppressed = installed;
+    suppressed.host_list_commands = [](const ls::HostList*) -> ID3D12GraphicsCommandList* {
+      ++requested;
+      return nullptr;
+    };
+    ls::set_list_hooks(suppressed);
+    CK(commands.mesh_commands(&list) == nullptr);
+    commands.depth_bounds(&list, 0.f, 1.f);
+    CK(requested == 2);
+    ls::set_list_hooks({});
+    CK(commands.mesh_commands(&list) == nullptr);
+    commands.depth_bounds(&list, 0.f, 1.f);
+    CK(requested == 2);
+    ls::set_list_hooks(installed);
+    gpu::draw::set_draw_hooks(d);
+#endif
+    auto custom = installed;
+    custom.host_list_commands = [](const ls::HostList*) {
+      return reinterpret_cast<ID3D12GraphicsCommandList*>(usize{0x20});
+    };
+    ls::set_list_hooks(custom);
+    CK(ls::host_commands(&list) == custom.host_list_commands(&list));
+    CK(ls::host_commands(nullptr) == custom.host_list_commands(nullptr));
+    CK(installed.host_list_commands(&list) == list.list);
+    ls::set_list_hooks({});
+    CK(ls::host_commands(&list) == nullptr);
+    ls::set_list_hooks(installed);
+    CK(ls::host_commands(&list) == list.list);
+  }
+  {
+    ls::HostList list;
+    auto mixed = d;
+    // Copy the installed defaults and override just the original scratch hook.
+    mixed.host_list_scratch_view = [](const ls::HostList*, u64 len) -> std::optional<gpu::draw::ScratchView> {
+      return gpu::draw::ScratchView{{}, len, 0, nullptr};
+    };
+    gpu::draw::set_draw_hooks(mixed);
+    const auto custom = gpu::draw::table_scratch_view(nullptr, 36);
+    CK(custom && custom->offset == 36);
+    mixed.host_list_scratch_view = nullptr;
+    gpu::draw::set_draw_hooks(mixed);
+    CK(!gpu::draw::table_scratch_view(&list, 36));
+    mixed = d;
+    mixed.host_list_id = [](const ls::HostList*) -> u64 { return 12345; };
+    mixed.host_list_texture_writes = [](const ls::HostList*) -> u64 { return 987; };
+    gpu::draw::set_draw_hooks(mixed);
+    gpu::draw::Seen seen;
+    seen.begin(&list, 42);
+    CK(seen.list == 12345 && seen.textures == 987 && seen.refresh == list.refresh_key().second);
+    gpu::draw::set_draw_hooks(d);
+    seen.begin(&list, 42);
+    CK(seen.list == list.id() && seen.textures == list.texture_writes());
   }
   ls::set_list_hooks(list_saved);
   gpu::barriers::set_barriers_hooks(barriers_saved);

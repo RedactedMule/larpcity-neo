@@ -117,6 +117,7 @@ struct AskSI {
     const u32 d = 1 + r(64);
     return {n[0] / d, n[1], n[2]};
   }
+  static void exposure_wait(const dr::HostList*, const PipeSI&) {}
   static std::optional<std::pair<u32, u32>> group_base(const PipeSI&) {
     say(" gb");
     if (r(3) == 0) return std::nullopt;

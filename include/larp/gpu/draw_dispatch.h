@@ -73,7 +73,7 @@ void queried_by(A& a, [[maybe_unused]] const St& st, const HostList* list, bool 
 
 // State::dispatch. `a`: is_skipped, dropped, is_builder, once_builder,
 // host_pipeline, once_no_pipeline, once_graphics, bind, groups_of,
-// note_program, group_base, compute_root_constant, dispatch, dispatched.
+// exposure_wait, note_program, group_base, compute_root_constant, dispatch, dispatched.
 // `st`: pipeline, sent.
 template <class A, class St>
 void dispatch_by(A& a, St& st, const HostList* list, u32 x, u32 y, u32 z, bool threads) {
@@ -107,6 +107,7 @@ void dispatch_by(A& a, St& st, const HostList* list, u32 x, u32 y, u32 z, bool t
   x = groups[0];
   y = groups[1];
   z = groups[2];
+  a.exposure_wait(list, *p);
   note_program_by(a, st, list, "dispatch");
   const std::optional<std::pair<u32, u32>> at = a.group_base(*p);
   if (at && x > kPart) {

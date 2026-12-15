@@ -1,0 +1,6 @@
+# Shader cache keys hash source bytes. Match the Test 9 Windows release.
+src/shader/**/*.cpp text eol=crlf
+src/shader/**/*.h text eol=crlf
+src/shader/**/*.inc text eol=crlf
+include/larp/shader/**/*.h text eol=crlf
+include/larp/shader/emit/mask_sift.h text eol=lf

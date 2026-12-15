@@ -102,7 +102,7 @@ Result<std::string> read_file(const Path& file, u64 most) {
     at += got;
   }
   CloseHandle(handle);
-  out.resize(at);
+  if (at != out.size()) return fail(std::format("{} changed while being read", utf8(file)));
   return out;
 }
 

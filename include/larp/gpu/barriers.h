@@ -147,6 +147,15 @@ inline constexpr Global kFull = {{kSyncAll, kSyncAll}, {kAccessCommon, kAccessCo
 
 namespace detail {
 
+// The meter reads the exposure buffer. The sum also follows unordered
+// writes that clear the two histograms. Keep both waits in command order.
+enum class ExposureMode : u8 { None, Histogram, Full };
+inline constexpr Global kMeterWait = {{kSyncAll, kSyncComputeShading}, {kAccessCommon, kAccessCommon}};
+inline constexpr Global kHistogramWait = {{kSyncComputeShading, kSyncComputeShading},
+                                         {kAccessUnorderedAccess, kAccessUnorderedAccess}};
+[[nodiscard]] ExposureMode exposure_mode(bool intel, bool wine, std::string_view setting) noexcept;
+void exposure_wait(const list::HostList* host_list, ExposureMode mode, std::string_view hash);
+
 // The sync bits the title's sync mapping gives: ALL, INDEX_INPUT,
 // VERTEX_SHADING, PIXEL_SHADING, DEPTH_STENCIL, RENDER_TARGET,
 // COMPUTE_SHADING, COPY, RESOLVE, EXECUTE_INDIRECT, ALL_SHADING.
@@ -298,10 +307,13 @@ void read(u32 count, const u8* groups, Read& read);
 
 constexpr bool Global::global_takes() const noexcept {
   const u32 before = access[0], after = access[1];
-  if (before == kAccessCommon || after == kAccessCommon) return after == kAccessCommon && before != kAccessNoAccess;
   if (before == kAccessNoAccess || after == kAccessNoAccess) return false;
+  if (before == kAccessCommon) return after == kAccessCommon;
   u32 all = 0;
   for (const u32 l : detail::kLayouts) all |= l;
+  // To any access from texture accesses the common layout holds only: the debug layer refuses the others
+  // (id 1331; upstream larp #2911).
+  if (after == kAccessCommon) return (before & all & ~detail::kLayouts[0]) == 0;
   const u32 textures = (before | after) & all;
   for (const u32 l : detail::kLayouts)
     if ((textures & ~l) == 0) return true;
@@ -343,6 +355,8 @@ void record_textures(ID3D12GraphicsCommandList* list, std::span<const Texture> b
 
 // Records the wait `wait` of the layer's own into `list`: its global barrier.
 void wait(const list::HostList* host_list, list::Wait wait);
+// Before a direct compute dispatch, once per program even when split.
+void exposure_wait(const list::HostList* host_list, std::string_view hash);
 
 // A title call (count, groups) on `list`: read, and recorded as one Barrier
 // call of its buffer entries as global barriers (those ordering

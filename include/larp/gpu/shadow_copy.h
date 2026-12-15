@@ -26,13 +26,16 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -45,6 +48,112 @@ namespace larp::gpu::shadow {
 
 // A host object (a buffer, a heap), held while this lives.
 using HostRef = std::shared_ptr<void>;
+
+// A value a host object holds as private data (`SetPrivateDataInterface`),
+// let go when the object lets go of it: when the object is destroyed, after
+// the last COM reference to it (descriptor slots, lists, retirements), not
+// when the copy that made it is. The holder is a COM object of our own: an
+// `IUnknown` laid out as a POD with a constexpr table of three functions.
+namespace com {
+
+// A GUID's layout.
+struct Guid {
+  u32 data1;
+  u16 data2;
+  u16 data3;
+  u8 data4[8];
+  [[nodiscard]] friend constexpr bool operator==(const Guid& a, const Guid& b) noexcept {
+    if (a.data1 != b.data1 || a.data2 != b.data2 || a.data3 != b.data3) return false;
+    for (usize i = 0; i < 8; ++i)
+      if (a.data4[i] != b.data4[i]) return false;
+    return true;
+  }
+};
+static_assert(sizeof(Guid) == 16 && std::is_standard_layout_v<Guid>);
+
+// {00000000-0000-0000-C000-000000000046}
+inline constexpr Guid kIidUnknown{0x00000000, 0x0000, 0x0000, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
+inline constexpr i32 kOk = 0;
+inline constexpr i32 kNoInterface = static_cast<i32>(0x80004002u);
+inline constexpr i32 kPointer = static_cast<i32>(0x80004003u);
+
+#if defined(_WIN32)
+#define LARP_COM_CALL __stdcall
+#else
+#define LARP_COM_CALL
+#endif
+
+// IUnknown's table: QueryInterface, AddRef, Release (`REFIID` is a pointer
+// in the ABI).
+struct UnknownVtbl {
+  i32(LARP_COM_CALL* query_interface)(void* self, const Guid* iid, void** out) noexcept;
+  u32(LARP_COM_CALL* add_ref)(void* self) noexcept;
+  u32(LARP_COM_CALL* release)(void* self) noexcept;
+};
+static_assert(std::is_standard_layout_v<UnknownVtbl> && sizeof(UnknownVtbl) == 3 * sizeof(void*));
+
+// The table of a `Hold` (one per held type, constant).
+template <class Hold>
+inline constexpr UnknownVtbl kHoldVtbl{&Hold::query_interface, &Hold::add_ref, &Hold::release};
+
+// The COM object holding a `T`: the table first, as the ABI has it, then
+// the value and the count of references.
+template <typename T>
+  requires(std::is_nothrow_move_constructible_v<T> && std::is_nothrow_destructible_v<T>)
+struct ComHold {
+  const UnknownVtbl* vtbl;
+  alignas(T) std::byte storage[sizeof(T)];
+  std::atomic<u32> refs;
+
+  // Hands `value` to `attach(unknown)` (true: the host object took a
+  // reference of its own to `unknown`). True: the value lives until the
+  // last reference to the holder is let go. False: it was let go here
+  // (attach refused, or no memory for the holder).
+  template <class Attach>
+  [[nodiscard]] static bool hold(T value, Attach&& attach) noexcept {
+    static_assert(std::is_standard_layout_v<ComHold>);
+    static_assert(offsetof(ComHold, vtbl) == 0);
+    static_assert(std::is_invocable_r_v<bool, Attach&, void*>);
+    ComHold* const h = new (std::nothrow) ComHold;
+    if (h == nullptr) return false;
+    h->vtbl = &kHoldVtbl<ComHold>;
+    h->refs.store(1, std::memory_order_relaxed);
+    ::new (static_cast<void*>(h->storage)) T(std::move(value));
+    const bool attached = attach(static_cast<void*>(h));
+    // Ours: if attached, the host object's reference keeps it.
+    (void)release(h);
+    return attached;
+  }
+
+  static i32 LARP_COM_CALL query_interface(void* self, const Guid* iid, void** out) noexcept {
+    if (out == nullptr) return kPointer;
+    if (iid == nullptr || !(*iid == kIidUnknown)) {
+      *out = nullptr;
+      return kNoInterface;
+    }
+    (void)add_ref(self);
+    *out = self;
+    return kOk;
+  }
+  static u32 LARP_COM_CALL add_ref(void* self) noexcept {
+    return of(self)->refs.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
+  static u32 LARP_COM_CALL release(void* self) noexcept {
+    ComHold* const h = of(self);
+    const u32 left = h->refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (left == 0) {
+      std::destroy_at(h->value());
+      delete h;
+    }
+    return left;
+  }
+
+  // The held value.
+  [[nodiscard]] T* value() noexcept { return std::launder(reinterpret_cast<T*>(storage)); }
+  [[nodiscard]] static ComHold* of(void* self) noexcept { return static_cast<ComHold*>(self); }
+};
+
+}  // namespace com
 // The watch's page of title memory.
 inline constexpr usize kPage = usize{64} << 10;
 // A copy in the card's memory: the least size, and the most in all.
@@ -166,6 +275,9 @@ struct Shadow {
   // how many submissions declared each (`flights`, locked inside `pending`'s lock).
   std::mutex pending_lock;
   detail::Pending pending;
+  // Mutate with pending_lock held. Readers seeing true still take the
+  // lock before accessing pending or its snapshot.
+  std::atomic<bool> has_pending{false};
   std::mutex flights_lock;
   detail::Flights flights;
   // The copy's bytes before the submission ran, for the ranges of `pending`.
@@ -187,7 +299,6 @@ struct Shadow {
   bool fed_heap = false;
   std::unique_ptr<Lines> lines;
   finals::Held held;
-  std::shared_ptr<void> slab;
   // Whether this copy is counted (`make`, `make_pieces`), for its release.
   bool counted = false;
 
@@ -271,7 +382,8 @@ struct Shadow {
     Range span;
   };
   usize update_pieces(std::span<const Piece> pieces);
-  usize copy_stale_pieces(std::span<const Range> pieces, Range span, u64 now, std::span<const std::pair<usize, u64>> written);
+  usize copy_stale_pieces(std::span<const Range> pieces, Range span, u64 now,
+                          std::span<const std::pair<usize, u64>> written);
   usize update_free(usize from, usize to);
   usize copy_stale(usize from, usize to, u64 now, std::span<const std::pair<usize, u64>> written);
   usize copy(usize from, usize to);
@@ -286,8 +398,8 @@ inline constexpr u8 kNotWatched = 2;
 
 // Counters the frame lines read. `kSmall`-style arrays are swapped or read as the Rust's are.
 struct Counters {
-  std::array<std::atomic<u64>, 2> live;           // copies, bytes
-  std::array<std::atomic<u64>, 3> owned_live;     // copies, bytes, windows
+  std::array<std::atomic<u64>, 2> live;        // copies, bytes
+  std::array<std::atomic<u64>, 3> owned_live;  // copies, bytes, windows
   std::array<std::atomic<u64>, 2> taken_live;
   std::array<std::atomic<u64>, 2> uploaded_live;
   std::array<std::atomic<u64>, 3> small;

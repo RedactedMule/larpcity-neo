@@ -10,6 +10,7 @@
 
 #include "check.h"
 #include "larp/gpu/draw_ready.h"
+#include "larp/gpu/shadow_copy.h"
 
 using namespace larp;
 namespace dr = larp::gpu::draw;
@@ -81,6 +82,42 @@ const dr::HostList* const kList = nullptr;
 using Ans = std::optional<std::tuple<Copy, u64, u64>>;
 
 }  // namespace
+
+TEST(draw_ready_shadow_borrows_until_first_hold_and_reuses_the_owner) {
+  using dr::detail::BindShadow;
+  std::shared_ptr<const void> source;
+  CK(!BindShadow(nullptr) && !BindShadow(&source));
+  const auto make_copy = [](u64 at) {
+    auto copy = std::make_shared<gpu::shadow::Shadow>();
+    copy->start = at;
+    return copy;
+  };
+  source = make_copy(0x20000);
+  std::weak_ptr<const void> lifetime = source;
+  {
+    BindShadow borrowed(&source);
+    CK(borrowed && borrowed->start == 0x20000 && source.use_count() == 1);
+    const auto& first = borrowed.materialize();
+    CK(first.get() == source.get() && source.use_count() == 2);
+    source.reset();
+    CK(&borrowed.materialize() == &first && first.use_count() == 1);
+    CK(borrowed.get() == first.get());
+  }
+  CK(lifetime.expired());
+
+  // The non-staged fallback owns its answer even after the lookup goes
+  // out of scope. Neither a refresh nor a second use needs another owner.
+  source = make_copy(0x30000);
+  lifetime = source;
+  {
+    BindShadow owned(std::move(source));
+    CK(!source && owned && owned->start == 0x30000);
+    const auto& first = owned.materialize();
+    const auto& second = owned.materialize();
+    CK(&first == &second && first.use_count() == 1);
+  }
+  CK(lifetime.expired());
+}
 
 TEST(draw_ready_buffer_views) {
   dr::stores() = true;

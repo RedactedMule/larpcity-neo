@@ -16,6 +16,7 @@
 #pragma once
 
 #include <chrono>
+#include <optional>
 
 #include "larp/core/base.h"
 
@@ -46,6 +47,10 @@ void set_frame_hooks(const FrameHooks& hooks) noexcept;
 // A frame every `length` microseconds (0: a sixtieth). The period is how many
 // intervals a frame may take to reach the display, not part of the rate.
 Hresult set_interval(const void* self, const void* output, u32 length, u32 period, u32 flags);
+// The title's settings are about to be applied with this frame-rate cap (0: none). The clock paces by the cap where
+// there is one, else by the interval asked: after a change of the cap in a run the title goes on asking for the
+// interval it had (upstream larp #3556, #3563).
+void set_cap(u32 fps);
 // Events are scheduled at every tick.
 Hresult schedule(const void* self, u32 kind, u32 offset, const u8* list, u32 flags);
 // Blocks until the next tick (or the time-out); an origin wait then hands out
@@ -68,7 +73,13 @@ struct Next {
 };
 [[nodiscard]] Next next_tick(u64 first, std::chrono::nanoseconds interval, std::chrono::nanoseconds elapsed,
                              u64 last) noexcept;
-// Tests: forget the clock, the frame count and the last ticks.
+// The interval to pace by: the cap's where there is one, else `asked`.
+[[nodiscard]] std::chrono::nanoseconds paced(std::chrono::nanoseconds asked, u32 cap) noexcept;
+// Tests: the interval the clock runs at (none: no clock yet).
+[[nodiscard]] std::optional<std::chrono::nanoseconds> interval() noexcept;
+// Tests compare the origin across requests without relying on scheduler timing.
+[[nodiscard]] std::optional<std::chrono::steady_clock::time_point> clock_start() noexcept;
+// Tests: forget the clock, the cap, the frame count and the last ticks.
 void reset() noexcept;
 }  // namespace detail
 

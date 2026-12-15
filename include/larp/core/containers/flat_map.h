@@ -13,8 +13,10 @@
 #pragma once
 
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -22,6 +24,20 @@
 #include "larp/core/hash.h"
 
 namespace larp {
+
+namespace flat_map_detail {
+
+[[nodiscard]] constexpr std::optional<usize> capacity_for(usize expected, usize max_slots = ~usize{0}) noexcept {
+  if (max_slots < 8) return std::nullopt;
+  usize capacity = 8;
+  while (capacity - capacity / 8 < expected) {
+    if (capacity > max_slots / 2) return std::nullopt;
+    capacity *= 2;
+  }
+  return capacity;
+}
+
+}  // namespace flat_map_detail
 
 template <class K>
 struct FlatHash {
@@ -71,16 +87,17 @@ class FlatMap {
   [[nodiscard]] usize capacity() const noexcept { return cap_; }
 
   void reserve(usize n) noexcept {
-    usize want = 8;
-    while (want * 7 / 8 < n) want <<= 1;
-    if (want > cap_) rehash(want);
+    constexpr usize max_slots = std::numeric_limits<usize>::max() / sizeof(Entry);
+    const auto want = flat_map_detail::capacity_for(n, max_slots);
+    if (!want) fatal(0, "FlatMap: requested capacity is too large ({})", n);
+    if (*want > cap_) rehash(*want);
   }
 
   [[nodiscard]] V* find(const K& key) noexcept { return const_cast<V*>(std::as_const(*this).find(key)); }
   [[nodiscard]] const V* find(const K& key) const noexcept {
     if (!size_) return nullptr;
-    usize i = Hash{}(key) & mask_;
-    for (u32 dist = 1;; ++dist, i = (i + 1) & mask_) {
+    usize i = Hash{}(key) & (cap_ - 1);
+    for (u32 dist = 1;; ++dist, i = (i + 1) & (cap_ - 1)) {
       const u8 m = meta_[i];
       if (m < dist) return nullptr;  // empty, or a richer entry: the key is absent
       if (m == dist && slots_[i].key == key) return &slots_[i].value;
@@ -93,7 +110,7 @@ class FlatMap {
   template <class... A>
   std::pair<V*, bool> try_emplace(const K& key, A&&... args) noexcept {
     if (V* v = find(key)) return {v, false};
-    if ((size_ + 1) * 8 > cap_ * 7) rehash(cap_ ? cap_ * 2 : 8);
+    if (size_ >= cap_ - cap_ / 8) reserve(size_ + 1);
     place(Entry{key, V(std::forward<A>(args)...)}, Hash{}(key));
     ++size_;
     // Robin Hood swaps may have carried the new entry along: look it up.
@@ -109,15 +126,15 @@ class FlatMap {
 
   bool erase(const K& key) noexcept {
     if (!size_) return false;
-    usize i = Hash{}(key) & mask_;
-    for (u32 dist = 1;; ++dist, i = (i + 1) & mask_) {
+    usize i = Hash{}(key) & (cap_ - 1);
+    for (u32 dist = 1;; ++dist, i = (i + 1) & (cap_ - 1)) {
       const u8 m = meta_[i];
       if (m < dist) return false;
       if (m == dist && slots_[i].key == key) break;
     }
     std::destroy_at(&slots_[i]);
     // Backward shift: pull each following displaced entry one slot closer.
-    for (usize next = (i + 1) & mask_; meta_[next] > 1; i = next, next = (next + 1) & mask_) {
+    for (usize next = (i + 1) & (cap_ - 1); meta_[next] > 1; i = next, next = (next + 1) & (cap_ - 1)) {
       std::construct_at(&slots_[i], std::move(slots_[next]));
       std::destroy_at(&slots_[next]);
       meta_[i] = static_cast<u8>(meta_[next] - 1);
@@ -128,16 +145,45 @@ class FlatMap {
   }
 
   void clear() noexcept {
+    if (!size_) return;
     for (usize i = 0; i < cap_; ++i)
       if (meta_[i]) std::destroy_at(&slots_[i]);
-    if (meta_) std::memset(meta_, 0, cap_);
+    std::memset(meta_, 0, cap_);
     size_ = 0;
+  }
+
+  // Reuse only if both the entries and their probe metadata fit the budget.
+  void clear_bounded(usize keep_bytes) noexcept {
+    if (cap_ > keep_bytes / (sizeof(Entry) + sizeof(u8))) {
+      *this = FlatMap{};
+      return;
+    }
+    if constexpr (!std::is_trivially_destructible_v<Entry>) {
+      // A sparse map scans all slots to release a handful of objects. Wait
+      // for a second small batch so alternating sizes can still reuse it.
+      if (size_) {
+        const bool sparse = cap_ > 64 && size_ <= cap_ / 16;
+        if (sparse && was_sparse_) {
+          *this = FlatMap{};
+          return;
+        }
+        was_sparse_ = sparse;
+      }
+    }
+    clear();
   }
 
   template <class F>
   void for_each(F&& f) noexcept {
+    if (!size_) return;
     for (usize i = 0; i < cap_; ++i)
       if (meta_[i]) f(slots_[i].key, slots_[i].value);
+  }
+  template <class F>
+  void for_each(F&& f) const noexcept {
+    if (!size_) return;
+    for (usize i = 0; i < cap_; ++i)
+      if (meta_[i]) f(std::as_const(slots_[i].key), std::as_const(slots_[i].value));
   }
 
   // Longest probe in the table (for tests and the perf counters).
@@ -150,13 +196,15 @@ class FlatMap {
  private:
   // Robin Hood insert of an absent key.
   void place(Entry&& e, u64 h) noexcept {
-    usize i = h & mask_;
+    usize i = h & (cap_ - 1);
     u32 dist = 1;
     Entry cur = std::move(e);
-    for (;; ++dist, i = (i + 1) & mask_) {
+    for (;; ++dist, i = (i + 1) & (cap_ - 1)) {
       if (dist > 250) {
         // Pathological clustering (never with a sane hash): grow and retry.
         const u64 ch = Hash{}(cur.key);
+        constexpr usize max_slots = std::numeric_limits<usize>::max() / sizeof(Entry);
+        if (cap_ > max_slots / 2) fatal(0, "FlatMap: probe overflow at capacity {}", cap_);
         rehash(cap_ * 2);
         place(std::move(cur), ch);
         return;
@@ -184,7 +232,6 @@ class FlatMap {
     slots_ = static_cast<Entry*>(::operator new(sizeof(Entry) * new_cap, std::align_val_t{alignof(Entry)}, std::nothrow));
     if (!meta_ || !slots_) fatal(0, "FlatMap: out of memory ({} slots)", new_cap);
     cap_ = new_cap;
-    mask_ = new_cap - 1;
     for (usize i = 0; i < old_cap; ++i) {
       if (old_meta[i]) {
         const u64 h = Hash{}(old_slots[i].key);
@@ -202,20 +249,22 @@ class FlatMap {
     if (slots_) ::operator delete(slots_, std::align_val_t{alignof(Entry)});
     meta_ = nullptr;
     slots_ = nullptr;
-    cap_ = mask_ = 0;
+    cap_ = 0;
+    was_sparse_ = false;
   }
 
   void swap(FlatMap& o) noexcept {
     std::swap(meta_, o.meta_);
     std::swap(slots_, o.slots_);
     std::swap(cap_, o.cap_);
-    std::swap(mask_, o.mask_);
     std::swap(size_, o.size_);
+    std::swap(was_sparse_, o.was_sparse_);
   }
 
   u8* meta_ = nullptr;
   Entry* slots_ = nullptr;
-  usize cap_ = 0, mask_ = 0, size_ = 0;
+  usize cap_ = 0, size_ = 0;
+  bool was_sparse_ = false;
 };
 
 }  // namespace larp

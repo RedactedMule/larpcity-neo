@@ -160,7 +160,8 @@ struct Place {
 // single(), width(v), raw_at(view, v, offset, width), no_scratch().
 template <class A, class Views>
 [[nodiscard]] std::optional<Place> place_by(A& a, Views& list_views, usize heap_key, usize n) {
-  auto v = a.scratch_view(static_cast<u64>(n) * 4);
+  if (n > ~u64{0} / sizeof(u32)) return std::nullopt;
+  auto v = a.scratch_view(static_cast<u64>(n) * sizeof(u32));
   if (!v) {
     a.no_scratch();
     return std::nullopt;
@@ -172,7 +173,7 @@ template <class A, class Views>
     if (!view) return std::nullopt;
     const u64 width = a.width(*v);
     a.raw_at(*view, *v, 0, width);
-    list_views.emplace(key, *view);
+    list_views.try_emplace(key, *view);
   }
   return Place{chunk, v->offset, reinterpret_cast<u32*>(v->to)};
 }
@@ -247,6 +248,16 @@ template <class A>
     return k < s.in_heap ? std::optional<u32>(s.first + k) : std::nullopt;
   };
   const auto handle = [&](u32 k) -> u64 { return s.table + u64{k} * 32; };
+  // A staged-slot move changes where the view is resolved. Keep the
+  // descriptor identity that produced this word until the list is rebuilt.
+  const auto resolve = [&](u32 k, u32 e, const std::optional<std::array<u64, 4>>& record,
+                           std::optional<std::pair<Own, u32>> kept) {
+    if constexpr (requires { a.list_entry_with_record(title(k), handle(k), record, entry_kind(e), reads.has(k), kept); }) {
+      return a.list_entry_with_record(title(k), handle(k), record, entry_kind(e), reads.has(k), kept);
+    } else {
+      return a.list_entry(title(k), handle(k), entry_kind(e), reads.has(k), kept);
+    }
+  };
   const Counts now = s.now;
   if (!stands) {
     const u64 layout = s.described.kind == Described::Kind::Transient ? s.described.value : 0;
@@ -312,13 +323,19 @@ template <class A>
       }
       if (from_before) built.found[k / 64] |= u64{1} << (k % 64);
       std::optional<u32> bytes;
-      if (title(k)) bytes = a.bytes_word(handle(k));
+      if (title(k)) {
+        if constexpr (requires { a.bytes_word_of(*record); }) {
+          bytes = record ? a.bytes_word_of(*record) : std::nullopt;
+        } else {
+          bytes = a.bytes_word(handle(k));
+        }
+      }
       Entry entry;
       if (bytes) {
         built.bytes.push_back(slot);
         entry = Entry{*bytes, false, Lasts::List, Own::Place};
       } else {
-        const std::optional<Entry> got = a.list_entry(title(k), handle(k), entry_kind(e), reads.has(k), kept);
+        const auto got = resolve(k, e, record, kept);
         if (!got) return false;
         entry = *got;
       }
@@ -364,7 +381,8 @@ template <class A>
       const u32 word = built.words[k];
       std::optional<std::pair<Own, u32>> kept;
       if (const Own own = own_of(e); own != Own::None) kept = std::pair<Own, u32>{own, word};
-      const std::optional<Entry> entry = a.list_entry(title(k), handle(k), entry_kind(e), reads.has(k), kept);
+      const auto entry = i < built.records.size() ? resolve(k, e, built.records[i], kept)
+                                                   : a.list_entry(title(k), handle(k), entry_kind(e), reads.has(k), kept);
       if (!entry) {
         built.made = false;
         return false;
@@ -414,7 +432,16 @@ template <class A>
     const usize i = static_cast<usize>(built.at[k]) - 1;
     const u32 e = built.entries[i];
     ++worked;
-    if (const std::optional<Lasts> lasts = a.read_entry(title(k), built.words[k], handle(k), entry_kind(e))) {
+    const auto lasts = [&]() -> std::optional<Lasts> {
+      if constexpr (requires { a.read_entry_with_record(title(k), built.words[k], handle(k), entry_kind(e),
+                                                        *built.records[i]); }) {
+        if (i < built.records.size() && built.records[i]) {
+          return a.read_entry_with_record(title(k), built.words[k], handle(k), entry_kind(e), *built.records[i]);
+        }
+      }
+      return a.read_entry(title(k), built.words[k], handle(k), entry_kind(e));
+    }();
+    if (lasts) {
       built.entries[i] = (e & ~(kOwed | u32{3} << kLastsShift)) | static_cast<u32>(*lasts) << kLastsShift;
       built.owed -= 1;
       built.owing[k / 64] &= ~(u64{1} << (k % 64));

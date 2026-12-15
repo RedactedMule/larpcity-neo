@@ -14,9 +14,11 @@
 #include "larp/gpu/heaps.h"
 #include "larp/gpu/host.h"
 #include "larp/gpu/host_adapter.h"
+#include "larp/gpu/host_buffers.h"
 #include "larp/gpu/host_device.h"
 #include "larp/gpu/host_pure.h"
 #include "larp/gpu/hostmem.h"
+#include "larp/gpu/neo.h"
 #include "larp/gpu/root.h"
 #include "larp/gpu/rt_ready.h"
 
@@ -33,6 +35,7 @@ static_assert(offsetof(BuildDesc, source) ==
 static_assert(offsetof(BuildDesc, scratch) ==
               offsetof(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, ScratchAccelerationStructureData));
 static_assert(kTier11 == D3D12_RAYTRACING_TIER_1_1);
+static_assert(kCountsAlignment == D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT);
 static_assert(kStateStructures == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE &&
               kStateUnordered == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
@@ -78,6 +81,30 @@ D3D12_ROOT_PARAMETER param_of(const RootParam& p) {
   return out;
 }
 
+Compiled compile_pass(std::string_view source) {
+  Compiled out;
+  const Compile compile = compiler();
+  if (compile == nullptr) {
+    out.failed = true;
+    return out;
+  }
+  ID3DBlob* code = nullptr;
+  ID3DBlob* errors = nullptr;
+  const HRESULT hr =
+      compile(source.data(), source.size(), nullptr, nullptr, nullptr, "main", "cs_5_1", 0, 0, &code, &errors);
+  if (FAILED(hr)) {
+    out.failed = true;
+    if (errors != nullptr) {
+      out.errors = std::string(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize());
+    }
+    if (code != nullptr) code->Release();
+  } else {
+    out.code = held(code);
+  }
+  if (errors != nullptr) errors->Release();
+  return out;
+}
+
 }  // namespace
 
 ReadyCalls real_ready_calls() noexcept {
@@ -101,6 +128,24 @@ ReadyCalls real_ready_calls() noexcept {
     std::optional<host::MappedBuffer> b = h->shared_buffer(hostmem::Pool::RayTracing, size);
     if (!b || b->buffer == nullptr) return std::nullopt;
     return std::pair<HostRef, u8*>(held(b->buffer), b->data);
+  };
+  c.counts_on_card = [] {
+    // Ready is made once. Replacement shaders may still update these
+    // counters when the translator's own diagnostics are off.
+    if (const auto value = neo::var("LARP_NEO_RT_COUNTS_ON_CARD")) return neo::asked_on(*value);
+    const host::Host* h = host::host();
+    const auto wine = host::create_calls().on_wine;
+    return h && wine && host::native_nvidia_gpu_upload(h->device, h->adapter, wine());
+  };
+  c.card_buffer = [](u64 size) -> ReadyCalls::MappedUav {
+    host::Host* h = host::host();
+    if (!h) return std::nullopt;
+    const auto b = h->card_mapped_buffer_as(hostmem::Pool::RayTracing, size, true);
+    if (!b || !b->buffer) return std::nullopt;
+    return std::pair<HostRef, u8*>(held(b->buffer), b->data);
+  };
+  c.said_card_counts = [](bool available) {
+    LARP_LOG(Info, "gpu", "host ray tracing: mapped card counters", log_arg("available", available));
   };
   c.heaps_buffer = [](const HostRef& d, u64 size, u32 state) {
     return held(heaps::buffer(as<ID3D12Device>(d), heaps::Kind::Card, static_cast<heaps::Pool>(hostmem::Pool::RayTracing),
@@ -146,29 +191,7 @@ ReadyCalls real_ready_calls() noexcept {
     as<ID3D12GraphicsCommandList4>(l4)->BuildRaytracingAccelerationStructure(
         reinterpret_cast<const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*>(&desc), 0, nullptr);
   };
-  c.compile = [](std::string_view source) {
-    Compiled out;
-    const Compile compile = compiler();
-    if (compile == nullptr) {
-      out.failed = true;
-      return out;
-    }
-    ID3DBlob* code = nullptr;
-    ID3DBlob* errors = nullptr;
-    const HRESULT hr =
-        compile(source.data(), source.size(), nullptr, nullptr, nullptr, "main", "cs_5_1", 0, 0, &code, &errors);
-    if (FAILED(hr)) {
-      out.failed = true;
-      if (errors != nullptr) {
-        out.errors = std::string(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize());
-      }
-      if (code != nullptr) code->Release();
-    } else {
-      out.code = held(code);
-    }
-    if (errors != nullptr) errors->Release();
-    return out;
-  };
+  c.compile = [](std::string_view source) { return detail::compile_compatible(source, compile_pass); };
   c.root_signature = [](const HostRef& d, std::span<const RootParam> params) -> HostRef {
     std::vector<D3D12_ROOT_PARAMETER> ps;
     ps.reserve(params.size());

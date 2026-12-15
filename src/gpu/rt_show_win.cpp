@@ -22,6 +22,7 @@ namespace larp::gpu::rt {
 ShowCalls real_show_calls() noexcept {
   ShowCalls c;
   c.program = [](u64 hash) { return shader::emit::sites::program(hash); };
+  c.note_rt_read = [](const list::HostList* list) { list->note_rt_read(); };
   c.keep = [](const list::HostList* list, const HostRef& r) {
     list->keep_resource(static_cast<ID3D12Resource*>(r.get()));
   };

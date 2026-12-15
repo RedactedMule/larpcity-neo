@@ -1,6 +1,8 @@
 // copyback/buffers.rs (larp-gpu 06c7b857), non-diagnostics code: see copyback.h.
 #include <algorithm>
+#include <limits>
 #include <map>
+#include <optional>
 #include <shared_mutex>
 
 #include "larp/gpu/copyback.h"
@@ -128,8 +130,16 @@ struct ItemBlock {
   u32 rows = 0;
 };
 
+// A list can keep an old host texture after the title releases its
+// object. Pair each buffer with the exact texture used for its footprint
+// so a reused title address cannot send an old write to a new buffer.
+struct Registered {
+  std::shared_ptr<Kept> kept;
+  std::shared_ptr<resource::HostTexture> source;
+};
+
 struct Kepts {
-  std::map<usize, std::shared_ptr<Kept>> by_resource;
+  std::map<usize, Registered> by_resource;
   // Asked for with a host copy already made, or owed a copy no list could take: copied behind the next submission.
   std::vector<Work> first;
   std::map<usize, ItemBlock> items;
@@ -196,7 +206,8 @@ std::expected<usize, std::string_view> make_kept(usize resource, Case c) {
   if (!copy) return std::unexpected("no host copy of the texture");
   if (!calls().host_present()) return std::unexpected("no host");
   const CopyShape d = calls().shape(*copy);
-  const u32 parts = std::max(d.mips, 1u) * (d.volume ? 1u : std::max(d.depth_or_array, 1u));
+  if (!d.texture) return std::unexpected("no host texture");
+  const u64 parts = u64{std::max(d.mips, 1u)} * (d.volume ? 1u : std::max(d.depth_or_array, 1u));
   if (parts > 1) {
     add(MORE_PARTS + at(c), 1);
     if (first_time(g_once_parts[at(c)]))
@@ -205,9 +216,9 @@ std::expected<usize, std::string_view> make_kept(usize resource, Case c) {
   }
   const Footprints f = calls().footprints(*copy, 0);
   const resource::PlacedFootprint footprint = f.footprint;
-  if (f.total == 0 || f.total == ~u64{0}) return std::unexpected("no copyable footprint");
-  // Every row whole, the last's padding included.
-  const u64 total = std::max(f.total, u64{footprint.row_pitch} * u64{f.rows} * u64{std::max(footprint.depth, 1u)});
+  const std::optional<u64> bytes = detail::footprint_bytes(footprint, f.rows, f.total);
+  if (!bytes) return std::unexpected("no copyable footprint");
+  const u64 total = *bytes;
   if (desc->console != std::optional<std::pair<bool, u64>>(std::pair<bool, u64>(true, footprint.row_pitch))) {
     add(PITCH_DIFFERS + at(c), 1);
     if (first_time(g_once_pitch[at(c)]))
@@ -222,13 +233,15 @@ std::expected<usize, std::string_view> make_kept(usize resource, Case c) {
   {
     std::unique_lock lock(g_lock);
     if (const auto other = g_kept.by_resource.find(resource); other != g_kept.by_resource.end()) {
-      // Asked for on two threads at once: the first made stands.
-      const usize first = other->second->data;
+      // Concurrent requests may share a buffer only for the same texture.
+      const bool same = other->second.source == copy;
+      const usize first = other->second.kept->data;
       lock.unlock();
       release(block_of(*k));
+      if (!same) return std::unexpected("the host texture changed during readback setup");
       return first;
     }
-    g_kept.by_resource.emplace(resource, k);
+    g_kept.by_resource.emplace(resource, Registered{k, copy});
     if (before) g_kept.first.emplace_back(k, copy);
   }
   add(MADE_BY + at(c), 1);
@@ -245,7 +258,7 @@ std::expected<usize, std::string_view> texture_buffer(usize resource, Case c) {
     std::shared_lock lock(g_lock);
     if (const auto k = g_kept.by_resource.find(resource); k != g_kept.by_resource.end()) {
       add(AGAIN, 1);
-      return k->second->data;
+      return k->second.kept->data;
     }
   }
   auto made = make_kept(resource, c);
@@ -258,16 +271,16 @@ void forget(usize resource) {
     std::shared_lock lock(g_lock);
     if (!g_kept.by_resource.contains(resource)) return;
   }
-  std::shared_ptr<Kept> k;
+  Registered gone;
   {
     std::unique_lock lock(g_lock);
     const auto it = g_kept.by_resource.find(resource);
     if (it == g_kept.by_resource.end()) return;
-    k = std::move(it->second);
+    gone = std::move(it->second);
     g_kept.by_resource.erase(it);
-    std::erase_if(g_kept.first, [&](const Work& f) { return f.first == k; });
+    std::erase_if(g_kept.first, [&](const Work& f) { return f.first == gone.kept; });
   }
-  release(block_of(*k));
+  release(block_of(*gone.kept));
 }
 
 std::vector<Work> written_from(
@@ -279,10 +292,12 @@ std::vector<Work> written_from(
     if (g_kept.by_resource.empty()) return work;
     for (const auto& run : wrote) {
       for (const auto& [resource, copy] : run) {
-        const auto k = g_kept.by_resource.find(resource);
-        if (k != g_kept.by_resource.end() &&
-            std::none_of(work.begin(), work.end(), [&](const Work& w) { return w.first == k->second; }))
-          work.emplace_back(k->second, copy);
+        const auto it = g_kept.by_resource.find(resource);
+        if (it == g_kept.by_resource.end() || it->second.source != copy) continue;
+        // Reject stale writes before they can displace the current first copy.
+        const auto& k = it->second.kept;
+        if (std::none_of(work.begin(), work.end(), [&](const Work& w) { return w.first == k; }))
+          work.emplace_back(k, copy);
       }
     }
     any_first = !g_kept.first.empty();
@@ -305,7 +320,7 @@ std::vector<Work> written_from(
 std::vector<Work> written(std::span<const list::HostList* const> runs) {
   std::vector<std::vector<std::pair<usize, std::shared_ptr<resource::HostTexture>>>> wrote;
   wrote.reserve(runs.size());
-  for (const list::HostList* run : runs) wrote.push_back(run->wrote());
+  for (const list::HostList* run : runs) wrote.push_back(run->wrote_for_copyback());
   return written_from(wrote);
 }
 
@@ -327,7 +342,7 @@ void not_recorded(std::span<const Work> work) {
   std::unique_lock lock(g_lock);
   for (const auto& [k, copy] : work) {
     const bool live = std::any_of(g_kept.by_resource.begin(), g_kept.by_resource.end(),
-                                  [&](const auto& e) { return e.second == k; });
+                                  [&](const auto& e) { return e.second.kept == k && e.second.source == copy; });
     const bool owed = std::any_of(g_kept.first.begin(), g_kept.first.end(), [&](const Work& f) { return f.first == k; });
     if (live && !owed) g_kept.first.emplace_back(k, copy);
   }
@@ -364,22 +379,23 @@ std::expected<usize, std::string_view> item_block(usize resource, u32 level, u32
   if (!copy) return std::unexpected("no host copy of the texture");
   if (!calls().host_present()) return std::unexpected("no host");
   const CopyShape d = calls().shape(*copy);
-  const u32 mips = std::max(d.mips, 1u);
-  const u32 subresource = d.volume ? level : level + slice * mips;
+  const std::optional<u32> sub = detail::item_subresource(d, level, slice);
+  if (!sub) return std::unexpected("readback item subresource is out of range");
+  const u32 subresource = *sub;
   const Footprints f = calls().footprints(*copy, subresource);
   resource::PlacedFootprint footprint = f.footprint;
   const u32 rows = f.rows;
-  if (footprint.row_pitch == 0 || rows == 0) return std::unexpected("no copyable footprint of the item's level");
-  constexpr u32 kPitchAlignment = 256;  // D3D12_TEXTURE_DATA_PITCH_ALIGNMENT
-  if (pitch >= footprint.row_pitch && pitch % kPitchAlignment == 0) {
-    footprint.row_pitch = pitch;
+  const std::optional<u64> fitted = detail::footprint_bytes(footprint, rows, f.total);
+  if (!fitted) return std::unexpected("no copyable footprint of the item's level");
+  u64 bytes = *fitted;
+  if (const std::optional<u64> custom = detail::apply_item_pitch(footprint, rows, f.total, pitch)) {
+    bytes = *custom;
   } else {
     add(ITEM_PITCH, 1);
     if (first_time(g_once_item_pitch))
       calls().warn(
           "a readback item's row pitch is not one the host's copy can write: its block's rows are at the host's");
   }
-  const u64 bytes = u64{footprint.row_pitch} * u64{rows} * u64{std::max(footprint.depth, 1u)};
   std::optional<Block> block = make_block(std::max(bytes, u64{size}));
   if (!block) return std::unexpected("no read-back buffer");
   const usize data = block->data;
@@ -412,7 +428,10 @@ bool item_copy(usize list, usize block) {
   if (calls().copy_into_block(list, resource, subresource, buffer.buffer, footprint)) {
     add(ITEM_COPIES, 1);
     add(COPIES_BY + at(Case::Item), 1);
-    add(COPY_BYTES_BY + at(Case::Item), u64{footprint.row_pitch} * u64{rows});
+    // Saturating, every depth slice counted (upstream #5681).
+    const u64 depth = std::max(footprint.depth, 1u);
+    const u64 per = u64{footprint.row_pitch} * u64{rows};
+    add(COPY_BYTES_BY + at(Case::Item), depth != 0 && per > ~u64{0} / depth ? ~u64{0} : per * depth);
   } else {
     add(ITEM_NOT_COPIED, 1);
     if (first_time(g_once_item_copy)) calls().warn("a readback item's copy into its block was not recorded");
@@ -446,5 +465,45 @@ void detail::reset_buffers() {
   old.first.clear();
   while (!old.items.empty()) old.items.erase(old.items.begin());
 }
+
+namespace detail {
+
+std::optional<u32> item_subresource(const CopyShape& d, u32 level, u32 slice) noexcept {
+  const u32 mips = std::max(d.mips, 1u);
+  if (level >= mips || !d.texture) return std::nullopt;
+  if (d.volume) return level;
+  const u32 array = std::max(d.depth_or_array, 1u);
+  if (slice >= array) return std::nullopt;
+  const u64 sub = u64{slice} * mips + level;
+  if (sub > 0xFFFF'FFFFu) return std::nullopt;
+  return static_cast<u32>(sub);
+}
+
+std::optional<u64> footprint_bytes(const resource::PlacedFootprint& footprint, u32 rows, u64 total) noexcept {
+  constexpr u32 kMax32 = ~u32{0};
+  constexpr u64 kMax64 = ~u64{0};
+  if (total == 0 || total == kMax64 || footprint.offset != 0 || footprint.row_pitch == 0 ||
+      footprint.row_pitch == kMax32 || footprint.depth == kMax32 || rows == 0 || rows == kMax32)
+    return std::nullopt;
+  // The single-subresource query always starts at offset zero.
+  const u64 per_slice = u64{footprint.row_pitch} * u64{rows};  // < 2^64: both below 2^32
+  const u64 depth = std::max(footprint.depth, 1u);
+  if (per_slice > kMax64 / depth) return std::nullopt;
+  const u64 bytes = std::max(total, per_slice * depth);
+  if (bytes > static_cast<u64>(std::numeric_limits<i64>::max())) return std::nullopt;
+  return bytes;
+}
+
+std::optional<u64> apply_item_pitch(resource::PlacedFootprint& footprint, u32 rows, u64 total, u32 pitch) noexcept {
+  constexpr u32 kPitchAlignment = 256;  // D3D12_TEXTURE_DATA_PITCH_ALIGNMENT
+  if (pitch < footprint.row_pitch || pitch % kPitchAlignment != 0) return std::nullopt;
+  resource::PlacedFootprint candidate = footprint;
+  candidate.row_pitch = pitch;
+  const std::optional<u64> bytes = footprint_bytes(candidate, rows, total);
+  if (bytes) footprint.row_pitch = pitch;
+  return bytes;
+}
+
+}  // namespace detail
 
 }  // namespace larp::gpu::copyback

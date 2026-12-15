@@ -6,6 +6,7 @@
 #include <atomic>
 #include <bit>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -389,8 +390,10 @@ std::shared_ptr<Feature> make_feature(const Ngx& n, const Context& ctx, void* li
     map.set_u32(hint, n.preset);
   void* handle = nullptr;
   if (g_calls.log_video_memory) g_calls.log_video_memory("right before the DLSS feature is made");
-  const u32 result = n.create(list, kNgxFeatureSuperSampling, params, &handle);
+  const auto attempt = detail::create_feature(n.create, list, kNgxFeatureSuperSampling, params, &handle);
   if (g_calls.log_video_memory) g_calls.log_video_memory("right after the DLSS feature is made");
+  attempt.report("super_resolution", say);
+  const u32 result = attempt.result;
   if (!succeeded(result) || handle == nullptr) {
     (void)n.destroy(params);
     once_failed("creating the feature", result);
@@ -878,6 +881,23 @@ u32 dispatch(void** context, const u8* desc) {
 }
 
 namespace detail {
+
+Creation create_feature(CreateFeature create, void* list, i32 feature, Params* params, void** handle) {
+  const auto now = g_calls.create_clock;
+  if (!now) return {create(list, feature, params, handle), std::nullopt};
+  const auto begin = now();
+  const u32 result = create(list, feature, params, handle);
+  return {result, std::chrono::duration_cast<std::chrono::microseconds>(now() - begin).count()};
+}
+
+void Creation::report(const char* feature, void (*log)(int, const std::string&)) const noexcept {
+  if (!host_us || !log) return;
+  try {
+    log(1, std::format("NGX CreateFeature feature={} host_us={} result={:#x}", feature, *host_us, result));
+  } catch (...) {
+    // A diagnostic failure must leave NGX ownership and error handling intact.
+  }
+}
 
 void ngx_log(const char* message, u32 /*level*/, i32 /*feature*/) {
   if (message == nullptr) return;

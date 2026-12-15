@@ -59,16 +59,22 @@ void* Arena::alloc(usize bytes, usize align) noexcept {
   LARP_ASSERT(is_pow2(align));
   if (head_) {
     const uptr base = reinterpret_cast<uptr>(head_->data());
-    const uptr at = align_up(base + used_, align);
-    if (at + bytes <= base + head_->size) {
-      used_ = static_cast<usize>(at - base) + bytes;
+    uptr cursor, at, end, limit;
+    if (arena_detail::checked_add(base, static_cast<uptr>(used_), cursor) &&
+        arena_detail::checked_align_up(cursor, static_cast<uptr>(align), at) &&
+        arena_detail::checked_add(at, static_cast<uptr>(bytes), end) &&
+        arena_detail::checked_add(base, static_cast<uptr>(head_->size), limit) && end <= limit) {
+      used_ = static_cast<usize>(end - base);
       return reinterpret_cast<void*>(at);
     }
   }
   grow(bytes, align);
   const uptr base = reinterpret_cast<uptr>(head_->data());
-  const uptr at = align_up(base, align);
-  used_ = static_cast<usize>(at - base) + bytes;
+  uptr at, end;
+  if (!arena_detail::checked_align_up(base, static_cast<uptr>(align), at) ||
+      !arena_detail::checked_add(at, static_cast<uptr>(bytes), end))
+    fatal(0, "arena: address overflow");
+  used_ = static_cast<usize>(end - base);
   return reinterpret_cast<void*>(at);
 }
 
@@ -80,14 +86,20 @@ std::string_view Arena::copy(std::string_view s) noexcept {
 }
 
 void Arena::grow(usize need, usize align) noexcept {
-  const usize want = need + align;
+  usize want;
+  if (!arena_detail::checked_add(need, align - 1, want)) fatal(0, "arena: allocation size overflow");
   const usize size = want > chunk_bytes_ ? want : chunk_bytes_;
-  void* mem = src_->get(Chunk::header() + size);
-  if (!mem) fatal(0, "arena: out of memory ({} bytes)", Chunk::header() + size);
+  usize allocation_size;
+  if (!arena_detail::checked_add(Chunk::header(), size, allocation_size))
+    fatal(0, "arena: allocation size overflow");
+  usize new_total;
+  if (!arena_detail::checked_add(total_used_, used_, new_total)) fatal(0, "arena: usage overflow");
+  void* mem = src_->get(allocation_size);
+  if (!mem) fatal(0, "arena: out of memory ({} bytes)", allocation_size);
   auto* c = static_cast<Chunk*>(mem);
   c->prev = head_;
   c->size = size;
-  total_used_ += used_;
+  total_used_ = new_total;
   c->used_before = total_used_;
   head_ = c;
   used_ = 0;

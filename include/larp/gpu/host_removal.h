@@ -34,6 +34,14 @@ namespace larp::gpu::host {
 // D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT: the render target slots of a thread's own view heap (TARGET_SLOTS).
 inline constexpr u32 kTargetSlots = 8;
 
+// Borrowed command-list identities held by a run. Only the primary list owns its notes.
+struct DredLists {
+  ID3D12CommandList* primary = nullptr;
+  ID3D12CommandList* prelude = nullptr;
+  ID3D12CommandList* copyback = nullptr;
+  ID3D12CommandList* compute_mirror = nullptr;
+};
+
 // What the functions here call outside host_removal.cpp. Unset: the real ones (host_removal_win.cpp).
 struct RemovalCalls {
   // ---- device-removed data (ID3D12DeviceRemovedExtendedData1, the device's cast to it) ----
@@ -49,8 +57,8 @@ struct RemovalCalls {
   std::string (*shadow_near)(u64 va) = nullptr;
   std::string (*near_heaps)(u64 va) = nullptr;
   // ---- a host list's ----
-  // HostList::list (borrowed), its notes (under notes_mu) and its pipelines (under pipelines_mu).
-  ID3D12GraphicsCommandList* (*list_of)(const list::HostList& list) = nullptr;
+  // The command lists held by this run, its notes (under notes_mu) and its pipelines (under pipelines_mu).
+  DredLists (*lists_of)(const list::HostList& list) = nullptr;
   std::vector<list::Note> (*notes_of)(const list::HostList& list) = nullptr;
   std::set<std::string, std::less<>> (*pipelines_of)(const list::HostList& list) = nullptr;
   // ---- the debug layer's queue (ID3D12InfoQueue, Host::messages) ----
@@ -77,6 +85,9 @@ struct RemovalCalls {
   // host::fail (host_report's). It does not return (a stand-in that returns: the caller goes on as if it did not
   // fail; target_views with a heap it could not make answers the handles of a null heap).
   void (*fail)(std::string what) = nullptr;
+  // LARP_D3D12_DRED_NUMERIC=1 limits this DRED block to codes and numeric context.
+  // It does not enable DRED, the debug layer or filtering of any other log output.
+  bool (*numeric_dred)() = nullptr;
 };
 
 [[nodiscard]] const RemovalCalls& removal_calls() noexcept;
@@ -88,6 +99,9 @@ void set_removal_calls(const RemovalCalls& calls) noexcept;
 // memory copy below it; per list that did not finish, the command it stopped at and the commands in flight there
 // (or, for a list that never started, its pipelines). Empty without that data (or a note that the D3D12 has none).
 [[nodiscard]] std::string removal_data(const Host& host, std::span<const list::HostList* const> runs);
+// Copy, upload and view errors can arrive while managing the very ranges a normal report would look up.
+// This path asks DRED directly, without consulting the renderer's allocation and command-list tables.
+[[nodiscard]] std::string early_removal_data(const Host& host);
 // Host::log_messages: the debug layer's messages into our log (the queue emptied); the first error among them.
 std::optional<std::string> log_messages(const Host& host);
 // Host::target_views: this thread's own heaps' starts, (render target, depth), made at its first call.

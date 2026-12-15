@@ -1,7 +1,7 @@
 // host.rs's relay_land and card_back (gpu/host_relayland.h), on stand-in calls: a landing of a flight, a write and a
 // signal (the order of the calls, the line left behind, FINISHED), a landing on a removed device failing, card_back
 // fetching the flagged piece once (the second call finds it seen), the defaults of the other steps' entries, and
-// fill_relay_hooks setting only its two entries. Every table is put back; fake queues and objects are let go before
+// fill_relay_hooks setting only its three entries. Every table is put back. Fake queues and objects are let go before
 // the Host or the tables are.
 #include "larp/gpu/shadow_copy.h"
 #include "larp/gpu/shadow_lookup.h"
@@ -31,6 +31,7 @@ namespace {
 
 std::string g_log;
 bool g_removed = false;
+u64 g_armed = 0;
 std::vector<u8> g_mapped;
 
 template <class T>
@@ -61,6 +62,25 @@ void clear_line() {
   line.landed.clear();
   line.in_hand.clear();
 }
+
+// Both mip hooks call host(). Model an already completed lookup with no device.
+// A real lookup can prime process-wide NVIDIA samplers even after the host is released.
+struct NoHost {
+  ho::HostCell& cell = ho::host_cell();
+  std::unique_ptr<ho::Host> saved;
+  bool done = false;
+  NoHost() {
+    const std::lock_guard lock(cell.lock);
+    done = cell.done.load();
+    saved.swap(cell.host);
+    cell.done.store(true);
+  }
+  ~NoHost() {
+    const std::lock_guard lock(cell.lock);
+    saved.swap(cell.host);
+    cell.done.store(done);
+  }
+};
 
 // The tables the tests change, saved and put back (the statics they filled let go first, through the no-op release).
 struct Saved {
@@ -109,10 +129,15 @@ void stand_tables() {
   ho::set_relay_calls(r);
   ho::RelayBackCalls b;
   b.set_event_on_completion = [](ID3D12Fence*, u64 v, void*) -> std::expected<void, ho::WinError> {
+    g_armed = v;
     note(std::format("on {}", v));
     return {};
   };
-  b.wait_card = [](void*, const char* what) { note(std::format("wait {}", what)); };
+  b.wait_card = [](void*, const char* what) -> u32 {
+    note(std::format("wait {}", what));
+    return 0;
+  };
+  b.completed = [](ID3D12Fence*) { return g_armed; };
   b.now_us = []() -> u64 { return 100; };
   b.opening = [](sh::Shadow&, std::span<const sh::Range> pieces) { note(std::format("opening {}", pieces.size())); };
   ho::set_relay_back_calls(b);
@@ -261,6 +286,54 @@ TEST(gpu_host_relayland_removed_device_fails) {
         "fail host GPU device removed after 1 submissions sent ahead of 2 lists data 2 notes\nleave\n");
 }
 
+TEST(gpu_host_relayland_removed_fence_precedes_device_reason) {
+  const Saved saved;
+  stand_tables();
+  ho::Flight f;
+  f.lists = taken({0x40}, {0});
+  std::vector<ho::Late> items;
+  items.emplace_back(std::move(f));
+  ho::Host host;
+  std::optional<ho::RelayFetchList> fetch;
+  g_removed = false;
+  g_log.clear();
+  ho::relay_land(host, std::move(items), fetch, true);
+  CHECK(g_log ==
+        "enter\nsay_flights 1 landing at the removal\n"
+        "fail host GPU device removed after 1 submissions sent ahead of 1 lists data 1 notes\nleave\n");
+}
+
+TEST(gpu_host_relayland_card_back_restores_worker_before_failure) {
+  for (int fault = 0; fault < 3; ++fault) {
+    const Saved saved;
+    stand_tables();
+    auto b = ho::relay_back_calls();
+    if (fault == 0) b.wait_card = [](void*, const char*) { return ~u32{0}; };
+    if (fault == 1) b.completed = [](ID3D12Fence*) { return g_armed - 1; };
+    if (fault == 2) b.completed = [](ID3D12Fence*) { return ~u64{0}; };
+    ho::set_relay_back_calls(b);
+    g_mapped.assign(0x10000, 0xaa);
+    {
+      auto& slot = ho::card_work();
+      const std::lock_guard lock(slot.mu);
+      slot.work.emplace();
+    }
+    ho::CardPlan plan;
+    ho::CardRange r;
+    r.shadow = copy_of(0x10000, 0x10000);
+    r.span = r.shadow->card_run(0, 0x10000);
+    plan.ranges.push_back(std::move(r));
+    ho::Host host;
+    std::array<u64, 2> submitted{3, 1};
+    std::set<std::tuple<usize, usize, usize>> seen;
+    g_log.clear();
+    ho::card_back(host, plan, submitted, seen);
+    CHECK(g_log.contains("working 0\n"));
+    CHECK(g_log.contains("stood\nworking 1\nfail what shaders wrote"));
+    CHECK(!g_log.contains("opening ") && !g_log.contains("merge "));
+  }
+}
+
 TEST(gpu_host_relayland_card_back_fetches_once) {
   const Saved saved;
   stand_tables();
@@ -316,16 +389,20 @@ TEST(gpu_host_relayland_defaults_and_hooks) {
   real.phase(true);
   real.phase(false);
   real.log_messages(host);
-  // fill_relay_hooks: only LandCalls::relay_land and MipsHooks::host_read_now change.
+  // fill_relay_hooks installs relay landing, readback and the device check for mip creation.
   const ho::LandCalls land = ho::land_calls();
   const gp::mips::MipsHooks mips = gp::mips::mips_hooks();
   ho::fill_relay_hooks();
   CHECK(ho::land_calls().relay_land != nullptr && gp::mips::mips_hooks().host_read_now != nullptr);
+  CHECK(gp::mips::mips_hooks().host_can_premake != nullptr);
   CHECK(ho::land_calls().warn == land.warn && ho::land_calls().fail == land.fail);
   CHECK(gp::mips::mips_hooks().cardmem_figures == mips.cardmem_figures);
-  if (ho::host() == nullptr) {
+  {
+    const NoHost unavailable;
+    const auto& hooks = gp::mips::mips_hooks();
+    CHECK(hooks.host_can_premake && !hooks.host_can_premake());
     std::vector<u8> out;
-    CHECK(!gp::mips::mips_hooks().host_read_now(nullptr, {}, 0, &out));
+    CHECK(hooks.host_read_now && !hooks.host_read_now(nullptr, {}, 0, &out));
   }
   ho::set_land_calls(land);
   gp::mips::set_mips_hooks(mips);

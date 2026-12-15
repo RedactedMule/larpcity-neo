@@ -10,6 +10,30 @@
 #include "larp/gpu/list.h"
 #include "larp/gpu/shadow_copy.h"
 
+namespace larp::gpu::draw {
+namespace {
+
+// Scratch is borrowed until list reset. An empty aliasing owner avoids a
+// control block and leaves release to the list's chunks or deferred uploads.
+std::optional<ScratchView> borrowed_view(const std::optional<list::ScratchPlace>& p) {
+  if (!p) return std::nullopt;
+  return ScratchView{HostRef(HostRef{}, static_cast<void*>(p->buffer)), p->offset, p->gpu, p->data};
+}
+
+std::optional<ScratchView> default_scratch_view(const HostList* h, u64 len) {
+  return h != nullptr ? borrowed_view(h->scratch_view(len)) : std::nullopt;
+}
+
+}  // namespace
+
+std::optional<ScratchView> table_scratch_view(const HostList* h, u64 len) {
+  const auto f = draw_hooks().host_list_scratch_view;
+  if (f == default_scratch_view) return h != nullptr ? borrowed_view(h->scratch_table(len)) : std::nullopt;
+  return f != nullptr ? f(h, len) : std::nullopt;
+}
+
+}  // namespace larp::gpu::draw
+
 namespace larp::gpu::host {
 
 void fill_list_hooks() noexcept {
@@ -17,7 +41,7 @@ void fill_list_hooks() noexcept {
 
   list::ListHooks l = list::list_hooks();
   l.host_list_mark_title = [](HostList* h) { h->mark_title(); };
-  l.host_list_commands = [](const HostList* h) { return h->list; };
+  l.host_list_commands = list::direct_host_commands;
   l.host_list_open = [](const HostList* h) { h->open(); };
   l.host_list_close = [](const HostList* h) { h->close(); };
   l.host_list_reset = [](const HostList* h) { h->reset(); };
@@ -42,6 +66,8 @@ void fill_list_hooks() noexcept {
   l.host_list_end_at_write = [](const HostList* h) { h->end_at_write(); };
   l.host_list_ends_at_write = [](const HostList* h) { return h->ends_at_write(); };
   l.host_list_keep = [](const HostList* h, ID3D12Resource* object) { h->keep_resource(object); };
+  l.host_list_holds_twin = [](const HostList* h, const std::shared_ptr<resource::Twin>& twin) { h->holds_twin(twin); };
+  l.host_list_hold = [](const HostList* h, std::shared_ptr<void> thing) { h->hold(std::move(thing)); };
   l.host_list_defer_copy = [](const HostList* h, u8* dst, const u8* src, usize len, list::StepFrom from) {
     h->defer_copy(dst, src, len, from);
   };
@@ -81,25 +107,16 @@ void fill_list_hooks() noexcept {
   hudless::set_hudless_hooks(u);
 
   draw::DrawHooks d = draw::draw_hooks();
-  d.host_list_id = [](const HostList* h) { return h->id(); };
-  d.host_list_refresh_key = [](const HostList* h) { return h->refresh_key(); };
-  d.host_list_texture_writes = [](const HostList* h) { return h->texture_writes(); };
-  d.host_list_uses_key = [](const HostList* h) { return h->uses_key(); };
+  d.host_list_id = list::draw_id;
+  d.host_list_refresh_key = list::draw_refresh_key;
+  d.host_list_texture_writes = list::draw_texture_writes;
+  d.host_list_uses_key = list::draw_uses_key;
   d.host_list_holds_twin = [](const HostList* h, const std::shared_ptr<resource::Twin>& twin) { h->holds_twin(twin); };
-  d.host_list_pass_state_left = [](const HostList* h) { return h->pass_state_left(); };
+  d.host_list_pass_state_left = list::draw_pass_state_left;
   d.host_list_used_pipeline = [](const HostList* h, std::string_view name) { h->used_pipeline(name); };
-  d.host_list_note_program = [](const HostList* h, std::string (*what)(const void* context), const void* context) {
-    h->note_program(what, context);
-  };
+  d.host_list_note_program = list::draw_note_program;
   d.host_list_scratch = [](const HostList* h, u64 len) { return h->scratch(len); };
-  // The buffer lent as a HostRef that releases nothing: shared_ptr's aliasing constructor over an empty one
-  // points at the buffer and owns nothing, with no control block to allocate (a no-op deleter made one per
-  // call, on every draw that takes scratch memory).
-  d.host_list_scratch_view = [](const HostList* h, u64 len) -> std::optional<draw::ScratchView> {
-    const std::optional<list::ScratchPlace> p = h->scratch_view(len);
-    if (!p) return std::nullopt;
-    return draw::ScratchView{draw::HostRef(draw::HostRef{}, static_cast<void*>(p->buffer)), p->offset, p->gpu, p->data};
-  };
+  d.host_list_scratch_view = draw::default_scratch_view;
   d.host_list_first_use = [](const HostList* h, usize key) { return h->first_use(key); };
   d.host_list_defer_host_read = [](const HostList* h, const u8* src, usize len,
                                    std::move_only_function<void()> read) { h->defer_host_read(src, len, std::move(read)); };

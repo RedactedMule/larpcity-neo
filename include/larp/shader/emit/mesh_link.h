@@ -6,7 +6,11 @@
 
 namespace larp::shader::emit {
 
-// Offline pipeline specialization. Both stages belong to the same
+// Recover the declared output size from translated DXIL, including a
+// cached translation. Missing or inconsistent metadata gives no answer.
+[[nodiscard]] std::optional<u64> declared_mesh_bytes(std::span<const u8> dxil);
+
+// Pipeline specialization. Both stages belong to the same
 // pipeline. Never install either as a generic translation for its hash.
 struct MeshPair {
   HostShader mesh;
@@ -14,7 +18,7 @@ struct MeshPair {
   usize removed = 0;
 };
 [[nodiscard]] std::optional<MeshPair> link_mesh(std::span<const u8> mesh, std::span<const u8> pixel,
-                                                bool pack_columns = false);
+                                                bool pack_columns = false, bool quad_masked = false);
 
 namespace bitcode {
 // Each entry maps an old signature element to its retained ID, or

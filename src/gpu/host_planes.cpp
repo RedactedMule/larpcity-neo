@@ -294,18 +294,10 @@ void record_twin_copy(ID3D12GraphicsCommandList* list, const resource::HostTextu
   if (twin.through == nullptr) {
     if (whole) {
       c.copy_resource(list, to, from);
-    } else if (sub[1] == 0) {
-      c.copy_region(list, subresource(to, sub[0]), subresource(from, sub[0]));
     } else {
-      // u32 sums wrap as the Rust's do in a release build.
-      const u32 slice_end = std::min<u32>(sub[2] + sub[3], slices);
-      const u32 mip_end = std::min<u32>(sub[0] + sub[1], mips);
-      for (u32 slice = sub[2]; slice < slice_end; ++slice) {
-        for (u32 mip = sub[0]; mip < mip_end; ++mip) {
-          const u32 index = mip + slice * mips;
-          c.copy_region(list, subresource(to, index), subresource(from, index));
-        }
-      }
+      detail::for_each_twin_index(sub, mips, slices, [&](u32 index) {
+        c.copy_region(list, subresource(to, index), subresource(from, index));
+      });
     }
     return;
   }

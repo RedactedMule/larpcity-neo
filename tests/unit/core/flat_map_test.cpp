@@ -1,3 +1,5 @@
+#include <limits>
+#include <memory>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -6,6 +8,14 @@
 #include "larp/core/containers/flat_map.h"
 
 using namespace larp;
+
+TEST(flat_map_capacity_rounding_rejects_overflow) {
+  CHECK(flat_map_detail::capacity_for(0) == 8);
+  CHECK(flat_map_detail::capacity_for(7) == 8);
+  CHECK(flat_map_detail::capacity_for(8) == 16);
+  CHECK(flat_map_detail::capacity_for(16, 16) == std::nullopt);
+  CHECK(flat_map_detail::capacity_for(std::numeric_limits<usize>::max()) == std::nullopt);
+}
 
 TEST(flat_map_basic) {
   FlatMap<u64, int> m;
@@ -72,6 +82,28 @@ TEST(flat_map_non_trivial_values_and_move) {
   REQUIRE(s != nullptr);
   CHECK(*s == std::string(40, 'b'));
   CHECK(!moved.contains(Key128{2, ~u64{2}}));
+}
+
+TEST(flat_map_bounded_clear_handles_alternating_and_sparse_batches) {
+  FlatMap<u32, std::shared_ptr<int>> map;
+  const auto batch = [&](u32 count) {
+    const auto held = std::make_shared<int>(1);
+    for (u32 i = 0; i < count; ++i) map.try_emplace(i, held);
+    map.clear_bounded(256 * 1024);
+    CHECK(held.use_count() == 1);
+  };
+  batch(256);
+  const usize cap = map.capacity();
+  CHECK(cap > 64);
+  batch(1);
+  CHECK(map.capacity() == cap);
+  batch(256);
+  batch(1);
+  CHECK(map.capacity() == cap);
+  batch(1);
+  CHECK(map.capacity() == 0);
+  batch(1);
+  CHECK(map.capacity() > 0 && map.capacity() < cap);
 }
 
 TEST(flat_map_reserve_avoids_rehash) {

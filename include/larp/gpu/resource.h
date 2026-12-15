@@ -270,9 +270,20 @@ struct Maker;
 void reset_allocator() noexcept;  // tests: use_allocator's naming undone
 }  // namespace detail
 
-// A title texture's host copy and the state it is in. Lists that use the
-// texture hold it until they are reset: the title may release a resource
-// whose commands it recorded but not yet submitted.
+// The host texture has a single known layout until a barrier splits it.
+struct SubresourceLayouts {
+  u32 all = 0;
+  std::vector<u32> each;
+
+  // As barrier ranges: the whole texture, or each subresource by its index.
+  [[nodiscard]] std::vector<std::pair<std::array<u32, 6>, u32>> ranges() const;
+  // A barrier leaves the subresources `sub` (a barrier's range) of a texture of `shape` (mips, slices, planes) in
+  // `layout`. A count may be u32 max (all that remain): ends are added saturating and clamped to the shape. An index
+  // or range outside the shape leaves it alone. A full range restores one shared layout.
+  void stated(const std::array<u32, 3>& shape, const std::array<u32, 6>& sub, u32 layout);
+};
+
+// A list holds its texture until reset, even if the application releases it first.
 class HostTexture {
  public:
   // The host texture (a reference of this object's).
@@ -303,6 +314,7 @@ class HostTexture {
   void note_cast_view() noexcept;
   // The host texture's resource flags, as made.
   [[nodiscard]] u32 flags() const noexcept { return flags_; }
+  [[nodiscard]] u32 skin_candidate() const noexcept { return skin_candidate_; }
   // Whether its contents come from title memory (the memory line's).
   [[nodiscard]] bool filled() const noexcept { return filled_; }
   // Whether its contents go up at the title's events.
@@ -314,15 +326,13 @@ class HostTexture {
   friend struct detail::Maker;
   HostTexture(ID3D12Resource* texture, u32 layout);
 
-  struct Layouts {
-    u32 all;
-    std::vector<u32> each;
-  };
+  using Layouts = SubresourceLayouts;
   mutable std::mutex mu_;
   Layouts layouts_;
   std::array<u32, 3> shape_{};
   u64 bytes_ = 0;
   u32 flags_ = 0;
+  u32 skin_candidate_ = 0;
   bool filled_ = false;
   std::atomic<bool> fed_{false};
   std::vector<u32> casts_;
@@ -400,6 +410,24 @@ enum class Creation : u8 {
 
 // Whether `self` is one of our resources (a pointer the title hands back).
 [[nodiscard]] bool is_resource(This self) noexcept;
+
+// A short-lived reference to the exact registered texture object supplied by
+// the title. Its backing memory, including a shared alias, is never a key.
+class TextureHold {
+ public:
+  explicit TextureHold(usize candidate);
+  TextureHold(const TextureHold&) = delete;
+  TextureHold& operator=(const TextureHold&) = delete;
+  ~TextureHold();
+
+  [[nodiscard]] explicit operator bool() const noexcept { return self_ != nullptr; }
+  // Drop the hold. True only if a reference outside readback setup remained.
+  [[nodiscard]] bool release();
+
+ private:
+  This self_ = nullptr;
+};
+
 // How `self` (a texture) came to be.
 [[nodiscard]] Creation creation(This self);
 // Whether `self` takes its contents from the title's texture events.
@@ -567,8 +595,8 @@ class TextureAtCache {
 // ---- Placed descriptions ----
 
 // `desc` (of a texture of `mips` levels) with its levels from `first` on as
-// the whole texture: width and height halved `first` times (at least 1),
-// `first` fewer levels.
+// the whole texture. Each skipped level halves width, height and volume
+// depth down to 1. Array layers stay in the texture at every level.
 [[nodiscard]] Words placed_desc_from(const Words& desc, u32 first, u32 mips) noexcept;
 // The console layout of plane 0 of a texture with the description `desc`;
 // none for a buffer or a description the layout library does not know.

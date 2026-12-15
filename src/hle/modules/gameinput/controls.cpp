@@ -9,19 +9,14 @@
 #include <format>
 #include <system_error>
 
+#include "larp/core/switch.h"
+
 namespace larp::hle::gameinput::controls {
 
 namespace {
 
-constexpr bool is_space(char c) noexcept {
-  return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
-}
-
-std::string_view trim(std::string_view s) noexcept {
-  while (!s.empty() && is_space(s.front())) s.remove_prefix(1);
-  while (!s.empty() && is_space(s.back())) s.remove_suffix(1);
-  return s;
-}
+// Rust's `str::trim`, as mouse.rs uses it: Unicode's white space too (a no-break space pasted from a web page).
+std::string_view trim(std::string_view s) noexcept { return switches::detail::trimmed(s); }
 
 constexpr char lower(char c) noexcept { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
 constexpr char upper(char c) noexcept { return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c; }
@@ -192,6 +187,61 @@ std::vector<u8> optional_keys(const Entries& e, Names names) {
   return out;
 }
 
+std::string_view option_text(const Entries& e, std::string_view name) {
+  const auto it = e.find(name);
+  return it == e.end() ? std::string_view{} : trim(it->second);
+}
+
+u32 bounded_option(const Entries& e, std::string_view key, u32 fallback, u32 low, u32 high) {
+  const auto text = option_text(e, key);
+  if (text.empty()) return fallback;
+  u32 value = 0;
+  const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (result.ec != std::errc{} || result.ptr != text.data() + text.size()) return fallback;
+  return std::clamp(value, low, high);
+}
+
+Actions read_actions(const Entries& e) {
+  Actions a;
+  a.menu_back = single_key(e, {"menu_back"}, 0);
+  a.map_open = single_key(e, {"map_open"}, 0);
+  a.map_tags = single_key(e, {"map_tags"}, 0);
+  a.wheel_item_1 = single_key(e, {"wheel_item_1"}, 0);
+  a.wheel_item_2 = single_key(e, {"wheel_item_2"}, 0);
+  a.grab_action = single_key(e, {"grab_action"}, 0);
+  a.reload_key = single_key(e, {"reload_key"}, 0);
+  a.wheel_zoom_hold = single_key(e, {"wheel_zoom_hold"}, 0);
+  a.map_open_delay_ms = bounded_option(e, "map_open_delay_ms", 500, 100, 5000);
+  a.lmb_grab_hold_ms = bounded_option(e, "lmb_grab_hold_ms", 0, 0, 2000);
+  const auto button = option_text(e, "reload_button");
+  if (ieq(button, "RB")) a.reload_button = RIGHT_SHOULDER;
+  else if (ieq(button, "LB")) a.reload_button = LEFT_SHOULDER;
+  else if (ieq(button, "A")) a.reload_button = A;
+  else if (ieq(button, "B")) a.reload_button = B;
+  else if (ieq(button, "Y")) a.reload_button = Y;
+  a.reload_raise = on_off(option_text(e, "reload_raise"));
+  a.zoom_by_hold = !ieq(option_text(e, "wheel_zoom_mode"), "taps");
+  a.wheel_zoom_taps = bounded_option(e, "wheel_zoom_taps", 1, 1, 15);
+  a.wheel_zoom_step_ms = bounded_option(e, "wheel_zoom_step_ms", 60, 10, 350);
+  a.wheel_zoom_max_hold_ms = bounded_option(e, "wheel_zoom_max_hold_ms", 350, 10, 350);
+  std::string_view ids = option_text(e, "wheel_zoom_weapons");
+  if (unbound(ids)) ids = {};
+  while (!ids.empty() && a.wheel_zoom_weapons.size() < 64) {
+    const auto comma = ids.find(',');
+    auto id = trim(ids.substr(0, comma));
+    if (id.size() > 2 && id.size() <= 10 && ieq(id.substr(0, 2), "0x")) {
+      id.remove_prefix(2);
+      u32 value = 0;
+      const auto result = std::from_chars(id.data(), id.data() + id.size(), value, 16);
+      if (result.ec == std::errc{} && result.ptr == id.data() + id.size()) a.wheel_zoom_weapons.push_back(value);
+    }
+    if (comma == std::string_view::npos) break;
+    ids.remove_prefix(comma + 1);
+  }
+
+  return a;
+}
+
 // The walk keys: `walk` in the file, else `LARP_WALK_KEY`, else none.
 std::vector<u8> walk_keys(const Entries& e, std::optional<std::string_view> walk_env) {
   std::string_view raw;
@@ -250,7 +300,11 @@ constexpr Control CONTROLS[] = {
     {"flight_fire", {}},
     {"flight_gear", {}},
 };
-constexpr std::string_view MORE_BINDING_KEYS[] = {"melee", "confirm", "cancel", "pause", "map"};
+constexpr std::string_view MORE_BINDING_KEYS[] = {
+    "melee", "confirm", "cancel", "pause", "map", "right_stick_up", "right_stick_down", "right_stick_left",
+    "right_stick_right", "menu_back", "map_open", "map_tags", "wheel_item_1", "wheel_item_2", "grab_action",
+    "reload_key", "wheel_zoom_hold",
+};
 
 // Whether `key` binds a key or mouse button (a control, an alias, or one of
 // the keys beside them).
@@ -396,15 +450,6 @@ Profile load(Entries& entries, std::optional<std::string_view> walk_env) {
     entries.insert_or_assign("profile", std::string(profile_name(profile)));
   }
   return profile;
-}
-
-std::string names_of(const std::vector<u8>& keys) {
-  std::string out;
-  for (const u8 vk : keys) {
-    if (!out.empty()) out += ", ";
-    out += vk_name(vk);
-  }
-  return out;
 }
 
 }  // namespace
@@ -646,10 +691,19 @@ Keys build(const Entries& e, std::optional<std::string_view> walk_env) {
   // `melee`: more keys for X beside jump's, none by default.
   for (const u8 vk : key_for(e, {"melee"}, 0))
     if (vk != 0) k.buttons.emplace_back(vk, X);
-  k.buttons.emplace_back(u8{'1'}, UP);
-  k.buttons.emplace_back(u8{'2'}, DOWN);
-  k.buttons.emplace_back(u8{'3'}, LEFT);
-  k.buttons.emplace_back(u8{'4'}, RIGHT);
+  k.actions = read_actions(e);
+  // The old number-row D-pad aliases would open another menu when the
+  // user tries to select a wheel item. Keep them on the older profiles.
+  if (!e.contains("wheel_item_1") && !e.contains("wheel_item_2")) {
+    k.buttons.emplace_back(u8{'1'}, UP);
+    k.buttons.emplace_back(u8{'2'}, DOWN);
+    k.buttons.emplace_back(u8{'3'}, LEFT);
+    k.buttons.emplace_back(u8{'4'}, RIGHT);
+  }
+  k.right_stick_up = key_for(e, {"right_stick_up"}, 'I', true);
+  k.right_stick_down = key_for(e, {"right_stick_down"}, 'K', true);
+  k.right_stick_left = key_for(e, {"right_stick_left"}, 'J', true);
+  k.right_stick_right = key_for(e, {"right_stick_right"}, 'L', true);
 
   k.focus = key_for(e, {"focus"}, 0x14);
   k.left_trigger = single_key(e, {"lt", "aim_key"}, 'Z');
@@ -707,6 +761,31 @@ Mode parse_mode(std::string_view text) {
   if (v == "mnk" || v == "kbm" || v == "kb" || v == "mouse" || v == "keyboard") return Mode::Mnk;
   if (v == "pad" || v == "controller" || v == "gamepad") return Mode::Pad;
   return Mode::Auto;
+}
+
+Entries neo_defaults() {
+  constexpr std::string_view text =
+#include "neo_controls.inc"
+      ;
+  return parse_ini(text);
+}
+
+Controls resolve_startup(std::optional<Entries> file, const Env& env) {
+  if (file) return resolve(std::move(*file), env);
+  Entries entries = neo_defaults();
+  // Environment options still override the built-in defaults. A user file
+  // keeps its usual precedence over those same options.
+  if (env.mouse_sens) entries.erase("sensitivity");
+  if (env.mouse_invert_y) entries.erase("invert_y");
+  if (env.wheel_invert) entries.erase("wheel_invert");
+  if (env.walk_key) entries.erase("walk");
+  if (env.keyboard_driving) entries.erase("keyboard_driving");
+  if (env.vehicle_auto_center) entries.erase("vehicle_auto_center");
+  if (env.lmb_melee) entries.erase("lmb_melee");
+  if (env.flight_mouse) entries.erase("flight_mouse");
+  Controls c = resolve(std::move(entries), env);
+  c.neo_default = true;
+  return c;
 }
 
 Controls resolve(Entries entries, const Env& env) {
@@ -771,23 +850,12 @@ Controls resolve(Entries entries, const Env& env) {
   c.flight_mouse = flag("flight_mouse", env.flight_mouse);
   c.drag_range = std::clamp(option("stick_drag_range", env.stick_drag_range, DEFAULT_DRAG_RANGE), 50.0f, 5000.0f);
   c.keys = build(entries, walk_env);
-
-  // What has no effect until vehicle.rs's seat and weapon reads are ported
-  // (the header's note).
-  const Keys& k = c.keys;
-  if (c.keyboard_driving) {
-    std::string what = "keyboard_driving (gas and brake on the move keys";
-    if (k.handbrake != 0) what += std::format(", handbrake {}", vk_name(k.handbrake));
-    if (!k.horn.empty()) what += std::format(", horn {}", names_of(k.horn));
-    if (!k.radio.empty()) what += std::format(", radio_wheel {}", names_of(k.radio));
-    if (!k.headlights.empty()) what += std::format(", headlights {}", names_of(k.headlights));
-    c.not_applied.push_back(what + ")");
-  }
-  if (k.flight.any()) c.not_applied.emplace_back("flight_* keys");
-  if (c.flight_mouse) c.not_applied.emplace_back("flight_mouse");
-  if (c.lmb_melee) c.not_applied.emplace_back("lmb_melee");
-  if (c.ads_sensitivity != 1.0f) c.not_applied.emplace_back("ads_sensitivity");
-  if (c.vehicle_auto_center != AutoCenterMode::On) c.not_applied.emplace_back("vehicle_auto_center");
+  if (const auto mode_name = entry("reload_mode"); mode_name && !ieq(*mode_name, "pad"))
+    c.warnings.emplace_back("reload_mode uses the pad button. Clip editing is unavailable.");
+  if (on_off(option_text(entries, "input_log")) || single_key(entries, {"memory_probe"}, 0) != 0)
+    c.warnings.emplace_back("input_log and memory_probe are disabled. No keys or player memory are recorded.");
+  if (const auto cycle = entry("camera_cycle"); cycle && !unbound(*cycle))
+    c.warnings.emplace_back("camera_cycle is unavailable. Hold D-pad Down to select the camera.");
   return c;
 }
 

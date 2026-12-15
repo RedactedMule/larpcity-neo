@@ -87,10 +87,46 @@ void bound(dr::State& st) {
   st.table_slots[0].resize(1);
   st.table_slots[0][0].table = 0x1000 + 32;
   st.table_slots[0][0].described = dr::Described{dr::Described::Kind::Transient, 1};
-  st.list_views.emplace(std::pair<u64, u64>{0x55, 0x10}, 7);
+  st.list_views.try_emplace(std::pair<u64, u64>{0x55, 0x10}, 7u);
 }
 
 }  // namespace
+
+TEST(draw_tables_compute_words_keep_cpu_sources_without_a_gpu_list) {
+  dr::State st;
+  bound(st);
+  st.compute = std::move(st.graphics);
+  st.table_slots[1] = std::move(st.table_slots[0]);
+  Fake f;
+  gpu::pipeline::Plan plan;
+  plan.tables.emplace_back();
+  plan.cpu_table_words = true;
+  std::vector<std::pair<u8, u32>> made;
+  const auto resolve = [&]() {
+    made.clear();
+    return dr::table_lists_by(f, st, nullptr, false, plan, true, made);
+  };
+  // A standing list with no valid GPU chunk is still a CPU source.
+  st.list_views.clear();
+  CK(resolve() == u64{0});
+  CK(made.size() == 1 && dr::direct_table_word(st, true, 0, 8, made) == 2);
+  CK(!dr::direct_table_word(st, true, 0, 24, made));
+  // Private padding must be visible without a stage upload.
+  plan.tables[0].halves = {5};
+  CK(resolve() == u64{0});
+  CK(f.put_words.empty());
+  CK(dr::direct_table_word(st, true, 0, 40, made) == 0x3ff);
+  CK(!dr::direct_table_word(st, true, 0, 48, made));
+  st.scratch.words[1] = 0x80000012;
+  CK(dr::direct_table_word(st, true, 0, 8, made) == 0x80000012);
+  // Dropping the binding must not leave a dummy or stale slot.
+  st.compute.clear();
+  CK(resolve() == u64{0});
+  CK(made.empty() && st.scratch.starts.empty());
+  CK(!dr::direct_table_word(st, true, 0, 8, made));
+  st.heaps = {0, 0};
+  CK(!resolve() && made.empty());
+}
 
 TEST(draw_tables_stage_lists) {
   dr::State st;
@@ -124,6 +160,58 @@ TEST(draw_tables_stage_lists) {
   f.said.clear();
   CK(!dr::table_lists_by(f, st, nullptr, false, plan, false, made));
   CK(f.said == " none" && made.size() == 1);
+}
+
+TEST(draw_tables_slot_only_byte_views) {
+  struct Slots : Fake {
+    bool stand(const dr::HostList*, const HH&, const H&, usize, bool, u64, u32, const dr::Described&,
+               const dr::Counts&, const dr::Reads&, dr::Built& built) {
+      built.words.assign(66, 42);
+      built.bytes = {0, 1, 64, 65};
+      built.entries = {0, 1, 64, 65};
+      built.at.assign(66, 0);
+      built.at[0] = 1;
+      built.at[1] = 2;
+      built.at[64] = 3;
+      built.at[65] = 4;
+      built.count = 66;
+      built.chunk = 0x10;
+      built.made = true;
+      return true;
+    }
+    std::optional<u32> view_entry(const dr::HostList*, const HH&, usize, u64 handle, dr::ViewKind) {
+      return static_cast<u32>((handle - 0x1020) / 32 + 100);
+    }
+  } f;
+  dr::State st;
+  bound(st);
+  gpu::pipeline::Plan plan;
+  auto& table = plan.tables.emplace_back();
+  table.named = {shader::ResourceType::Srv};
+  table.named_bits = {1};
+  table.halves = {64, 65};
+  std::vector<std::pair<u8, u32>> made;
+  const auto bind_table = [&] {
+    made.clear();
+    f.put_words.clear();
+    return dr::table_lists_by(f, st, nullptr, false, plan, false, made);
+  };
+  // A byte entry alone need not create a separate stage list.
+  CK(bind_table() == u64{7 * 32} && f.put_words.empty());
+  table.slot_bits = {0, 0};
+  CK(bind_table() == u64{7 * 32} && f.put_words.empty());
+  table.slot_bits = {2, 1};
+  std::vector<u32> expected(66, 42);
+  expected[64] = 164;
+  CK(bind_table() == u64{7 * 32} && f.put_words == expected);
+  // Unread slot 1 must remain unchanged even with every_slot set.
+  table.slot_bits.clear();
+  table.every_slot = true;
+  expected[0] = 100;
+  expected[65] = 165;
+  CK(bind_table() == u64{7 * 32} && f.put_words == expected);
+  table.every_slot = false;
+  CK(bind_table() == u64{7 * 32} && f.put_words.empty());
 }
 
 TEST(draw_tables_past_host) {

@@ -430,9 +430,8 @@ void Lower::mesh_prologue(const emit::Mesh& mesh_in) {
   if (!fits(mesh)) {
     mesh.max_vertices = std::min(mesh.max_vertices, threads);
     mesh.max_primitives = std::min(mesh.max_primitives, threads);
-    // shortcut: outputs past the cap even at the lane count are
-    // still emitted with the lower maxima (drivers take them);
-    // refuse them here if one hangs.
+    // Keep the generic stage intact when even this exceeds the limit.
+    // Only the host pipeline knows which outputs its pixel stage reads.
     s_.mesh = mesh;
   }
   const usize e = s_.entry;

@@ -66,6 +66,11 @@ bool fast_heap_tables() {
   return answer(Flag::FastHeapTables, on);
 }
 
+bool producer_times() {
+  static const bool on = read("LARP_PRODUCER_TIMES", "per-thread draw and submission counts", false);
+  return on;
+}
+
 bool opt_copy_batch() {
   static const bool on = read("LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing");
   return answer(Flag::OptCopyBatch, on);
@@ -89,6 +94,13 @@ bool opt_release_held() {
 bool opt_skip_untouched_lists() {
   static const bool on = read("LARP_OPT_SKIP_UNTOUCHED_LISTS", "skip submitting untouched title command lists");
   return answer(Flag::OptSkipUntouchedLists, on);
+}
+
+bool record_priority_ab(std::optional<std::string_view> value) noexcept {
+  auto v = value.value_or("");
+  while (!v.empty() && blank(v.front())) v.remove_prefix(1);
+  while (!v.empty() && blank(v.back())) v.remove_suffix(1);
+  return v.size() == 2 && (v[0] == 'a' || v[0] == 'A') && (v[1] == 'b' || v[1] == 'B');
 }
 
 bool opt_copy_feeder() {

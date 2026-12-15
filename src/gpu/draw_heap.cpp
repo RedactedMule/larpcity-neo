@@ -68,7 +68,7 @@ struct HeapReal {
     return f == nullptr || f(list, key);
   }
   void keep(usize buffer) const {
-    if (const auto f = list::list_hooks().host_list_keep) f(list, reinterpret_cast<ID3D12Resource*>(buffer));
+    if (const auto f = list::list_hooks_view().host_list_keep) f(list, reinterpret_cast<ID3D12Resource*>(buffer));
   }
   static bool fast() { return fast_heap_tables(); }
   static u64 frame() { return frame::current(); }

@@ -7,6 +7,7 @@
 // the Rust's lines.
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -18,6 +19,7 @@
 
 #include "check.h"
 #include "larp/gpu/draw_draw.h"
+#include "larp/gpu/planes.h"
 
 using namespace larp;
 namespace dr = larp::gpu::draw;
@@ -147,17 +149,36 @@ TEST(draw_hud_viewport_and_scissors_for_the_draw_alone) {
   CK(a.scissor_sets.size() == 2 && a.viewport_sets.size() == 2);
 }
 
-TEST(draw_frontend_projection_on_a_native_output) {
-  Fake a;
-  St st;
-  a.output = std::pair<u32, u32>{2560, 1440};
-  st.viewports = {dr::Viewport{0, 0, 2560, 1440, 0, 1}};
+namespace {
+
+struct WithLayout : Fake {
+  std::optional<dr::Viewport> hud_layout_viewport(const dr::Viewport& v, bool minimap) const {
+    if (!output) return std::nullopt;
+    const gpu::hud_layout::Viewport original{v.x, v.y, v.width, v.height, v.min_depth, v.max_depth};
+    const auto mapped = gpu::hud_layout::detail::viewport_on(original, minimap, *output, true, 0.75f);
+    if (!mapped) return std::nullopt;
+    return dr::Viewport{mapped->top_left_x, mapped->top_left_y, mapped->width, mapped->height,
+                        mapped->min_depth, mapped->max_depth};
+  }
+};
+
+void setup_frontend(Fake& a, St& st, u32 width) {
+  a.output = std::pair<u32, u32>{width, 1440};
+  st.viewports = {dr::Viewport{0, 0, static_cast<f32>(width), 1440, 0, 1}};
   a.pipe.stages = {Stage{std::make_shared<Shader>(Shader{"0602c2384acbb3b2"})},
                    Stage{std::make_shared<Shader>(Shader{"a78d088fa55aa495"})}};
   a.view_at = ds::View{ds::Constant{0x100, 480}};
   a.memory.assign(0x200, 0);
   constexpr std::array<f32, 16> p = {2.0f / 3840.0f, 0, 0, 0, 0, -2.0f / 2160.0f, 0, 0, 0, 0, -1, 0, -1, 1, 0, 1};
   std::memcpy(a.memory.data() + 0x140, p.data(), sizeof p);
+}
+
+}  // namespace
+
+TEST(draw_frontend_projection_on_a_native_output) {
+  Fake a;
+  St st;
+  setup_frontend(a, st, 2560);
   dr::draw_by(a, st, nullptr, 3, 1, 0, 0);
   REQUIRE(a.viewport_sets.size() == 2);
   CK((a.viewport_sets[0][0].width == 3840.0f && a.viewport_sets[0][0].height == 2160.0f));
@@ -166,4 +187,99 @@ TEST(draw_frontend_projection_on_a_native_output) {
   // Not one triangle: no change.
   dr::draw_by(a, st, nullptr, 6, 1, 0, 0);
   CK(a.viewport_sets.size() == 2);
+}
+
+TEST(draw_ultrawide_frontend_keeps_the_menu_centered_with_radar_layout) {
+  for (const u32 width : {5120u, 3440u}) {
+    WithLayout a;
+    St st;
+    setup_frontend(a, st, width);
+    a.hud = true;
+    st.hud_radar_group = 2;  // A previous radar draw must not scale the menu.
+    st.viewports[0].min_depth = 0.25f;
+    st.viewports[0].max_depth = 0.75f;
+    dr::draw_by(a, st, nullptr, 3, 1, 0, 0);
+    REQUIRE(a.draws.size() == 1 && a.viewport_sets.size() == 2 && a.scissor_sets.size() == 2);
+    REQUIRE(a.viewport_sets[0].size() == 1 && a.viewport_sets[1].size() == 1);
+    REQUIRE(a.scissor_sets[0].size() == 1 && a.scissor_sets[1].size() == 1);
+    const auto& v = a.viewport_sets[0][0];
+    const auto plane = gpu::planes::detail::drawn({width, 1440}, true, false, 0.0f, 150.0f, std::nullopt,
+                                                 true, 3840, 2160, 28u);
+    const f32 factor = plane.viewport.width / 3840.0f;
+    const f32 left = plane.viewport.top_left_x + v.x * factor;
+    CK(std::fabs(left - (width == 5120 ? 1280.0f : 440.0f)) < 0.01f);
+    CK(std::fabs(v.width * factor - 2560.0f) < 0.01f && v.y == 0.0f && v.height == 2160.0f);
+    CK(v.min_depth == 0.25f && v.max_depth == 0.75f && st.hud_radar_group == 2);
+    CK(a.viewport_sets[1][0].width == static_cast<f32>(width) && a.viewport_sets[1][0].height == 1440.0f);
+    if (width == 5120) {
+      CK(a.scissor_sets[0][0].left == 1010 && a.scissor_sets[0][0].right == 1110);
+      CK(a.scissor_sets[0][0].top == 200 && a.scissor_sets[0][0].bottom == 400);
+    }
+    CK(a.scissor_sets[1][0].left == 100 && a.scissor_sets[1][0].right == 300);
+  }
+}
+
+TEST(draw_ultrawide_frontend_full_native_clip_covers_the_replacement_viewport) {
+  for (const u32 width : {5120u, 3440u}) {
+    for (const bool active : {false, true}) {
+      WithLayout a;
+      St st;
+      setup_frontend(a, st, width);
+      a.hud = active;
+      st.scissors = {{0, 0, static_cast<i32>(width), 1440}};
+      const auto original = st.scissors;
+      dr::draw_by(a, st, nullptr, 3, 1, 0, 0);
+      REQUIRE(a.draws.size() == 1 && a.scissor_sets.size() == 2 && a.viewport_sets.size() == 2);
+      REQUIRE(a.scissor_sets[0].size() == 1 && a.viewport_sets[0].size() == 1);
+      const auto& r = a.scissor_sets[0][0];
+      const auto& v = a.viewport_sets[0][0];
+      CK(r.top == 0 && r.bottom == 2160);
+      CK(r.left == static_cast<i32>(std::floor(v.x)) && r.right == static_cast<i32>(std::ceil(v.x + v.width)));
+      CK(dr::rects_eq(a.scissor_sets[1], original) && dr::rects_eq(st.scissors, original));
+      CK(dr::viewports_eq(a.viewport_sets[1], st.viewports));
+    }
+  }
+}
+
+TEST(draw_frontend_native_clip_requires_one_full_rect_on_the_legacy_interface) {
+  const auto unchanged = [](u32 width, std::array<u64, 3> desc, std::vector<dr::Rect> clips) {
+    Fake a;
+    St st;
+    setup_frontend(a, st, width);
+    a.desc = desc;
+    st.scissors = std::move(clips);
+    dr::draw_by(a, st, nullptr, 3, 1, 0, 0);
+    CK(a.draws.size() == 1 && a.scissor_sets.empty());
+  };
+  unchanged(2560, {3840, 2160, 28}, {{0, 0, 2560, 1440}});
+  unchanged(5120, {5120, 1440, 28}, {{0, 0, 5120, 1440}});
+  unchanged(5120, {3840, 2160, 29}, {{0, 0, 5120, 1440}});
+  unchanged(5120, {3840, 2160, 28}, {{0, 1, 5120, 1440}});
+  unchanged(5120, {3840, 2160, 28}, {{0, 0, 5120, 1439}});
+  unchanged(5120, {3840, 2160, 28}, {{0, 0, 5120, 1440}, {2, 3, 4, 5}});
+}
+
+TEST(draw_frontend_layout_requires_a_matching_wide_legacy_target_and_projection) {
+  const auto unchanged = [](u32 width, bool active, std::array<u64, 3> desc) {
+    Fake a;
+    St st;
+    setup_frontend(a, st, width);
+    a.hud = active;
+    a.desc = desc;
+    dr::draw_by(a, st, nullptr, 3, 1, 0, 0);
+    REQUIRE(a.viewport_sets.size() == 2);
+    CK(a.viewport_sets[0][0].x == 0 && a.viewport_sets[0][0].width == 3840 && a.scissor_sets.empty());
+  };
+  unchanged(2560, true, {3840, 2160, 28});
+  unchanged(5120, false, {3840, 2160, 28});
+  unchanged(5120, true, {3840, 2160, 29});
+  unchanged(5120, true, {5120, 1440, 28});
+
+  Fake a;
+  St st;
+  setup_frontend(a, st, 5120);
+  a.hud = true;
+  a.memory[0x140] ^= 1;
+  dr::draw_by(a, st, nullptr, 3, 1, 0, 0);
+  CK(a.viewport_sets.empty() && a.scissor_sets.empty() && a.draws.size() == 1);
 }

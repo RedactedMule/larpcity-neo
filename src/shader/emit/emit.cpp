@@ -1,10 +1,13 @@
+#include "larp/shader/emit/dense.h"
 #include "larp/shader/emit/emit.h"
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cstdlib>
 #include <string>
 
+#include "larp/core/platform.h"
 #include "larp/shader/emit/container.h"
 #include "larp/shader/emit/sites.h"
 
@@ -94,34 +97,140 @@ std::optional<std::string> env(const char* name) {
 
 }  // namespace
 
+bool NoLiveQuads::takes(u64 hash) const noexcept { return all || std::ranges::binary_search(named, hash); }
+
+// Match the explicit settings in LarpCity v1.3.1-arc-rc.3. A malformed list
+// selects nothing unless it explicitly asks for all programs.
+NoLiveQuads parse_no_live_quads(std::string_view setting) {
+  NoLiveQuads result;
+  bool invalid = false;
+  while (!setting.empty()) {
+    const auto comma = setting.find(',');
+    std::string_view word = trimmed(setting.substr(0, comma));
+    setting.remove_prefix(comma == std::string_view::npos ? setting.size() : comma + 1);
+    if (word.empty()) continue;
+    if (word.size() <= 4) {
+      std::string lower(word);
+      for (char& c : lower)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+      if (lower == "all" || lower == "1" || lower == "on" || lower == "true" || lower == "yes")
+        return {true, {}};
+    }
+    if (word.starts_with("0x") || word.starts_with("0X")) word.remove_prefix(2);
+    u64 hash = 0;
+    const auto* end = word.data() + word.size();
+    const auto read = std::from_chars(word.data(), end, hash, 16);
+    if (word.size() == 16 && read.ec == std::errc{} && read.ptr == end)
+      result.named.push_back(hash);
+    else
+      invalid = true;
+  }
+  if (invalid) return {};
+  std::ranges::sort(result.named);
+  result.named.erase(std::unique(result.named.begin(), result.named.end()), result.named.end());
+  return result;
+}
+
+const NoLiveQuads& no_live_quads_for(HostVendor vendor, bool wine, const NoLiveQuads* configured) {
+  if (configured) return *configured;
+  // The native IGC compiler can fail while creating a discard pipeline.
+  // Never cache the vendor here. It can be unknown at first lookup.
+  static const NoLiveQuads early{true, {}};
+  static const NoLiveQuads live{};
+  return vendor == HostVendor::Intel && !wine ? early : live;
+}
+
+const NoLiveQuads& no_live_quads() {
+  static const auto setting = env("LARP_NO_LIVE_QUADS").transform(parse_no_live_quads);
+#ifdef _WIN32
+  const bool wine = thread::under_wine();
+#else
+  constexpr bool wine = true;
+#endif
+  return no_live_quads_for(host_vendor(), wine, setting ? &*setting : nullptr);
+}
+
 void set_host_max_wave(u32 lanes) noexcept { g_host_max_wave.store(lanes, std::memory_order_relaxed); }
+
+u32 host_max_wave() noexcept { return g_host_max_wave.load(std::memory_order_relaxed); }
+
+void hash_wave_profile(Blake3& hash, HostVendor vendor, u32 max_wave) noexcept {
+  // The existing wave32 flag is false for both unknown and 64 lanes. The
+  // full-wave retry also depends on the profile with an explicit layout.
+  if (nvidia_wave64(vendor, max_wave)) hash.str("NVIDIA_WAVE64");
+}
 
 bool host_uses_wave32() noexcept {
   // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
   if (detail::lane_pairs) return false;
-  return g_host_max_wave.load(std::memory_order_relaxed) == 32;
+  return host_max_wave() == 32;
 }
 
-// lower.rs HOST_NVIDIA (Neo patch upstream/0105).
+// Set by the adapter callback or by the selected offline profile.
 namespace {
-std::atomic<bool> g_host_nvidia{false};
+struct Adapter {
+  HostVendor vendor;
+  bool rdna2;
+};
+std::atomic<Adapter> g_host_adapter{Adapter{HostVendor::Other, false}};
 std::atomic<bool> g_host_native_f16{false};
 }
 
-void set_host_nvidia(bool nvidia) noexcept { g_host_nvidia.store(nvidia, std::memory_order_relaxed); }
+void set_host_vendor(HostVendor vendor, u32 device_id) noexcept {
+  g_host_adapter.store({vendor, rdna2_discrete(vendor, device_id)}, std::memory_order_relaxed);
+}
 
-bool host_nvidia() noexcept { return g_host_nvidia.load(std::memory_order_relaxed); }
+HostVendor host_vendor() noexcept { return g_host_adapter.load(std::memory_order_relaxed).vendor; }
+
+bool committed_guard_for(HostVendor vendor, bool wine, std::string_view setting) noexcept {
+  setting = trimmed(setting);
+  if (setting == "1") return true;
+  if (setting == "0") return false;
+  return vendor == HostVendor::Intel && !wine;
+}
+
+u8 intel_forms_for(HostVendor vendor) {
+  // The adapter callback can run after an earlier query of the options.
+  static const auto setting = env("LARP_COMMITTED_GUARD").value_or("");
+#ifdef _WIN32
+  const bool wine = thread::under_wine();
+#else
+  constexpr bool wine = true;  // No native Windows driver.
+#endif
+  return committed_guard_for(vendor, wine, setting) ? kIntelCommittedGuard : u8{0};
+}
+
+void hash_intel_forms(Blake3& hash, u8 forms) noexcept {
+  constexpr std::string_view tag = "INTEL_FORMS=";
+  if (forms) hash.update(tag.data(), tag.size()).pod(forms).pod(u8{0});
+}
+
+void set_host_nvidia(bool nvidia) noexcept { set_host_vendor(nvidia ? HostVendor::Nvidia : HostVendor::Other); }
+
+bool host_nvidia() noexcept { return host_vendor() == HostVendor::Nvidia; }
 
 u32 parse_shader_opt(std::optional<std::string_view> value) noexcept {
+  if (value == "csbias") return parse_shader_opt("cswords") | kOptSelectiveBias;
+  if (value == "cswords") return kOptAll | kOptDirectWords | kOptDense | kOptComputeWords;
   if (value == "direct") return kOptAll | kOptFuse | kOptSift | kOptDirectWords;
   if (value == "ping") return kOptAll | kOptFuse | kOptSift | kOptPing;
   if (value == "sift") return kOptAll | kOptFuse | kOptSift;
   if (value == "address") return kOptAll | kOptFuse | kOptSift | kOptAddress;
   if (value == "combined") return kOptAll | kOptFuse | kOptSift | kOptAddress | kOptZeroPair | kOptPing;
   if (value == "looptables") return parse_shader_opt("combined") | kOptLoopTables;
+  if (value == "saturate") return parse_shader_opt("joined") | kOptSaturate;
+  if (value == "joined") return parse_shader_opt("scaled") | kOptJoined;
+  if (value == "grouped") return kOptAll | kOptJoined;
+  if (value == "scaled") return parse_shader_opt("spans") | kOptScaled;
+  if (value == "spans") return parse_shader_opt("dense") | kOptReadSpans;
+  if (value == "livemesh") return parse_shader_opt("dense") | kOptLiveMesh;
+  if (value == "dense") return parse_shader_opt("packedbias") | kOptDense;
+  if (value == "biasbase") return parse_shader_opt("combined") | kOptDirectWords;
+  if (value == "packedbias") return parse_shader_opt("biasbase") | kOptPackedBias;
   if (value == "dynamic") return parse_shader_opt("combined") | kOptDynamicSmem;
   if (value == "defer") return parse_shader_opt("dynamic") | kOptDefer;
   if (value == "pages") return parse_shader_opt("combined") | kOptPages;
+  if (value == "norm") return parse_shader_opt("combined") | kOptNorm;
   if (value == "waves") return parse_shader_opt("combined") | kOptWaves;
   if (value == "zeropair") return kOptAll | kOptFuse | kOptSift | kOptZeroPair;
   if (value == "guards") return kOptAll | kOptFuse | kOptGuards;
@@ -153,6 +262,25 @@ bool loop_report() {
   return on;
 }
 
+bool join_edges_for(HostVendor vendor, bool wine, std::string_view setting) {
+  if (vendor != HostVendor::Amd) return false;
+  const auto t = trimmed(setting);
+  if (t == "1") return true;
+  if (t == "0") return false;
+  return !wine;
+}
+
+bool join_edges() {
+  if (!host_amd()) return false;
+  static const bool enabled =
+      join_edges_for(HostVendor::Amd, thread::under_wine(), env("LARP_JOIN_EDGES").value_or(""));
+  return enabled;
+}
+
+void hash_join_edges(Blake3& hash, bool enabled) {
+  if (enabled) hash.str("AMD_JOIN_EDGES");
+}
+
 u32 shader_opt() {
   static const u32 passes = [] {
     const auto v = env("LARP_SHADER_OPT");
@@ -165,13 +293,36 @@ void set_host_native_f16(bool supported) noexcept {
   g_host_native_f16.store(supported, std::memory_order_relaxed);
 }
 
+bool heap_first_lane_for(HostVendor vendor, std::string_view setting) noexcept {
+  // iceboerg00/larp-amd 9fc9808. A uniform index loaded per lane can
+  // still be in a vector register when the AMD driver creates the handle.
+  if (vendor != HostVendor::Amd) return false;
+  setting = trimmed(setting);
+  return setting.empty() || setting == "default" || setting == "1" || setting == "on";
+}
+
+bool rdna2_heap_fix_for(HostVendor vendor, bool rdna2, std::string_view setting) noexcept {
+  if (vendor != HostVendor::Amd) return false;
+  setting = trimmed(setting);
+  if (setting == "1" || setting == "on") return true;
+  if (setting == "0" || setting == "off" || setting == "none") return false;
+  return rdna2;
+}
+
 TranslationOptions translation_options() {
   static const bool convert = env("LARP_NATIVE_F16") == "convert";
   static const TranslationOptions requested = {
       env("LARP_FAST_MINMAX") == "1", env("LARP_MESH_COUNTS") == "1", convert || env("LARP_NATIVE_F16") == "1"};
   TranslationOptions result = requested;
-  static const bool sdk = env("LARP_DXIL_LAYOUT") == "sdk";
-  result.sdk_layout = sdk;
+  // A tool can query translation options before it selects the adapter.
+  static const auto layout = env("LARP_DXIL_LAYOUT").value_or("");
+  static const auto first_lane = env("LARP_HEAP_FIRST_LANE").value_or("");
+  static const auto per_lane = env("LARP_HEAP_NONUNIFORM").value_or("");
+  const auto adapter = g_host_adapter.load(std::memory_order_relaxed);
+  const auto vendor = adapter.vendor;
+  result.rdna2_heap_fix = rdna2_heap_fix_for(vendor, adapter.rdna2, per_lane);
+  result.sdk_layout = sdk_layout_for(vendor, layout, host_max_wave());
+  result.heap_first_lane = heap_first_lane_for(vendor, first_lane);
   result.convert_half = convert;
   result.supports_f16 = requested.native_f16 && g_host_native_f16.load(std::memory_order_relaxed);
   static const bool compact = env("LARP_COMPACT_HALF") == "1";

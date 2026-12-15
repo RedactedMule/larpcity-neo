@@ -13,6 +13,7 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include <algorithm>
 #include <array>
 #include <expected>
 #include <memory>
@@ -151,6 +152,27 @@ namespace detail {
 void reset_plane_pass();
 // String::from_utf8_lossy.
 [[nodiscard]] std::string utf8_lossy(std::string_view bytes);
+// Visit a depth plane's subresources in copy order without allocating a list.
+// An all-remaining count must be clamped before adding it to a nonzero start.
+template <class Visit>
+void for_each_twin_index(const std::array<u32, 6>& sub, u32 mips, u32 slices, Visit&& visit) {
+  const u64 count = u64{mips} * slices;
+  if (count == 0 || count > D3D12_REQ_SUBRESOURCES) return;
+  constexpr u32 kAll = ~u32{0};
+  if (sub[1] == 0) {
+    if (sub[0] == kAll) {
+      for (u32 i = 0; i < count; ++i) visit(i);
+    } else if (sub[0] < count) {
+      visit(sub[0]);
+    }
+    return;
+  }
+  if (sub[0] >= mips || sub[2] >= slices) return;
+  const u32 mip_end = sub[0] + std::min(sub[1], mips - sub[0]);
+  const u32 slice_end = sub[2] + std::min(sub[3], slices - sub[2]);
+  for (u32 slice = sub[2]; slice < slice_end; ++slice)
+    for (u32 mip = sub[0]; mip < mip_end; ++mip) visit(mip + slice * mips);
+}
 }  // namespace detail
 
 }  // namespace larp::gpu::host

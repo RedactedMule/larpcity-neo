@@ -81,6 +81,15 @@ std::optional<Place> place(u64 size) {
   return Place{placed->heap.take(), placed->at, std::move(placed->placed)};
 }
 
+void detail::release_heap_for_tests() noexcept {
+  // Release COM references outside the lock. Never reset the counters by hand.
+  std::optional<detail::Slabs<HeapRef>::Now> dropped;
+  {
+    const std::lock_guard lock(g_slabs_lock);
+    dropped.swap(g_slabs.now);
+  }
+}
+
 std::pair<u64, u64> counts() noexcept {
   return {g_counts.live.load(std::memory_order_relaxed), g_counts.kept.load(std::memory_order_relaxed)};
 }

@@ -6,7 +6,7 @@
 // the card's fence to reach the frame before's value, while the submit
 // thread runs the calls it is posted and waits for the flip event before
 // each present. The layer answers three of those: how long each call of the
-// title's takes (call), how long the wait for a frame event sleeps (slept),
+// title's takes (call), how much sleep the frame wait requests (slept),
 // and how long after the title's signal of a fence the fence has its value
 // (signalled, reached).
 //
@@ -39,8 +39,8 @@ enum class Call : u8 {
   Signal,     // a queue's Signal
   Wait,       // a queue's Wait
   Present,    // the present
-  EventPoll,  // a poll of a frame event (a wait of no time)
-  EventWait,  // a blocking wait for a frame event
+  EventPoll,  // frame event with a timeout shorter than one effective interval
+  EventWait,  // frame event allowing at least one interval, even if already late
 };
 inline constexpr usize kCalls = 6;
 
@@ -79,7 +79,8 @@ class Timed {
   bool on_;
 };
 
-// A wait for a frame event slept `us` microseconds.
+// Sleep requested by the frame wait, clamped to its timeout. EventPoll and
+// EventWait time the actual call from the clock snapshot through the return.
 void slept(u64 us);
 
 // The title signalled `fence` (its address) with `value`.

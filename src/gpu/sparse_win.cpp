@@ -11,11 +11,14 @@
 #include "env_win.h"
 #include "larp/core/log.h"
 #include "larp/core/switch.h"
+#include "larp/gpu/cardmem.h"
 #include "larp/gpu/heaps.h"
 #include "larp/gpu/host.h"
 #include "larp/gpu/host_device.h"
 #include "larp/gpu/host_memory.h"
 #include "larp/gpu/host_retire.h"
+#include "larp/gpu/neo.h"
+#include "larp/gpu/pager.h"
 #include "larp/gpu/pieces.h"
 
 #include <d3d12.h>
@@ -134,6 +137,7 @@ SparseCalls real_sparse_calls() {
       regions[i].UseBox = FALSE;
       ranges[i] = static_cast<D3D12_TILE_RANGE_FLAGS>(flags[i]);
     }
+    const auto guard = host::lock_if_graphics(queue);
     static_cast<ID3D12CommandQueue*>(queue)->UpdateTileMappings(
         static_cast<ID3D12Resource*>(resource), static_cast<UINT>(n), coords.data(), regions.data(),
         static_cast<ID3D12Heap*>(heap), static_cast<UINT>(n), ranges.data(), offsets.data(), counts.data(),
@@ -150,6 +154,14 @@ void install() {
     return Sparse::make(size, pieces::kChunk, D3D12_RESOURCE_STATE_COMMON, Class::Geometry);
   };
   p.sparse_whole = [] { whole(Class::Geometry); };
+  p.reserve_geometry = [](u64 bytes) {
+    static neo::Switch enabled{0};
+    if (!neo::opt_in(enabled, "LARP_NEO_GEOMETRY_WHOLE", "try whole streamed geometry buffers") ||
+        !geometry_can_tile())
+      return false;
+    const auto memory = pager::pager_hooks().host_adapter_memory;
+    return memory && cardmem::reserve_geometry(memory(), bytes);
+  };
   p.sparse_span = [](const pieces::HostRef& sparse, u64 offset, u64 len) -> pieces::HostRef {
     std::optional<Span> span = std::static_pointer_cast<Sparse>(sparse)->span(offset, len);
     if (!span) return nullptr;

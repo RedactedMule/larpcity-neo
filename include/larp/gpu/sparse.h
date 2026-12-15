@@ -128,6 +128,8 @@ struct SparseCalls {
 
 [[nodiscard]] const SparseCalls& sparse_calls() noexcept;
 void set_sparse_calls(const SparseCalls& calls) noexcept;
+// The optional whole-buffer placement applies only if geometry can use tiles.
+[[nodiscard]] bool geometry_can_tile();
 
 class Span;
 

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <new>
 #include <system_error>
 #include <thread>
 
@@ -174,15 +175,19 @@ std::expected<ID3D12GraphicsCommandList*, std::string> real_create_list(ID3D12Co
   return list;
 }
 
-std::expected<void, std::string> real_run_own(ID3D12GraphicsCommandList* list, void* fence, u64 value) {
+RunResult real_run_own(ID3D12GraphicsCommandList* list, void* fence, u64 value) {
   host::Host* h = host::host();
-  if (h == nullptr) return std::unexpected(std::string(kNoHostDevice));
+  if (h == nullptr) return {Submission::NotSubmitted, std::string(kNoHostDevice)};
   auto* queue = static_cast<ID3D12CommandQueue*>(h->queues[queues::kGraphics]);
   ID3D12CommandList* lists[] = {list};
-  queue->ExecuteCommandLists(1, lists);
-  const HRESULT hr = queue->Signal(static_cast<ID3D12Fence*>(fence), value);
-  if (FAILED(hr)) return std::unexpected(hr_text(hr));
-  return {};
+  HRESULT hr;
+  {
+    const std::lock_guard guard(host::graphics_queue_lock());
+    queue->ExecuteCommandLists(1, lists);
+    hr = queue->Signal(static_cast<ID3D12Fence*>(fence), value);
+  }
+  if (FAILED(hr)) return {Submission::Uncertain, {}, static_cast<i32>(hr)};
+  return {Submission::Tracked, {}};
 }
 
 std::expected<ID3D12Resource*, std::string> real_back_buffer(void* swap_chain) {
@@ -201,17 +206,30 @@ void real_planes_record(ID3D12GraphicsCommandList* list, ID3D12Resource* back, s
   (void)planes::record(h->device, list, back, size, static_cast<u32>(format), plane, static_cast<u32>(viewed), blend);
 }
 
+std::shared_ptr<void> keep_textures(std::vector<ID3D12Resource*> read) {
+  if (read.empty()) return nullptr;
+  struct References {
+    std::vector<ID3D12Resource*> textures;
+    ~References() {
+      for (auto* texture : textures) texture->Release();
+    }
+  };
+  try {
+    auto owned = std::make_shared<References>();
+    owned->textures.swap(read);
+    return owned;
+  } catch (const std::bad_alloc&) {
+    for (auto* texture : read) texture->Release();
+    throw;
+  }
+}
+
 std::shared_ptr<void> real_overlay_record(ID3D12GraphicsCommandList* list, ID3D12Resource* back, i32 format,
                                           u32 width, u32 height) {
   host::Host* h = host::host();
   if (h == nullptr) return nullptr;
   std::vector<ID3D12Resource*> read = overlay::record(h->device, list, back, static_cast<u32>(format), width, height);
-  if (read.empty()) return nullptr;
-  return std::shared_ptr<void>(new std::vector<ID3D12Resource*>(std::move(read)), [](void* p) {
-    auto* v = static_cast<std::vector<ID3D12Resource*>*>(p);
-    for (ID3D12Resource* r : *v) r->Release();
-    delete v;
-  });
+  return keep_textures(std::move(read));
 }
 
 void add_presenting_calls(DlssfgCalls& c) {
@@ -239,6 +257,31 @@ void add_presenting_calls(DlssfgCalls& c) {
     return {};
   };
   c.run_own = real_run_own;
+  c.hold_sources = [](ID3D12Resource* shown, std::span<const PlaneOver> planes) {
+    if (shown && planes.empty()) {
+      shown->AddRef();
+      return std::shared_ptr<void>(shown, [](ID3D12Resource* t) { t->Release(); });
+    }
+    std::vector<ID3D12Resource*> read;
+    read.reserve(planes.size() + 1);
+    if (shown) read.push_back(shown);
+    for (const auto& plane : planes)
+      if (plane.first) read.push_back(plane.first);
+    for (auto* texture : read) texture->AddRef();
+    return keep_textures(std::move(read));
+  };
+  c.signal_only = [](void* fence, u64 value) {
+    const auto* h = host::host_if_initialized();
+    if (!h || !fence) return false;
+    auto* queue = static_cast<ID3D12CommandQueue*>(h->queues[queues::kGraphics]);
+    if (!queue) return false;
+    const std::lock_guard guard(host::graphics_queue_lock());
+    return SUCCEEDED(queue->Signal(static_cast<ID3D12Fence*>(fence), value));
+  };
+  c.device_removed = [] {
+    const auto* h = host::host_if_initialized();
+    return h && h->device && FAILED(h->device->GetDeviceRemovedReason());
+  };
   c.back_buffer = real_back_buffer;
   c.barrier = [](ID3D12GraphicsCommandList* list, ID3D12Resource* resource, i32 before, i32 after) {
     const D3D12_RESOURCE_BARRIER b =
@@ -255,7 +298,11 @@ void add_presenting_calls(DlssfgCalls& c) {
   c.overlay_record = real_overlay_record;
   c.present = [](void* swap_chain, u32 flags) -> i32 {
     host::graphics_present(true);
-    const HRESULT result = static_cast<IDXGISwapChain3*>(swap_chain)->Present(0, flags);
+    HRESULT result;
+    {
+      const std::lock_guard guard(host::graphics_queue_lock());
+      result = static_cast<IDXGISwapChain3*>(swap_chain)->Present(0, flags);
+    }
     host::graphics_present(false);
     return static_cast<i32>(result);
   };

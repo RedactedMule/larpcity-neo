@@ -77,6 +77,24 @@ TEST(arena_make_span_copy) {
   CHECK(v == "hello");
 }
 
+TEST(arena_checked_size_arithmetic) {
+  usize out = 0;
+  CHECK(arena_detail::checked_mul<usize>(sizeof(u64), 3, out));
+  CHECK(out == sizeof(u64) * 3);
+  CHECK(!arena_detail::checked_mul<usize>(sizeof(u64), std::numeric_limits<usize>::max(), out));
+  CHECK(arena_detail::checked_add<usize>(10, 20, out));
+  CHECK(out == 30);
+  CHECK(!arena_detail::checked_add<usize>(std::numeric_limits<usize>::max(), 1, out));
+  CHECK(arena_detail::checked_align_up<usize>(33, 16, out));
+  CHECK(out == 48);
+  CHECK(!arena_detail::checked_align_up<usize>(0, 0, out));
+  CHECK(!arena_detail::checked_align_up<usize>(12, 3, out));
+  CHECK(out == 48);
+  CHECK(arena_detail::checked_mul<usize>(std::numeric_limits<usize>::max(), 0, out));
+  CHECK(out == 0);
+  CHECK(!arena_detail::checked_align_up<usize>(std::numeric_limits<usize>::max(), 16, out));
+}
+
 TEST(arena_no_alloc_scope_counts) {
   const u64 before = allocs_under_guard();
   CHECK(!in_no_alloc_scope());

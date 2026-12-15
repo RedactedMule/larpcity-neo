@@ -865,6 +865,18 @@ std::vector<V> Lower::format_load(V h, V off, u8 format, u32 channels) {
 // `buffer_tests`), which take `exact_norm`. The host's conversion of a
 // larger integer is not relied on: WARP rounds those above 2^31 otherwise.
 V Lower::norm_quotient(V a, u32 w) {
+  if ((emit::shader_opt() & kOptNorm) && w >= 1 && w <= 16) {
+    // x is exact, as is scaling by 2^-w. The residual x/(2^w-1) is
+    // small enough that rounding it separately gives the same final
+    // float as fusing the multiply-add for every code at these widths.
+    const auto [scale, correction] = norm_factors(w);
+    auto& m = s_.m;
+    const auto constant = [&](f32 f) { return m.f32_const(std::bit_cast<u32>(f)); };
+    const V code = m.cast(cur_, Cast::UiToFp, a, s_.t.f32);
+    const V x = m.bin(cur_, Bin::Mul, code, constant(scale));
+    const V residual = m.bin(cur_, Bin::Mul, x, constant(correction));
+    return as_int(m.bin(cur_, Bin::Add, x, residual));
+  }
   if (w == 11 || w == 12) {
     return exact_norm(a, w);
   }

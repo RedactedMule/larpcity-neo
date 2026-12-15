@@ -8,7 +8,9 @@
 #include <bit>
 #include <string>
 
+#include "larp/shader/dxbc.h"
 #include "larp/shader/emit/emit.h"
+#include "larp/shader/emit/rect.h"
 #include "larp/shader/emit/mesh_link.h"
 #include "larp/shader/emit/sites.h"
 
@@ -80,7 +82,29 @@ bool specialize(LinkRequest& request, bitcode::Module& m, std::vector<container:
 }
 }  // namespace
 
-std::optional<MeshPair> link_mesh(std::span<const u8> mesh, std::span<const u8> pixel, bool pack_columns) {
+std::optional<u64> declared_mesh_bytes(std::span<const u8> dxil) {
+  const auto c = Container::parse(dxil);
+  if (!c) return std::nullopt;
+  const auto* psv = c->part(fourcc::kPsv0);
+  const auto* osg = c->part(fourcc::kOsg1);
+  const auto* psg = c->part(fourcc::kPsg1);
+  if (!psv || !osg || !psg) return std::nullopt;
+  // The emitter writes a PSV version 2 header followed by binding data.
+  const auto size = ::larp::shader::detail::u32_at(psv->data, 0);
+  if (!size || *size != 48 || psv->data.size() < 4 + *size) return std::nullopt;
+  const auto info = psv->data.subspan(4, *size);
+  if (info[24] != static_cast<u8>(ShaderKind::Mesh)) return std::nullopt;
+  const auto vertices = ::larp::shader::detail::u16_at(info, 12);
+  const auto primitives = ::larp::shader::detail::u16_at(info, 14);
+  if (!vertices || !primitives || *vertices > 256 || *primitives > 256) return std::nullopt;
+  const auto outputs = signature(osg->data);
+  const auto prims = signature(psg->data);
+  if (!outputs || !prims || outputs->size() != info[29] || prims->size() != info[30]) return std::nullopt;
+  return container::mesh_output_bytes(*outputs, *prims, *vertices, *primitives);
+}
+
+std::optional<MeshPair> link_mesh(std::span<const u8> mesh, std::span<const u8> pixel, bool pack_columns,
+                                  bool quad_masked) {
   if (link_request || !translation_options().sdk_layout) return std::nullopt;
   LinkRequest request;
   request.pack_columns = pack_columns;
@@ -88,12 +112,16 @@ std::optional<MeshPair> link_mesh(std::span<const u8> mesh, std::span<const u8> 
     ~Reset() { link_request = nullptr; }
   } reset;
   link_request = &request;
-  auto ps = translate(pixel);
-  if (!ps || !request.applied || (request.omitted.empty() && request.narrowed.empty())) return std::nullopt;
+  auto ps = quad_masked ? translate_quad_masked(pixel) : translate(pixel);
+  // A different discard strategy is not an interface-only specialization.
+  const bool fell_back = live_quads_fell_back().has_value();
+  if (!ps || ps->dxil.empty() || fell_back || !request.applied ||
+      (request.omitted.empty() && request.narrowed.empty()))
+    return std::nullopt;
   request.pixel = false;
   request.applied = false;
   auto ms = translate(mesh);
-  if (!ms || !request.applied) return std::nullopt;
+  if (!ms || ms->dxil.empty() || !request.applied) return std::nullopt;
   return MeshPair{std::move(*ms), std::move(*ps), request.omitted.size()};
 }
 }  // namespace larp::shader::emit
@@ -409,6 +437,16 @@ V Shader::annotate(usize block, V h, u32 props0, u32 props1) {
 }
 
 V Shader::heap_handle(usize block, V index, bool sampler, bool nonuniform, std::pair<u32, u32> props) {
+  // iceboerg00/larp-amd #13. The selected compute program can choose
+  // different descriptors in distinct lanes after control flow rejoins.
+  if (divergent_heap_indices && index.kind != V::Const) nonuniform = true;
+  // Adapted from dana's AMD shader port e63f5f133 and iceboerg00/larp-amd 5d7f95f.
+  // Work around AMD compiler faults with uniform indices held in vector
+  // registers. Read the first active lane before either heap clamp.
+  if (heap_first_lane && pixel && !nonuniform && index.kind != V::Const && !emit::detail::lane_pairs) {
+    flags |= flags::kWaveOps;
+    index = op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, t.i32, 118, {index});
+  }
   // a view index past the host heap (set_view_heap_limit) reads its null slot instead
   const u32 limit = g_view_limit.load(std::memory_order_relaxed);
   // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -486,12 +524,10 @@ void Shader::kill_by_quad_mask(usize block, usize position, V mask) {
 }
 
 std::vector<u8> Shader::finish() {
-  if (link_request != nullptr) {
-    if (link_request->pixel ? !pixel : !mesh.has_value()) return {};
-    if (!specialize(*link_request, m, pixel ? inputs : outputs)) return {};
-    if (mesh && container::mesh_output_bytes(outputs, prims, mesh->max_vertices, mesh->max_primitives) >
-                    container::kMeshOutputLimit) return {};
-  }
+  // Pixel reads must still be checked before dead code elimination.
+  const bool link_mesh_outputs = link_request && !link_request->pixel;
+  if (link_request && link_request->pixel && (!pixel || !specialize(*link_request, m, inputs))) return {};
+  if (link_mesh_outputs && !mesh) return {};
   const bool sdk = translation_options().sdk_layout;
   if (sdk && pixel) {
     // A packed row must have a single interpolation mode. Unread
@@ -511,9 +547,20 @@ std::vector<u8> Shader::finish() {
   // The clean-up, before anything is declared about the code: a feature whose
   // last use it removed must not be declared (the validator compares the
   // flags with what the code uses).
-  const u32 passes = shader_opt() & (kOptModule | kOptFuse | kOptGuards | kOptZeroPair | kOptLoopTables | kOptDynamicSmem | kOptDefer);
+  u32 passes = shader_opt() & (kOptModule | kOptFuse | kOptGuards | kOptZeroPair | kOptLoopTables | kOptDynamicSmem | kOptDefer | kOptReadSpans | kOptScaled);
+  if (host_nvidia()) passes |= shader_opt() & kOptSaturate;
+  if (mesh && threads && product(*threads) == 128 && mesh->max_vertices == 128 &&
+      mesh->max_primitives == 128 && prims.empty()) passes |= shader_opt() & kOptLiveMesh;
+  if (passes != 0) m.optimise(passes);
+  if (link_mesh_outputs) {
+    // Keep the original uses through arithmetic optimization. Removing a
+    // store earlier can change signed-zero decisions for surviving outputs.
+    if (!specialize(*link_request, m, outputs)) return {};
+    if (container::mesh_output_bytes(outputs, prims, mesh->max_vertices, mesh->max_primitives) >
+        container::kMeshOutputLimit) return {};
+    if (passes & kOptDead) m.optimise(kOptDead);
+  }
   if (passes != 0) {
-    m.optimise(passes);
     const auto used = m.usage();
     const std::pair<u64, bool> table[] = {
         {flags::kWaveOps, used.wave_ops},
@@ -723,6 +770,11 @@ std::vector<u8> Shader::finish() {
   if (pixel && std::any_of(outputs.begin(), outputs.end(), [](const SigElement& o) { return o.kind == 20; })) {
     flags |= flags::kStencilRef;
   }
+  // A ray query can bind just an acceleration structure (kind 16).
+  // Match AMD ray shaders' raw-buffer bit to their static bindings in
+  // both layouts. Preserve it for real raw or structured views.
+  if (sdk || ((flags & flags::kRaytracingTier11) != 0 && host_amd()))
+    flags = flags::sdk_resource_flags(flags, bindings);
   // Entry properties: shader flags (tag 0), geometry state (1), thread-group
   // size (4), wave size (11).
   std::vector<Md> props;
@@ -805,6 +857,9 @@ std::vector<u8> Shader::finish() {
   m.named_md("dx.shaderModel", {sm});
   m.named_md("dx.entryPoints", {entry_md});
 
+  // (LARP_JOIN_EDGES: one exit block for a loop whose exits all lead to one
+  // join, as DXC writes them; before the latches are made one)
+  if (join_edges()) m.skip_empty_edges();
   // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes the
   // module as the lowering made it, once every loop has one latch.
   m.single_latches();

@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "larp/core/base.h"
+#include "larp/core/pipeline_note.h"
 #include "larp/core/platform.h"
 
 struct _CONTEXT;
@@ -138,6 +139,34 @@ struct ReporterFile {
 
 namespace detail {
 
+// A stopped DbgHelp writer can leave a valid MDMP header followed by zeros.
+// Check the directory of this process's own small dump before publishing it.
+// Read just the header and directory entries, without mapping process memory.
+template <class Read>
+[[nodiscard]] bool has_dump_streams(u64 bytes, Read&& read) noexcept {
+  u32 header[8]{};
+  if (bytes < sizeof(header) || !read(0, std::span<u32>(header)) || header[0] != 0x504d444d) return false;
+  const u32 count = header[2];
+  const u64 directory = header[3];
+  constexpr u64 entry_bytes = 3 * sizeof(u32);
+  // Our dump includes no application-defined streams.
+  if (count == 0 || count > 256 || directory < sizeof(header) || directory > bytes ||
+      count > (bytes - directory) / entry_bytes)
+    return false;
+  bool threads = false, modules = false;
+  for (u32 i = 0; i < count; ++i) {
+    u32 entry[3]{};
+    if (!read(directory + i * entry_bytes, std::span<u32>(entry))) return false;
+    const u32 type = entry[0], size = entry[1];
+    const u64 offset = entry[2];
+    if (type == 0 || size == 0) continue;  // Unused directory slot.
+    if (offset < sizeof(header) || offset > bytes || size > bytes - offset) return false;
+    if (type == 3 || type == 8) threads = true;  // ThreadList or ThreadExList.
+    if (type == 4) modules = true;                // ModuleList.
+  }
+  return threads && modules;
+}
+
 // One report. `what` names an exception report (`info` is the system's);
 // otherwise `text` is a failure that is no exception and `context` where it
 // was noticed.
@@ -147,6 +176,7 @@ struct Job {
   const _EXCEPTION_POINTERS* info = nullptr;
   const _CONTEXT* context = nullptr;
   u32 thread = 0;
+  PipelineNote pipeline{};
   uptr stack_low = 0, stack_high = 0;
   uptr tls_block = 0;  // the failing thread's block of the title's thread-local data, 0 for none
   bool fatal = false;  // the run ends: crash file, the crash log

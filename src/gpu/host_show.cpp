@@ -37,8 +37,8 @@ constexpr usize kWhySync = 2;
 void settle_now() {
   if (calls().settle_now) calls().settle_now(kWhySync);
 }
-void before_resize() {
-  if (calls().dlssfg_before_resize) calls().dlssfg_before_resize();
+bool before_resize() {
+  return !calls().dlssfg_before_resize || calls().dlssfg_before_resize();
 }
 void resizing() {
   if (calls().slfg_resizing) calls().slfg_resizing();
@@ -180,7 +180,7 @@ std::optional<bool> present(Host& host, const resource::HostTexture& shown,
                                  static_cast<const void*>(p->hwnd), frame));
     // As before a resize: nothing of ours still holds a back buffer.
     settle_now();
-    before_resize();
+    if (!before_resize()) return std::nullopt;
     resizing();
     g_shown_in.store(0, std::memory_order_release);
     delete p;
@@ -198,7 +198,7 @@ std::optional<bool> present(Host& host, const resource::HostTexture& shown,
   if (p.width != width || p.height != height || p.format != format) {
     // Presents sent ahead hold back buffers until they have run.
     settle_now();
-    before_resize();
+    if (!before_resize()) return std::nullopt;
     resizing();
     const u32 count = buffers();
     const u32 flags = swap_chain_flags();

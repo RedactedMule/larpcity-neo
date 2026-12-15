@@ -202,8 +202,12 @@ u64 target_create(u64 object, u64 format, u64 width, u64 height, u64 cpu) {
                                                                                   cpu & 0xFF, 0);
   if (get<u64>(object + 0x10) != 0) return 0;
   if (t.thread_id() == ~u64{0}) return 0;
-  const uptr texture = get<uptr>(get<uptr>(object) + 8);
-  put<u64>(object + 0x10, buffer_of(get<uptr>(texture + 0x20), Case::WaterTarget));
+  const layer::Address a = water_target_buffer(get<uptr>(object), layer::copyback_texture_buffer);
+  if (!a.ok)
+    stop("no readback buffer for a texture the CPU reads by address (WaterTarget)",
+         std::format("{} ({}x{}, format {:#x}, cpu {})", a.why, static_cast<u32>(width), static_cast<u32>(height),
+                     static_cast<u32>(format), cpu & 0xFF));
+  put<u64>(object + 0x10, a.at);
   return 0;
 }
 
@@ -280,6 +284,17 @@ u64 free_copy_dest(u64 item) {
 std::atomic<bool> g_item_said{false};
 
 }  // namespace
+
+layer::Address water_target_buffer(uptr target, layer::Address (*lookup)(uptr, layer::Case)) {
+  // A missing link is different from a non-null object refused by the layer.
+  // Neither has a CPU address we can substitute for the readback buffer.
+  if (target == 0) return {false, 0, "water target creation returned no target"};
+  const uptr texture = get<uptr>(target + 8);
+  if (texture == 0) return {false, 0, "the water target has no texture"};
+  const uptr resource = get<uptr>(texture + 0x20);
+  if (resource == 0) return {false, 0, "the water target texture has no resource object"};
+  return lookup(resource, Case::WaterTarget);
+}
 
 bool card_written(uptr resource) { return layer::copyback_card_written(resource); }
 

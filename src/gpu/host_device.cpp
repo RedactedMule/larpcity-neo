@@ -21,6 +21,37 @@ void say(Level level, std::string_view text) {
   }
 }
 
+// Times are between samples, including any intervening work and logging.
+// Adapter numbers start at one. Zero is the factory or default device.
+class DeviceTrace {
+ public:
+  explicit DeviceTrace(const DeviceCalls& calls) : calls_(calls) {}
+
+  void mark(std::string_view phase, u32 adapter = 0) {
+    if (calls_.device_memory == nullptr) return;
+    const DeviceMemory m = calls_.device_memory();
+    const u64 elapsed = previous_ && *previous_ <= m.time_us ? m.time_us - *previous_ : 0;
+    previous_ = m.time_us;
+    std::optional<u64> headroom;
+    if (m.commit_limit && m.commit_total)
+      headroom = *m.commit_limit > *m.commit_total ? *m.commit_limit - *m.commit_total : 0;
+    // -1 marks a missing counter. Zero is measured (possibly less than one MiB).
+    const auto mib = [](std::optional<u64> bytes) -> i64 { return bytes ? static_cast<i64>(*bytes >> 20) : -1; };
+    char buffer[512];
+    const auto line = std::format_to_n(
+        buffer, sizeof buffer,
+        "device memory: phase={} adapter={} interval_us={} working_set_mib={} private_mib={} private_ws_mib={} "
+        "shared_commit_mib={} available_mib={} system_commit_mib={} system_limit_mib={} headroom_mib={}",
+        phase, adapter, elapsed, mib(m.working_set), mib(m.private_bytes), mib(m.private_working_set),
+        mib(m.shared_commit), mib(m.available), mib(m.commit_total), mib(m.commit_limit), mib(headroom));
+    say(Level::Info, std::string_view(buffer, line.out));
+  }
+
+ private:
+  const DeviceCalls& calls_;
+  std::optional<u64> previous_;
+};
+
 void release(void* object) {
   if (object != nullptr && device_calls().release != nullptr) device_calls().release(object);
 }
@@ -82,6 +113,7 @@ void set_device_calls(const DeviceCalls& calls) noexcept {
   take(merged.set_device_adapter, calls.set_device_adapter);
   take(merged.removed_reason, calls.removed_reason);
   take(merged.log, calls.log);
+  merged.device_memory = calls.device_memory;  // no live measurements in stand-ins
   g_calls.store(new DeviceCalls(merged), std::memory_order_release);
 }
 
@@ -227,12 +259,17 @@ std::expected<void, WinError> enhanced_barriers(ID3D12Device* device) {
 std::expected<ID3D12Device*, WinError> create_host_device() {
   const DeviceCalls& c = device_calls();
   std::optional<WinError> last_err;
-  if (void* factory = c.factory6(); factory != nullptr) {
+  DeviceTrace trace(c);
+  trace.mark("begin");
+  void* factory = c.factory6();
+  trace.mark("factory");
+  if (factory != nullptr) {
     u32 idx = 0;
     while (void* adapter = c.enum_adapter(factory, idx, kHighPerformance)) {
       idx += 1;
       std::optional<AdapterInfo> desc;
       if (AdapterInfo d; c.adapter_desc(adapter, &d)) desc = d;
+      trace.mark("enumerate", idx);
       if (desc && (desc->flags & kAdapterSoftware) != 0) {
         release(adapter);
         continue;
@@ -248,12 +285,15 @@ std::expected<ID3D12Device*, WinError> create_host_device() {
           hr < 0 ? std::expected<ID3D12Device*, WinError>(std::unexpected(error_from_thread(hr)))
           : candidate == nullptr ? std::expected<ID3D12Device*, WinError>(std::unexpected(error_empty()))
                                  : std::expected<ID3D12Device*, WinError>(candidate);
+      // Sample after taking any thread error belonging to CreateDevice.
+      trace.mark("create", idx);
       if (!created && candidate != nullptr) {
         release(candidate);
         candidate = nullptr;
       }
       if (created) {
         std::expected<void, WinError> barriers = enhanced_barriers(*created);
+        trace.mark("barriers", idx);
         if (barriers) {
           c.set_device_adapter(desc ? desc->luid : c.adapter_luid(*created));
           say(Level::Info, "host device: selected high-performance adapter" + fields);
@@ -272,14 +312,19 @@ std::expected<ID3D12Device*, WinError> create_host_device() {
     }
     release(factory);
   }
+  trace.mark("default_begin");
   ID3D12Device* device = nullptr;
   if (const i32 hr = c.create_device(nullptr, kFeatureLevel12, &device); hr < 0) {
     WinError e = error_from_thread(hr);
+    trace.mark("default_create");
     release(device);
     return std::unexpected(last_err ? *last_err : std::move(e));
   }
+  trace.mark("default_create");
   if (device == nullptr) return std::unexpected(last_err ? *last_err : error_empty());
-  if (std::expected<void, WinError> barriers = enhanced_barriers(device); !barriers) {
+  std::expected<void, WinError> barriers = enhanced_barriers(device);
+  trace.mark("default_barriers");
+  if (!barriers) {
     release(device);
     return std::unexpected(last_err ? std::move(*last_err) : std::move(barriers.error()));
   }

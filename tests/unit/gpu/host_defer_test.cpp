@@ -156,12 +156,17 @@ TEST(gpu_host_defer_hold_copy_once_until_clear) {
   const auto c = copy_at(owner, 0x4000);
   const auto d = copy_at(owner, 0x4200);  // the same place in held_lately as c
   ls::HostList l;
+  CK(!l.holds_copy_lately(nullptr) && !l.holds_copy_lately(c.get()));
   CK(l.hold_copy(c));
+  CK(l.holds_copy_lately(c.get()));
   CK(!l.hold_copy(c));  // at its place in held_lately
   CK(l.hold_copy(d));
+  CK(!l.holds_copy_lately(c.get()) && l.holds_copy_lately(d.get()));
   CK(!l.hold_copy(c));  // its place taken by d: from the map
+  CK(l.holds_copy_lately(c.get()) && !l.holds_copy_lately(d.get()));
   CK(owner.use_count() == 3 + 2);
   l.release();
+  CK(!l.holds_copy_lately(c.get()) && !l.holds_copy_lately(d.get()));
   CK(owner.use_count() == 3);
   CK(l.hold_copy(c));
   l.release();
@@ -187,6 +192,32 @@ TEST(gpu_host_defer_clear_steps_before_uploads) {
     // In the Rust's field order: the steps (in theirs), the uploads, what is held, the read backs.
     CK(g_said == " drop1 drop4 free2 drop2 free3");
   }
+  restore();
+}
+
+TEST(gpu_host_defer_aligned_refresh_reuse) {
+  install();
+  ls::HostList l;
+  auto& refreshed = l.deferred.refreshed;
+  for (usize i = 0; i < 1024; ++i) {
+    const ho::RefreshKey k{0x10000, 0x400000 + i * 4096, 4096};
+    CK(refreshed.try_emplace(k, u8{1}).second);
+    CK(!refreshed.try_emplace(k, u8{2}).second);
+  }
+  CK(refreshed.size() == 1024 && refreshed.capacity() == 2048);
+  for (usize i = 0; i < 1024; ++i) {
+    const u8* value = refreshed.find(ho::RefreshKey{0x10000, 0x400000 + i * 4096, 4096});
+    CK(value && *value == 1);
+  }
+  // A 16-byte entry alone would fit exactly. The probe bytes put it over.
+  l.deferred.kept_ids.reserve(8192);
+  l.named.reserve(ho::kKeepBytes / sizeof(decltype(l.named)::Entry) + 1);
+  l.release();
+  CK(l.named.capacity() == 0 && l.deferred.kept_ids.capacity() == 0);
+  CK(refreshed.empty() && refreshed.capacity() == 2048);
+  CK(refreshed.try_emplace(ho::RefreshKey{0x10000, 0x400000, 4096}, u8{2}).second);
+  l.release();
+  CK(refreshed.empty());
   restore();
 }
 

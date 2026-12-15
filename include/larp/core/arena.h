@@ -4,6 +4,7 @@
 // allocs_under_guard() stays 0.
 #pragma once
 
+#include <limits>
 #include <new>
 #include <span>
 #include <type_traits>
@@ -11,6 +12,37 @@
 #include "larp/core/base.h"
 
 namespace larp {
+
+namespace arena_detail {
+
+template <class T>
+[[nodiscard]] constexpr bool checked_add(T a, T b, T& out) noexcept {
+  static_assert(std::is_unsigned_v<T>);
+  if (b > std::numeric_limits<T>::max() - a) return false;
+  out = a + b;
+  return true;
+}
+
+template <class T>
+[[nodiscard]] constexpr bool checked_mul(T a, T b, T& out) noexcept {
+  static_assert(std::is_unsigned_v<T>);
+  if (a != 0 && b > std::numeric_limits<T>::max() / a) return false;
+  out = a * b;
+  return true;
+}
+
+template <class T>
+[[nodiscard]] constexpr bool checked_align_up(T value, T align, T& out) noexcept {
+  static_assert(std::is_unsigned_v<T>);
+  if (!is_pow2(align)) return false;
+  const T mask = static_cast<T>(align - 1);
+  T rounded;
+  if (!checked_add(value, mask, rounded)) return false;
+  out = static_cast<T>(rounded & ~mask);
+  return true;
+}
+
+}  // namespace arena_detail
 
 // Where an arena gets its chunks. Default: the C heap.
 struct ChunkSource {
@@ -39,7 +71,9 @@ class Arena {
   template <class T>
   [[nodiscard]] std::span<T> alloc_span(usize n) noexcept {
     static_assert(std::is_trivially_destructible_v<T>, "arena memory is never destroyed");
-    T* p = static_cast<T*>(alloc(sizeof(T) * n, alignof(T)));
+    usize bytes;
+    if (!arena_detail::checked_mul(sizeof(T), n, bytes)) fatal(0, "arena: allocation size overflow");
+    T* p = static_cast<T*>(alloc(bytes, alignof(T)));
     for (usize i = 0; i < n; ++i) std::construct_at(p + i);
     return {p, n};
   }

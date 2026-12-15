@@ -12,7 +12,8 @@
 // counted and noted (the program it runs, for the device-removed report);
 // with the interface laid out anew its viewport and scissors are set for it
 // alone and the title's set back after. A draw of the front end's 4K
-// projection on a native output is drawn on a 3840x2160 viewport. The
+// projection uses a 3840x2160 viewport, centered when the draw pass
+// handles layout on an ultrawide interface plane. The
 // title's open queries count it (State::queried); one not recorded is
 // counted as dropped. An indexed draw of rectangles the pipeline does not
 // complete is not recorded (said once).
@@ -41,6 +42,7 @@
 #include "larp/gpu/descriptor.h"
 #include "larp/gpu/draw.h"
 #include "larp/gpu/draw_dispatch.h"
+#include "larp/gpu/hud_layout.h"
 
 namespace larp::gpu::draw {
 
@@ -88,9 +90,20 @@ template <class A, class St>
 // State::set_hud_scissors: the title's scissors (in 3840x2160) onto the
 // interface's viewport, set on the list. `a`: scissors.
 template <class A, class St>
-void set_hud_scissors_by(A& a, St& st, const HostList* list, const Viewport& viewport) {
-  map_hud_scissors_into(st.hud_scissors, st.scissors, viewport);
+void set_hud_scissors_by(A& a, St& st, const HostList* list, const Viewport& viewport, bool full_frontend = false) {
+  constexpr Rect full[] = {{0, 0, 3840, 2160}};
+  const auto source = full_frontend ? std::span<const Rect>(full) : std::span<const Rect>(st.scissors);
+  map_hud_scissors_into(st.hud_scissors, source, viewport);
   a.scissors(list, st.hud_scissors);
+}
+
+template <class A, class St>
+[[nodiscard]] bool legacy_hud_target_by(A& a, const St& st) {
+  if (st.targets.size() != 1) return false;
+  const auto resource = a.host_copy_made(st.targets[0]);
+  if (!resource) return false;
+  const std::array<u64, 3> desc = a.texture_desc(*resource);
+  return hud_layout::draw_target(desc[0], desc[1], desc[2]);
 }
 
 // State::hud_viewport: with the interface laid out anew (hud_layout), a draw
@@ -99,19 +112,16 @@ void set_hud_scissors_by(A& a, St& st, const HostList* list, const Viewport& vie
 // texture (994x624) and what follows it until the next group go by the
 // minimap's. `a`: hud_layout_active, host_copy_made, texture_desc,
 // host_pipeline, view, read_into, hud_layout_viewport. `st`: targets,
-// viewports, pipeline, roots_ref, hud_radar_group.
+// viewports, pipeline, roots_ref, hud_radar_group. The optional flag also
+// identifies the target when a front-end draw still has its native viewport.
 template <class A, class St>
-[[nodiscard]] std::optional<Viewport> hud_viewport_by(A& a, St& st) {
+[[nodiscard]] std::optional<Viewport> hud_viewport_by(A& a, St& st, bool* layout_target = nullptr) {
+  if (layout_target) *layout_target = false;
   if (!a.hud_layout_active()) return std::nullopt;
-  if (st.targets.size() != 1) return std::nullopt;
-  const usize target = st.targets[0];
-  const auto resource = a.host_copy_made(target);
-  if (!resource) return std::nullopt;
-  const std::array<u64, 3> desc = a.texture_desc(*resource);
-  if (st.viewports.size() != 1) return std::nullopt;
+  if (!legacy_hud_target_by(a, st) || st.viewports.size() != 1) return std::nullopt;
   const Viewport viewport = st.viewports[0];
-  if (!(desc[0] == 3840 && desc[1] == 2160 && desc[2] == 28) ||
-      !(viewport.x == 0.0f && viewport.y == 0.0f && viewport.width == 3840.0f && viewport.height == 2160.0f)) {
+  if (layout_target) *layout_target = true;
+  if (!(viewport.x == 0.0f && viewport.y == 0.0f && viewport.width == 3840.0f && viewport.height == 2160.0f)) {
     return std::nullopt;
   }
   const auto* pipeline = a.host_pipeline(st.pipeline);
@@ -227,14 +237,32 @@ void draw_by(A& a, St& st, const HostList* list, u32 vertices, u32 instances, u3
     const u32 count = rects ? vertices / 3 * 6 : vertices;
     const u32 from = rects ? 0 : first;
     note_program_by(a, st, list, "draw");
-    const std::optional<Viewport> hud = hud_viewport_by(a, st);
-    std::optional<Viewport> frontend = hud;
-    if (!frontend && count == 3 && instances == 1) frontend = native_frontend_viewport_by(a, st);
-    if (hud) set_hud_scissors_by(a, st, list, *hud);
-    if (frontend) a.viewports(list, std::span<const Viewport>(&*frontend, 1));
+    bool layout_target = false;
+    auto hud = hud_viewport_by(a, st, &layout_target);
+    std::optional<Viewport> frontend;
+    bool full_frontend = false;
+    if (!hud && count == 3 && instances == 1) {
+      frontend = native_frontend_viewport_by(a, st);
+      if (frontend && st.viewports[0].width * 9.0f > st.viewports[0].height * 16.0f) {
+        // With radar layout the presenter blends this target at full width.
+        if (layout_target) hud = a.hud_layout_viewport(*frontend, false);
+        // An exact full-output clip must cover the replacement viewport too.
+        // Keeping its 1440 native rows would crop the 2160-row interface.
+        // Partial clips retain the existing authored coordinates.
+        if (st.scissors.size() == 1) {
+          const Rect& r = st.scissors[0];
+          full_frontend = r.left == 0 && r.top == 0 && static_cast<f32>(r.right) == st.viewports[0].width &&
+                          static_cast<f32>(r.bottom) == st.viewports[0].height &&
+                          (layout_target || legacy_hud_target_by(a, st));
+        }
+      }
+    }
+    const auto& applied = hud ? hud : frontend;
+    if (hud || full_frontend) set_hud_scissors_by(a, st, list, *applied, full_frontend);
+    if (applied) a.viewports(list, std::span<const Viewport>(&*applied, 1));
     a.draw_instanced(list, count, instances, from, first_instance);
-    if (hud) a.scissors(list, st.scissors);
-    if (frontend) a.viewports(list, st.viewports);
+    if (hud || full_frontend) a.scissors(list, st.scissors);
+    if (applied) a.viewports(list, st.viewports);
     a.drawn();
   }
   a.queried(st, list, ran);

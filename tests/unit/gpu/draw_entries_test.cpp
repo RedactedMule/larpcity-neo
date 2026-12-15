@@ -8,7 +8,6 @@
 #include <optional>
 #include <string>
 #include <tuple>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -23,10 +22,6 @@ namespace dr = larp::gpu::draw;
 namespace {
 
 using Kind = larp::gpu::descriptor::stage::Got::Kind;
-
-struct PairHash {
-  usize operator()(const std::pair<u64, u64>& p) const noexcept { return std::hash<u64>{}(p.first * 31 + p.second); }
-};
 
 struct V {
   bool constant = false;
@@ -68,7 +63,7 @@ struct Fake {
   u32 next = 100;
   std::pair<usize, std::vector<u32>> singles;
   std::vector<std::tuple<usize, u32, u32>> dynamic_taken;
-  std::unordered_map<std::pair<u64, u64>, u32, PairHash> list_views;
+  dr::ListViews list_views;
   std::optional<V> the_view;
   std::vector<u32> held;
   usize heap_key = 1;

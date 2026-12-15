@@ -57,22 +57,7 @@ void init_logging() {
   options.cap = Level::Info;
   char value[256] = {};
   const DWORD n = GetEnvironmentVariableA("LARP_LOG", value, sizeof value);
-  if (n > 0 && n < sizeof value) {
-    std::string_view rest(value, n);
-    while (!rest.empty()) {
-      const usize comma = rest.find(',');
-      const std::string_view part = rest.substr(0, comma);
-      rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
-      if (part.find('=') != std::string_view::npos) continue;
-      if (part == "error") options.cap = Level::Error;
-      else if (part == "warn") options.cap = Level::Warn;
-      else if (part == "info") options.cap = Level::Info;
-      else if (part == "debug") options.cap = Level::Debug;
-      else if (part == "trace") options.cap = Level::Trace;
-      else continue;
-      break;
-    }
-  }
+  if (n > 0 && n < sizeof value) options.cap = app::parse_log_level({value, n});
   log_init(options);
 }
 
@@ -124,9 +109,6 @@ int wmain(int argc, wchar_t** argv) {
   }
   if (cli->lang && *cli->lang != "en" && *cli->lang != "auto")
     LARP_LOG(Warn, "larp", "--lang: this build has the English texts only", log_arg("lang", std::string_view(*cli->lang)));
-  // This program's file name, taken before a mod alias can stand in for it
-  // (nvprofile.rs `own_name`).
-  const std::string own = app::nvprofile::own_name();
   int code = 0;
   switch (cli->command) {
     case app::Command::Help:
@@ -154,9 +136,11 @@ int wmain(int argc, wchar_t** argv) {
       code = app::inspect::run(cli->inspect);
       break;
     case app::Command::Run: {
-      // As main.rs: the mod alias first, then the driver's shader heap, and
-      // after the menu's choices the advisor's check and the mods.
+      // Read this installation's profile before loading mods. Defer advice
+      // until the system check can confirm the adapter.
       app::RunArgs run = cli->run;
+      // Capture this installation before a mod alias can change the process name.
+      const auto own = app::nvprofile::own_path();
       // The mod alias, before anything that can load a mod: a proxy or mod
       // reads the process' name once, in its `DllMain`, so LARP_HOST_NAME
       // (host_name.h) has to be in place by then, or a patch gated on that
@@ -169,22 +153,20 @@ int wmain(int argc, wchar_t** argv) {
       // As main.rs: the driver's shader heap for this program, read (never
       // set) and said in the log; device-removed reports need it. (Of the
       // advisor only this check is here, not its look at the memory's speed.)
-      const app::nvprofile::HeapRead heap = app::nvprofile::read_at_start(own);
+      const app::nvprofile::StartHeap heap = app::nvprofile::read_at_start(own);
       // The start options chosen in the settings menu, where the environment
       // and the command line leave them.
       const auto [stream, card] = app::start::menu_choices(
           Path(std::u8string(run.exe.begin(), run.exe.end())), run.stream_budget, run.card_budget);
       run.stream_budget = stream;
       run.card_budget = card;
-      // advisor.rs, its first check (`LARP_NO_ADVISOR=1` silences it).
-      if (run.execute) app::nvprofile::advise_at_start(heap);
       // A measurement leg's card budget (neo_switches.h), when nothing above names one.
       if (!run.card_budget) run.card_budget = app::neo::card_budget_switch(app::kMaxBudgetMb);
       // MFG Unlocker, a `winmm.dll` proxy and the mods folders (mods.h), with the start options the menu
       // chose in place; the alias ends with them.
       if (host) app::mods::load_all(std::move(*host), app::mods::rust_layer(), app::mods::release_hosts());
       host.reset();
-      code = app::run(run);
+      code = app::run(run, heap);
       break;
     }
   }

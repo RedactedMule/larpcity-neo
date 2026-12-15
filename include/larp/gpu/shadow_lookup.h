@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "larp/core/base.h"
+#include "larp/gpu/ownedslab.h"
 #include "larp/gpu/shadow_copy.h"
 #include "larp/gpu/shadow_table.h"
 #include "larp/gpu/staging.h"
@@ -48,6 +49,9 @@ struct LookupHooks {
   Made (*shared_buffer)(u64 size) = nullptr;
   // host: an unordered-access buffer in the card's memory (Host::uav_buffer).
   HostRef (*uav_buffer)(u64 size) = nullptr;
+  // A reusable piece of a card heap for a complete initial upload.
+  // It can contain old data. Return null to use committed storage.
+  HostRef (*card_heap_buffer)(u64 size) = nullptr;
   // host: one placed `lead` bytes up a heap of its own in the fed heap's pool; the heap into `heap`.
   HostRef (*uav_buffer_in_heap)(u64 size, u64 lead, HostRef* heap) = nullptr;
   // host: a buffer of memory the GPU owns, placed at `offset` of `heap` (null: committed).
@@ -68,7 +72,8 @@ struct LookupHooks {
   bool (*long_ago)(u64 used, u64 limit_ms, u64 frames) = nullptr;
   u64 (*ram_idle_ms)() = nullptr;
   u64 (*now_ms)() = nullptr;
-  u64 (*private_resident)() = nullptr;
+  // Private working set and commit in bytes, zero where unavailable.
+  u64 (*private_resident)(u64* committed) = nullptr;
   std::pair<u64, u64> (*submissions)() = nullptr;
   u64 (*retired_waiting)() = nullptr;
   void (*trail)(const std::string& text) = nullptr;
@@ -106,13 +111,19 @@ struct LookupHooks {
   // cardmem::may_place, and whether the card's memory is at its target.
   bool (*may_place)(u64 bytes) = nullptr;
   bool (*vram_tight)() = nullptr;
-  // poolheap::buffer (heap, offset), hold, refused; ownedslab::place (heap, at, the place kept with the copy).
+  // poolheap::buffer (heap, offset), hold, refused; ownedslab::place (heap, at, the place kept with the buffer).
+  // The heap's reference both hand out is the caller's: let go with `heap_release` once the buffer placed in it
+  // holds the heap itself (poolheap::hold), or was not made.
   bool (*pool_buffer)(usize start, u64 size, void** heap, u64* offset) = nullptr;
   bool (*pool_hold)(const HostRef& buffer, void* heap) = nullptr;
   void (*pool_refused)() = nullptr;
   // host::host().is_some(): with no host the pool's buffer is not asked for and not refused (unset: a host).
   bool (*host_present)() = nullptr;
-  bool (*slab_place)(u64 size, void** heap, u64* at, std::shared_ptr<void>* placed) = nullptr;
+  bool (*slab_place)(u64 size, void** heap, u64* at, ownedslab::Placed* placed) = nullptr;
+  // The buffer takes a COM reference of its own to `unknown` (a com::ComHold) as private data, let go when the
+  // buffer is destroyed; false: it did not.
+  bool (*slab_hold)(const HostRef& buffer, void* unknown) = nullptr;
+  void (*heap_release)(void* heap) = nullptr;
   // bufobj::sent (first: Sent::First), bufobj::no_upload.
   void (*object_sent)(const bufobj::Object& object, bool first, std::span<const u8> bytes) = nullptr;
   void (*object_no_upload)() = nullptr;
@@ -182,6 +193,8 @@ inline constexpr u64 kWindowMappedMost = u64{4096} << 20;
 void install();
 
 namespace detail {
+// Collect and print a sample without advancing the once-per-minute timer.
+void memory_line_now();
 // Tests: windows, uploads waiting, counts and hooks gone (not the zeros buffer).
 void lookup_reset();
 }  // namespace detail

@@ -8,6 +8,18 @@
 
 using namespace larp;
 
+TEST(vm_function_ref_copy_keeps_the_original_callable) {
+  int calls = 0;
+  auto callback = [&] { ++calls; };
+  vm::FunctionRef<void()> source(callback);
+  vm::FunctionRef<void()> copy(source);
+  source = {};
+  copy();
+  CHECK(calls == 1);
+  source();
+  CHECK(calls == 1);
+}
+
 TEST(vm_reserve_commit_protect_release) {
   const usize ps = vm::page_size();
   CHECK(ps == 4096);

@@ -17,8 +17,9 @@
 //
 // Heaps go back. A piece is taken from the fullest heap that has room for it,
 // so that pieces gather in few heaps and the others empty. A heap with every
-// piece free is released, but for one spare of each kind kept empty for the
-// next buffers. A heap's number stays its own while it lives (pieces name
+// piece free can be reused. LARP_BUFFER_HEAP_MB=32 or 64 splits the
+// default 128 MiB spare per kind into smaller blocks. Only one remains
+// after two idle samples. A heap's number stays its own while it lives (pieces name
 // it); a released one's number is taken by the next heap made.
 //
 // The lock protects the table of heaps and their free pieces. The driver call
@@ -36,6 +37,7 @@
 #include <array>
 #include <optional>
 #include <source_location>
+#include <string_view>
 
 #include "larp/core/base.h"
 
@@ -78,11 +80,16 @@ void set_heaps_hooks(const HeapsHooks& hooks) noexcept;
 
 // A buffer of `size` bytes of `kind` for `pool`, placed in a heap of ours,
 // starting in `state` (D3D12_RESOURCE_STATES) with `flags`
-// (D3D12_RESOURCE_FLAGS); null where it is too large for one or no heap can
-// be made (the caller makes a committed one, as before). Its bytes are not
-// zeroed. The caller owns the reference returned.
+// (D3D12_RESOURCE_FLAGS). Return null if creation or attachment of the piece
+// fails, so the caller can try a committed buffer. Its bytes are not zeroed.
+// The caller owns the reference returned.
 [[nodiscard]] ID3D12Resource* buffer(ID3D12Device* device, Kind kind, Pool pool, u64 size, u32 state, u32 flags,
                                      const std::source_location& caller = std::source_location::current());
+
+// A card UAV that will be completely overwritten. Reuse spare space first.
+// Optional growth must fit the card budget and cannot disable other clients.
+[[nodiscard]] ID3D12Resource* upload_copy(ID3D12Device* device, Pool pool, u64 size,
+                                         const std::source_location& caller = std::source_location::current());
 
 // A piece of a heap of ours with no buffer placed in it: memory that tiles of
 // a reserved resource are mapped to. Counted in its pool while it is held,
@@ -119,11 +126,27 @@ class Tiles {
 // none where it is larger or no heap has room and none can be made.
 [[nodiscard]] std::optional<Tiles> tiles(ID3D12Device* device, Kind kind, Pool pool, u64 len);
 
+// Call at adapter selection, before the first allocation. All pools keep
+// this block size until process exit, including when the adapter changes.
+[[nodiscard]] u64 configure_block_size(u32 vendor, u64 dedicated) noexcept;
+
+// Sample idle blocks and release cold spares outside the pool lock.
+void trim_spares();
+
 // For made's line: buffers placed and given back since the start, pieces
 // lost, heaps held, heaps released since the start.
 [[nodiscard]] std::array<u64, 5> counts();
 
 namespace detail {
+// Smaller blocks limit committed slack on low-memory NVIDIA adapters.
+// Unknown adapter sizes and explicit overrides retain the previous policy.
+[[nodiscard]] constexpr u64 choose_block_size(std::string_view value, u32 vendor, u64 dedicated) noexcept {
+  if (value == "32") return kMost;
+  if (value == "64") return 2 * kMost;
+  if (value.empty() && vendor == 0x10de && dedicated && dedicated <= (u64{8} << 30)) return kMost;
+  return kHeap;
+}
+
 // Tests: in place of the device's CreateHeap (null: the device's again).
 // What it returns is released like a heap; null: refused.
 using MakeHeap = ID3D12Heap* (*)(ID3D12Device* device, Kind kind);

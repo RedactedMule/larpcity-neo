@@ -87,6 +87,7 @@
 #include "larp/gpu/neo_blobs.h"
 #include "larp/gpu/neo_card.h"
 #include "larp/hle/gpu_hooks.h"
+#include "larp/shader/emit/emit.h"
 #include "larp/shader/emit/shader.h"
 
 using namespace larp;
@@ -459,14 +460,52 @@ TEST(switch_on_cpp_fills_every_entry) {
   CK(!t.differs_by_diagnostics(std::span<const u8>(junk)));
   (void)t.live_quads_fell_back();
   std::array<u8, 32> id{}, again{};
-  CK(t.build(&id) && t.build(&again) && id == again && id != std::array<u8, 32>{});
+  // The first request can also choose the adapter while probing its heap.
+  CK(t.build(&id));
+  const auto selected = shader::emit::host_vendor();
+  CK(t.build(&again));
+  CK(shader::emit::host_vendor() == selected);
+  CK(id == again && id != std::array<u8, 32>{});
   CK(id == lg::switch_on_detail::build_digest());
 
+  const auto saved = shader::emit::host_vendor();
+  using Vendor = shader::emit::HostVendor;
+  shader::emit::set_host_vendor(saved == Vendor::Intel ? Vendor::Other : Vendor::Intel);
+  CK(t.build(&again) && again != id);
+  shader::emit::set_host_vendor(saved);
+  CK(t.build(&again) && again == id);
+
+  // The adapter identity may arrive before its wave limits. A failed
+  // probe and a confirmed 64-lane device both lower without wave32.
+  const u32 old_wave = shader::emit::host_max_wave();
+  shader::emit::set_host_vendor(Vendor::Nvidia);
+  std::array<u8, 32> unknown{}, narrow{}, wide{};
+  shader::emit::set_host_max_wave(0);
+  CK(t.build(&unknown));
+  shader::emit::set_host_max_wave(32);
+  CK(t.build(&narrow));
+  shader::emit::set_host_max_wave(64);
+  CK(t.build(&wide));
+  CK(unknown != narrow && unknown != wide && narrow != wide);
+  shader::emit::set_host_max_wave(0);
+  CK(t.build(&again) && again == unknown);
+  shader::emit::set_host_max_wave(old_wave);
+  shader::emit::set_host_vendor(saved);
+  CK(t.build(&again) && again == id);
+
   // descriptor's view limits are emit's now.
+  const u32 old_heap = lg::descriptor::view_heap_limit();
+  const u32 old_title = lg::descriptor::view_title_limit();
   lg::descriptor::set_view_heap_limit(1234);
   CK(shader::emit::shader::view_heap_limit() == 1234 && lg::descriptor::view_heap_limit() == 1234);
   lg::descriptor::set_view_title_limit(567);
   CK(shader::emit::shader::view_title_limit() == 567 && lg::descriptor::view_title_limit() == 567);
+  if (old_heap != 1234 || old_title != 567) {
+    CK(t.build(&again) && again != id);
+  }
+  lg::descriptor::set_view_heap_limit(old_heap);
+  lg::descriptor::set_view_title_limit(old_title);
+  CK(t.build(&again) && again == id);
 
   // The runtime's entries answer as the modules do.
   const hle::GpuHooks& h = hle::gpu_hooks();

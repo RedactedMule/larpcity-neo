@@ -19,6 +19,8 @@ namespace {
 std::vector<std::string> g_did;
 bool g_first = true, g_used = false, g_offset_differs = false;
 u16 g_to_mips = 2;
+u16 g_mips = 2, g_layers = 1;  // of every texture but the view's levels
+u32 g_width = 64;
 
 ID3D12Resource* res(usize n) { return reinterpret_cast<ID3D12Resource*>(n); }
 usize id(ID3D12Resource* p) { return reinterpret_cast<usize>(p); }
@@ -30,10 +32,10 @@ tx::AliasCalls calls() {
   c.desc = [](ID3D12Resource* r) {
     ResourceDesc d{};
     d.dimension = 3;
-    d.width = 64;
+    d.width = g_width;
     d.height = 32;
-    d.depth_or_array_size = 1;
-    d.mip_levels = id(r) == 1 ? g_to_mips : u16{2};
+    d.depth_or_array_size = g_layers;
+    d.mip_levels = id(r) == 1 ? g_to_mips : g_mips;
     d.format = static_cast<u32>(id(r));
     return d;
   };
@@ -100,4 +102,65 @@ TEST(texture_alias_copies) {
   CK(!tx::alias_with(c, h, list, 1, 2));
   g_offset_differs = false;
   CK(h.through.empty() && g_did.size() == 1);
+}
+
+// Layouts kept for textures that are others since are made again (upstream larp #1998).
+TEST(texture_alias_layouts_follow_the_textures) {
+  const tx::AliasCalls c = calls();
+  tx::Held h;
+  const auto* list = reinterpret_cast<const gpu::list::HostList*>(usize{0x10});
+  const auto made = [] {
+    usize n = 0;
+    for (const std::string& s : g_did) n += s == "L" ? 1 : 0;
+    return n;
+  };
+  const auto let_go = [] {
+    usize n = 0;
+    for (const std::string& s : g_did) n += s == "rl500" ? 1 : 0;
+    return n;
+  };
+  g_first = true;
+  g_did.clear();
+  CK(tx::alias_with(c, h, list, 1, 2) && tx::alias_with(c, h, list, 1, 2) && made() == 1 && let_go() == 0);
+  // The view read from another texture: one of another format.
+  CK(tx::alias_with(c, h, list, 1, 3) && made() == 2 && let_go() == 1 && h.through.at(1)->written.format == 3);
+  // Both of another width.
+  g_width = 128;
+  CK(tx::alias_with(c, h, list, 1, 3) && made() == 3 && let_go() == 2);
+  // As many parts, split otherwise: one level of two layers for two levels of one.
+  g_mips = g_to_mips = 1;
+  g_layers = 2;
+  CK(tx::alias_with(c, h, list, 1, 3) && made() == 4 && let_go() == 3 && h.through.at(1)->read.mip_levels == 1);
+  CK(tx::alias_with(c, h, list, 1, 3) && made() == 4 && let_go() == 3);
+  // No copy can be made between them now: the old layouts are not used.
+  g_to_mips = 3;
+  CK(!tx::alias_with(c, h, list, 1, 3) && let_go() == 4 && h.through.empty());
+  g_mips = g_to_mips = 2;
+  g_layers = 1;
+  g_width = 64;
+}
+
+TEST(texture_alias_refreshes_a_replaced_layout_in_the_same_list) {
+  const tx::AliasCalls c = calls();
+  tx::Held h;
+  const auto* list = reinterpret_cast<const gpu::list::HostList*>(usize{0x10});
+  g_width = 64;
+  g_first = true;
+  g_used = false;
+  g_did.clear();
+  REQUIRE(tx::alias_with(c, h, list, 1, 2));
+  auto prior = h.through.at(1);
+  g_did.clear();
+  g_first = false;
+  g_width = 128;
+  CK(tx::alias_with(c, h, list, 1, 2));
+  CK(h.through.at(1) != prior && prior->read.width == 64 && h.through.at(1)->read.width == 128);
+  CK(!g_did.empty() && g_did.back() == "kp500");
+  g_did.clear();
+  prior.reset();
+  CK((g_did == std::vector<std::string>{"rl500"}));
+  g_did.clear();
+  CK(tx::alias_with(c, h, list, 1, 2) && g_did.empty());
+  g_first = true;
+  g_width = 64;
 }

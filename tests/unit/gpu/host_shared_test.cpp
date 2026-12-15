@@ -111,6 +111,32 @@ void stand_in() {
 
 }  // namespace
 
+TEST(gpu_host_auto_counter_memory_requires_native_gpu_upload) {
+  const Saved saved;
+  stand_in();
+  auto* device = fake_device();
+  void* adapter = reinterpret_cast<void*>(uptr{0x200});
+  g_supported = true;
+  CK(!ho::native_nvidia_gpu_upload(device, adapter, false));  // Other vendor.
+  g_discrete = true;
+  CK(!ho::native_nvidia_gpu_upload(device, adapter, true));   // Wine.
+  CK(!ho::native_nvidia_gpu_upload(nullptr, adapter, false));
+  CK(!ho::native_nvidia_gpu_upload(device, nullptr, false));
+  CK(g_checks == 0);
+  CK(ho::native_nvidia_gpu_upload(device, adapter, false));
+  g_supported = false;
+  g_cvv = u64{8} << 30;
+  CK(!ho::native_nvidia_gpu_upload(device, adapter, false));
+  CK(g_checks == 2 && g_heap_asks == 0 && g_created == 0);
+  auto calls = ho::buffer_calls();
+  calls.check_feature = [](ID3D12Device*, i32, void* data, u32) -> i32 {
+    static_cast<i32*>(data)[1] = 1;
+    return -1;
+  };
+  ho::set_buffer_calls(calls);
+  CK(!ho::native_nvidia_gpu_upload(device, adapter, false));
+}
+
 TEST(gpu_host_shared_scratch_and_buffer) {
   const Saved saved;
   stand_in();

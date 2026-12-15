@@ -87,6 +87,7 @@ JobCalls real_job_calls() noexcept {
   };
   c.root_uav = [](const list::HostList* l, u32 index, u64 gpu) { l->list->SetComputeRootUnorderedAccessView(index, gpu); };
   c.dispatch = [](const list::HostList* l, u32 x, u32 y, u32 z) { l->list->Dispatch(x, y, z); };
+  c.note_rt_write = [](const list::HostList* l) { l->note_rt_write(); };
   c.noted_barrier = [](const list::HostList* l) { l->noted_barrier(); };
   c.keep = [](const list::HostList* l, const HostRef& resource) {
     l->keep_resource(static_cast<ID3D12Resource*>(resource.get()));

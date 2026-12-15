@@ -236,12 +236,12 @@ std::optional<f64> card_clock_line(f64 frames, f64 ms);
 
 // Committed private memory (PagefileUsage of the short counters).
 [[nodiscard]] u64 private_bytes();
-// Private memory resident in the PC's memory: the private working set where the long counters have it, else the
-// private bytes.
-[[nodiscard]] u64 private_resident();
-// private_resident's choice: the long counters filled and their private working set, else the short read.
+// Private working set in bytes, zero if unavailable. The optional output
+// receives private committed bytes from the same query where possible.
+[[nodiscard]] u64 private_resident(u64* committed = nullptr);
+// Older runtimes can accept the long counters without filling the added fields.
 [[nodiscard]] constexpr std::optional<u64> private_resident_from(bool filled, u64 private_working_set) noexcept {
-  if (filled && private_working_set != 0) return private_working_set;
+  if (filled && private_working_set != 0 && private_working_set != ~u64{0}) return private_working_set;
   return std::nullopt;
 }
 

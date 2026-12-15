@@ -145,6 +145,7 @@ void set_replace_calls(const ReplaceCalls& calls) noexcept {
   if (g_calls.log == nullptr) g_calls.log = real.log;
   if (g_calls.log_debug == nullptr) g_calls.log_debug = real.log_debug;
   if (g_calls.nvidia_shadow_info == nullptr) g_calls.nvidia_shadow_info = real.nvidia_shadow_info;
+  if (g_calls.committed_guard == nullptr) g_calls.committed_guard = real.committed_guard;
 }
 
 std::optional<std::string_view> stage_name(shader::HwStage stage) noexcept {

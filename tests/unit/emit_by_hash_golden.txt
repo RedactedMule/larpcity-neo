@@ -20,6 +20,10 @@ T code 18 len=44800 fnv=19f95310bb6c3a94 58b8..58bc every=1 words=1:4b72c77f9c5d
 T code 19 len=44032 fnv=31678bb596b1579e 1c0..1c4 every=1 words=1:4b72c77f9c5d0918
 T code 20 len=44032 fnv=31678bb596b1579e 5728..572c every=1 words=1:4b72c77f9c5d0918
 T code 21 len=704 fnv=38bf6bf8a1762414 1a4..1dc every=1 words=13:0eb1cb4b84912b6b
+T code 22 len=2240 fnv=344d95a200f626b7 708..718 every=1 words=4:72bbc850b312838a
+T code 23 len=2240 fnv=344d95a200f626b7 750..75c every=1 words=3:7a6be0ec5b7b162d
+T code 24 len=2240 fnv=344d95a200f626b7 76c..780 every=1 words=5:b76329e2a2be57ef
+T code 25 len=2240 fnv=344d95a200f626b7 798..79c every=1 words=1:a1cee6a0de298c83
 T rules cdbef7a4c5a6bfb2 2da4beb386509b77 CS_AlphTransmissionPrefilterMip 1[]
 T rules 1009d1166a927375 0ae69044bfd15035 CS_RaytracingResolve_ae7b7f3c_Wrapped 0[4318<4314:S1.S7]
 T rules 49d42693dffe5a15 be85f65a58656cec CS_RaytracingResolve_ae7b7f3c_Wrapped 0[4320<431c:S1.S7]

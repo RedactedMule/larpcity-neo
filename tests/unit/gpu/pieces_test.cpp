@@ -96,6 +96,67 @@ std::vector<std::pair<u64, u64>> g_left;
 u32 g_reaped = 0;
 }  // namespace
 
+TEST(pieces_whole_geometry_retries_with_tiles) {
+  static std::vector<std::string> calls;
+  static bool approve, commit, tile;
+  const gp::PiecesCalls before = gp::pieces_calls();
+  gp::PiecesCalls c;
+  c.host_present = [] { return true; };
+  c.in_arena = [](usize, usize) { return true; };
+  c.log = [](bool, const std::string&) {};
+  c.reserve_geometry = [](u64 size) {
+    calls.emplace_back("check");
+    CK(size == gp::kLarge);
+    return approve;
+  };
+  c.uav_buffer = [](u64 size) -> gp::HostRef {
+    calls.emplace_back("commit");
+    CK(size == gp::kLarge);
+    if (!commit) return nullptr;
+    return std::make_shared<int>(1);
+  };
+  c.sparse_new = [](u64 size) -> gp::HostRef {
+    calls.emplace_back("reserve");
+    CK(size == gp::kLarge);
+    if (!tile) return nullptr;
+    return std::make_shared<int>(2);
+  };
+  c.sparse_resource = [](const gp::HostRef& s) { return s; };
+  c.sparse_span = [](const gp::HostRef& s, u64, u64) {
+    calls.emplace_back("span");
+    return s;
+  };
+  c.sparse_whole = [] { calls.emplace_back("whole"); };
+  gp::set_pieces_calls(c);
+  const auto run = [](bool gate, bool whole_ok, bool tiles_ok) {
+    gp::detail::reset_for_tests();
+    calls.clear();
+    approve = gate;
+    commit = whole_ok;
+    tile = tiles_ok;
+    gp::open(static_cast<usize>(0x40'0000'0000ull), static_cast<usize>(2 * gp::kLarge));
+    // Zero bytes still take one unit but do not start an upload.
+    return gp::make(1, 0, 0x1000'0000, 0, 0).has_value();
+  };
+  CK(run(true, true, true));
+  CK(calls == std::vector<std::string>{"check", "commit", "whole"});
+  CK(run(true, false, true));
+  CK(calls == std::vector<std::string>{"check", "commit", "reserve", "span"});
+  CK(!run(true, false, false));
+  CK(calls == std::vector<std::string>{"check", "commit", "reserve"});
+  CK(run(false, true, true));
+  CK(calls == std::vector<std::string>{"check", "reserve", "span"});
+  CK(run(false, true, false));
+  CK(calls == std::vector<std::string>{"check", "reserve", "whole", "commit"});
+  c.reserve_geometry = nullptr;
+  gp::set_pieces_calls(c);
+  CK(run(true, true, true));
+  CK(calls == std::vector<std::string>{"reserve", "span"});
+  gp::detail::reset_for_tests();
+  gp::set_pieces_calls(before);
+  calls.clear();
+}
+
 TEST(pieces_made_read_written_released) {
   const gp::PiecesCalls before = gp::pieces_calls();
   gp::PiecesCalls c;

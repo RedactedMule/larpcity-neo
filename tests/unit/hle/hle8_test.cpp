@@ -286,3 +286,58 @@ TEST(app_cli) {
   CHECK(!parse_of({"zip-logs", "--output", "elsewhere"}).has_value());
   CHECK(!parse_of({"nvprofile"}).has_value());
 }
+
+TEST(app_cli_subcommand_help_and_run_arguments) {
+  using namespace larp::app;
+  const auto parse_of = [](std::vector<std::string> args) { return parse(args); };
+  const auto is_help = [&](std::vector<std::string> args) {
+    const auto parsed = parse_of(std::move(args));
+    return parsed.has_value() && parsed->command == Command::Help;
+  };
+  for (const char* help : {"-h", "--help"}) {
+    for (const char* command : {"run", "config", "zip-logs", "nv-profile", "inspect"})
+      CHECK(is_help({command, help}));
+    CHECK(is_help({"run", "game.exe", "--execute", help}));
+    CHECK(is_help({"nv-profile", "--mb", "1024", help}));
+    CHECK(is_help({"--lang", "de", "config", help}));
+    CHECK(!parse_of({"unknown", help}).has_value());
+    // After `--` it is the title's.
+    auto cli = parse_of({"run", "game.exe", "--", help});
+    REQUIRE(cli.has_value());
+    CHECK(cli->command == Command::Run && cli->run.title_args == std::vector<std::string>({help}));
+  }
+  // Another short option is no executable either; `-` alone is a value.
+  CHECK(!parse_of({"run", "-x"}).has_value());
+  CHECK(!parse_of({"run", "game.exe", "-x"}).has_value());
+  auto cli = parse_of({"run", "-"});
+  CHECK(cli.has_value() && cli->run.exe == "-");
+  // Help also works before the command and after the global language option.
+  for (const char* help : {"-h", "--help"}) {
+    CHECK(is_help({help, "run"}));
+    CHECK(is_help({help, "run", "game.exe", "--execute"}));
+    CHECK(is_help({help, "config"}));
+    CHECK(is_help({help, "nv-profile", "--mb", "1024"}));
+    CHECK(is_help({"--lang", "de", help, "run"}));
+  }
+  // Run accepts its options on either side of the executable.
+  cli = parse_of({"run", "--execute", "game.exe"});
+  CHECK(cli.has_value() && cli->command == Command::Run && cli->run.exe == "game.exe");
+  cli = parse_of({"run", "game.exe", "--execute"});
+  CHECK(cli.has_value() && cli->command == Command::Run && cli->run.exe == "game.exe");
+  CHECK(!parse_of({"run", "--execute"}).has_value());
+  CHECK(!parse_of({"run", "--execute", "-x", "game.exe"}).has_value());
+  const auto refused = parse_of({"run", "game.exe", "-x"});
+  CHECK(!refused.has_value() && refused.error().starts_with("error: unexpected argument '-x' found"));
+}
+
+TEST(app_cli_preserves_launcher_title_arguments) {
+  using namespace larp::app;
+  const std::string exe = R"(D:\O'Brien\Game #1; test\game.exe)";
+  const std::vector<std::string> args = {"run", exe, "--execute", "--console", "series-s", "--stream-budget",
+                                         "2048", "--", "-skipIntro", "--help", "-h", "--lang", "fr"};
+  const auto cli = parse(args);
+  REQUIRE(cli.has_value());
+  CHECK(cli->command == Command::Run && cli->run.exe == exe && cli->run.execute);
+  CHECK(cli->run.console == ConsoleArg::SeriesS && cli->run.stream_budget == 2048u && !cli->lang);
+  CHECK(cli->run.title_args == std::vector<std::string>({"-skipIntro", "--help", "-h", "--lang", "fr"}));
+}

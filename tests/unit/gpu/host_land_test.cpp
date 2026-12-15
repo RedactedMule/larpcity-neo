@@ -75,12 +75,16 @@ ho::LandCalls stand() {
   k.wide_behind = [] { note("wide_behind"); };
   k.create_event = []() -> void* { return nullptr; };
   k.completed = [](usize q) { return g_completed[q]; };
-  k.wait_fence = [](usize q, u64 target, void* event) {
+  k.wait_fence = [](usize q, u64 target, void* event) -> std::optional<u32> {
     note(std::format("wait {} {} {}", q, target, reinterpret_cast<usize>(event)));
-    return false;
+    return std::nullopt;
   };
   k.sleep_ms = [](u64 ms) { note(std::format("sleep {}", ms)); };
-  k.relay_land = [](std::vector<ho::Late> items, std::optional<ho::RelayFetchList>&) {
+  k.relay_land = [](std::vector<ho::Late> items, std::optional<ho::RelayFetchList>&, bool removed) {
+    if (removed) {
+      note(std::format("removed {}", items.size()));
+      return;
+    }
     note(std::format("land {}", items.size()));
     g_landed.fetch_add(1);
   };
@@ -157,6 +161,41 @@ TEST(gpu_host_land_relay_step) {
   ho::set_land_calls(saved);
 }
 
+TEST(gpu_host_land_relay_wait_is_only_a_wake) {
+  const auto saved = ho::land_calls();
+  auto k = stand();
+  clear_line();
+  {
+    std::lock_guard lock(ho::line_mutex());
+    ho::line_locked().line.emplace_back(flight(1, 9));
+    ho::line_locked().line.emplace_back(flight(0, 5));
+  }
+  std::optional<ho::RelayFetchList> fetch;
+  g_completed = {5, 8};
+  g_said.clear();
+  k.wait_fence = [](usize, u64, void*) -> std::optional<u32> { return 0; };
+  ho::set_land_calls(k);
+  ho::relay_step(nullptr, fetch);
+  CK(g_said.empty());
+  k.wait_fence = [](usize, u64, void*) -> std::optional<u32> { return ~u32{0}; };
+  ho::set_land_calls(k);
+  ho::relay_step(nullptr, fetch);
+  CK(g_said == std::vector<std::string>{"F relay wait for queue 1 fence 9 failed with status 0xffffffff"});
+  {
+    std::lock_guard lock(ho::line_mutex());
+    CK(!ho::line_locked().settling && ho::line_locked().line.size() == 2);
+  }
+  // The compute flight is still pending when the other fence reports removal.
+  g_said.clear();
+  g_completed = {~u64{0}, 8};
+  ho::relay_step(nullptr, fetch);
+  CK(g_said == std::vector<std::string>{"removed 2"});
+  g_completed = {};
+  clear_line();
+  g_said.clear();
+  ho::set_land_calls(saved);
+}
+
 TEST(gpu_host_land_lander_and_helper) {
   const ho::LandCalls saved = ho::land_calls();
   ho::set_land_calls(stand());
@@ -226,7 +265,12 @@ TEST(gpu_host_land_relay_wait) {
     ho::relay_wait(ho::WHY_RUN, [](const ho::Line& line) { return !line.settling; });
     back = true;
   });
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  // Until the waiter is in: it counts the settle and settles the compute
+  // queue (host_land.cpp:207-213) before it waits, and flipping `settling`
+  // before it gets there lets it see `done` at entry and return uncounted,
+  // which a fixed 20 ms sleep let happen under load.
+  for (int k = 0; k < 10000 && g_settled.load() == 0; ++k)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   CK(!back.load());
   ho::set_line_landing(false);
   t.join();

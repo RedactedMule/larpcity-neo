@@ -59,9 +59,9 @@ struct Calls {
     c.reset_list = [](ID3D12GraphicsCommandList*, ID3D12CommandAllocator*) -> std::expected<void, std::string> {
       return {};
     };
-    c.run_own = [](ID3D12GraphicsCommandList* l, void*, u64 value) -> std::expected<void, std::string> {
+    c.run_own = [](ID3D12GraphicsCommandList* l, void*, u64 value) -> fg::RunResult {
       g_said.push_back("run " + n(l) + " " + std::to_string(value));
-      return {};
+      return {fg::Submission::Tracked, {}};
     };
     c.back_buffer = [](void*) -> std::expected<ID3D12Resource*, std::string> { return ptr<ID3D12Resource>(9); };
     c.barrier = [](ID3D12GraphicsCommandList*, ID3D12Resource* r, i32 before, i32 after) {
@@ -150,6 +150,10 @@ TEST(dlssfg_presenting_catch_up_and_a_bounded_wait) {
   CK(s.presented.load() == 0);  // no pictures yet: nothing shown
   CK(p->run("a", [](ID3D12GraphicsCommandList*, gpu::cardzones::OwnerLanded&) {}));
   // The fence never passes 1: the wait ends after 2 s of the clock.
-  p->wait();
+  CK(!p->wait());
   CK(g_clock >= 2'000'000'000 && g_clock < 2'000'300'000);
+  g_completed = ~u64{0};
+  CK(!p->wait());
+  g_completed = 1;
+  CK(p->wait());
 }

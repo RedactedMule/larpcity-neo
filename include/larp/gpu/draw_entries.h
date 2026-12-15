@@ -71,11 +71,11 @@ template <class A>
 template <class A, class Views>
 [[nodiscard]] std::optional<u32> null_constants_by(A& a, Views& list_views, usize heap_key) {
   const auto key = std::pair<u64, u64>{heap_key, 0};
-  if (const auto it = list_views.find(key); it != list_views.end()) return it->second;
+  if (const u32* v = list_views.find(key)) return *v;
   const std::optional<u32> index = a.single();
   if (!index) return std::nullopt;
   a.null_raw_at(*index);
-  list_views.emplace(key, *index);
+  list_views.try_emplace(key, *index);
   return index;
 }
 
@@ -243,6 +243,11 @@ template <class A, class S>
                                               const descriptor::host::HostHeap& host, usize heap_key,
                                               bool staged_here, u64 handle, ViewKind kind, bool read,
                                               std::optional<std::pair<Own, u32>> kept);
+[[nodiscard]] std::optional<Entry> list_entry_with_record(State& state, const HostList* list, std::optional<u32> title,
+                                                          const descriptor::host::HostHeap& host, usize heap_key,
+                                                          bool staged_here, u64 handle,
+                                                          const std::array<u64, 4>* pre_record, ViewKind kind,
+                                                          bool read, std::optional<std::pair<Own, u32>> kept);
 // Fills ListsHooks' list_entry, single, view_entry and twin_entry with the
 // above (the table's other entries stay).
 void install_entries() noexcept;

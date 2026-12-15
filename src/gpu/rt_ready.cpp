@@ -6,6 +6,10 @@
 #include <mutex>
 #include <vector>
 
+#if defined(_M_X64) || defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
+
 namespace larp::gpu::rt {
 
 namespace {
@@ -24,6 +28,34 @@ void name(const HostRef& b, const char* text) {
 
 void note_buffer(const char* what, const HostRef& b, u64 size) {
   if (pool_calls().note_buffer != nullptr) pool_calls().note_buffer(what, b, size);
+}
+
+struct Counts {
+  HostRef buffer;
+  u64 gpu;
+};
+
+// Both mappings are UAVs in COMMON. Initialize once, before Ready publishes either root address.
+std::optional<Counts> make_counts(bool on_card) {
+  const auto allocate = on_card ? g_calls.card_buffer : g_calls.shared_buffer;
+  if (allocate == nullptr) return std::nullopt;
+  auto mapped = allocate(kCountsBytes);
+  if (!mapped || !mapped->first || !mapped->second) return std::nullopt;
+  HostRef& buffer = mapped->first;
+  if (on_card && (!pool_calls().width || pool_calls().width(buffer) < kCountsBytes)) return std::nullopt;
+  const u64 gpu = gpu_of(buffer);
+  if (!gpu || gpu % kCountsAlignment != 0 || gpu > ~u64{0} - (kCountsBytes - 1)) return std::nullopt;
+  name(buffer, "host ray tracing counts");
+  std::memset(mapped->second, 0, static_cast<usize>(kCountsBytes));
+  // Drain the card mapping's write-combined stores before another thread can submit work against it.
+  if (on_card) {
+#if defined(_M_X64) || defined(__x86_64__)
+    _mm_sfence();
+#else
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+  }
+  return Counts{std::move(buffer), gpu};
 }
 
 // READY: made once; `g_made` set once it holds its answer.
@@ -85,7 +117,7 @@ std::optional<Ready> make_ready() {
   if (!device) return std::nullopt;
   std::optional<Pass> decode = pass(host, "packed indices", kDecode, kDecodeRoot);
   if (!decode) return std::nullopt;
-  std::optional<Pass> positions = pass(host, "quantised positions", kPositions, kDecodeRoot);
+  std::optional<Pass> positions = pass(host, "quantised positions", kPositions, kPositionsRoot);
   if (!positions) return std::nullopt;
   const u64 size = pool_bytes();
   std::optional<Copies> copies = make_copies(host, size);
@@ -94,25 +126,24 @@ std::optional<Ready> make_ready() {
     return std::nullopt;
   }
   if (g_calls.said_on != nullptr) g_calls.said_on(size >> 20);
-  const u32 dwords = kCountsDwords;
-  if (g_calls.shared_buffer == nullptr) return std::nullopt;
-  std::optional<std::pair<HostRef, u8*>> shared = g_calls.shared_buffer(u64{dwords} * 4);
-  if (!shared) return std::nullopt;
-  HostRef counts = std::move(shared->first);
-  name(counts, "host ray tracing counts");
-  std::memset(shared->second, 0, usize{dwords} * 4);
+  std::optional<Counts> counts;
+  if (!shader::emit::sites::counted() && g_calls.counts_on_card && g_calls.counts_on_card()) {
+    counts = make_counts(true);
+    if (g_calls.said_card_counts) g_calls.said_card_counts(counts.has_value());
+  }
+  if (!counts) counts = make_counts(false);
+  if (!counts) return std::nullopt;
   HostRef empty = make_empty(device);
   if (!empty) return std::nullopt;
   const u64 empty_gpu = gpu_of(empty);
-  const u64 counts_gpu = gpu_of(counts);
   Ready r;
   r.device = std::move(device);
   r.decode = std::move(*decode);
   r.positions = std::move(*positions);
   r.empty = std::move(empty);
   r.empty_gpu = empty_gpu;
-  r.counts = std::move(counts);
-  r.counts_gpu = counts_gpu;
+  r.counts = std::move(counts->buffer);
+  r.counts_gpu = counts->gpu;
   r.copies = std::move(*copies);
   return r;
 }
@@ -200,6 +231,27 @@ HostRef buffer(u64 size, u32 state, const char* what) {
   c(kCNoMemory).fetch_add(1, std::memory_order_relaxed);
   if (g_calls.said_no_buffer != nullptr) g_calls.said_no_buffer(r.error(), size);
   return nullptr;
+}
+
+Compiled detail::compile_compatible(std::string_view source, Compiled (*compile)(std::string_view)) {
+  Compiled compiled = compile(source);
+  // Some vkd3d compilers reject RWByteAddressBuffer.InterlockedAdd.
+  // The instances pass binds u1 directly to the first miss counter, so byte offset 0 is uint index 0.
+  // Keep the normal source and its diagnostic unless this single alternate compiles successfully.
+  if (compiled.failed && source == kInstances) {
+    constexpr std::string_view decl = "RWByteAddressBuffer misses : register(u1);";
+    constexpr std::string_view add = "misses.InterlockedAdd(0, 1u, was);";
+    const auto declaration = source.find(decl);
+    const auto call = source.find(add);
+    if (declaration < call && call != std::string_view::npos) {
+      std::string indexed(source);
+      indexed.replace(call, add.size(), "InterlockedAdd(misses[0], 1u, was);");
+      indexed.replace(declaration, decl.size(), "RWStructuredBuffer<uint> misses : register(u1);");
+      Compiled retry = compile(indexed);
+      if (!retry.failed && retry.code) compiled = std::move(retry);
+    }
+  }
+  return compiled;
 }
 
 std::optional<Pass> pass(const HostRef& device, const char* what, std::string_view source, const RootShape& shape) {

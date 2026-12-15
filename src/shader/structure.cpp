@@ -54,6 +54,20 @@ void BoolTable::insert(u32 a, u32 b, u32 c, Bool result) {
   dest = {a, b, c, result};
 }
 
+void IteCache::insert(u32 f, u32 g, u32 h, Bool r) {
+  // (the table grows, keeping its results, while it is an eighth full, up to its cap: a larger one forgets less)
+  ++stored_;
+  if (stored_ * 8 > slots_.size() && slots_.size() < kMax) {
+    std::vector<Slot> old(std::min(slots_.size() * 4, kMax), Slot{kEmpty, kEmpty, kEmpty, kEmpty});
+    slots_.swap(old);
+    for (const Slot& e : old) {
+      if (e.f != kEmpty) slots_[slot(e.f, e.g, e.h, slots_.size())] = e;
+    }
+    stored_ = 0;
+  }
+  slots_[slot(f, g, h, slots_.size())] = Slot{f, g, h, r.id};
+}
+
 usize HashAtom::operator()(const Atom& a) const noexcept {
   u64 h = 0;
   for (const u64 n : {u64{a.kind}, u64{a.value.id}, u64{a.high.id}, a.constant})
@@ -246,9 +260,46 @@ Bool Bools::atom(const Atom& atom, usize born) {
   return mk(it->second, kFalse, kTrue);
 }
 
+namespace {
+constexpr u32 kNodeBits = 21;  // kMaxNodes = 1 << 21
+static_assert(kMaxNodes == usize{1} << kNodeBits);
+// The hash of a node for unique_: its low bits pick the first slot, its top bits go into the slot.
+inline u64 unique_hash(u32 v, u32 lo, u32 hi) noexcept {
+  // (node numbers fit in kNodeBits; a variable past the bits left only shares a hash)
+  u64 k = u64{lo} | u64{hi} << kNodeBits | u64{v} << (2 * kNodeBits);
+  // MurmurHash3's finalizer: every bit of the key moves every bit of the hash.
+  k = (k ^ (k >> 33)) * 0xFF51'AFD7'ED55'8CCDull;
+  k = (k ^ (k >> 33)) * 0xC4CE'B9FE'1A85'EC53ull;
+  return k ^ (k >> 33);
+}
+inline u32 unique_slot(u64 h, u32 b) noexcept { return static_cast<u32>(h >> (32 + kNodeBits)) << kNodeBits | b; }
+}  // namespace
+
+void Bools::remake_unique(usize slots) {
+  unique_.assign(slots, 0);
+  const usize mask = slots - 1;
+  for (usize b = 2; b < nodes_.size(); ++b) {
+    const auto [v, lo, hi] = nodes_[b];
+    const u64 h = unique_hash(v, lo.id, hi.id);
+    usize at = static_cast<usize>(h) & mask;
+    while (unique_[at] != 0) at = (at + 1) & mask;
+    unique_[at] = unique_slot(h, static_cast<u32>(b));
+  }
+}
+
 Bool Bools::mk(u32 v, Bool lo, Bool hi) {
   if (lo == hi) return lo;
-  if (const auto hit = unique_.find(v, lo.id, hi.id)) return *hit;
+  const u64 h = unique_hash(v, lo.id, hi.id);
+  const u32 tag = unique_slot(h, 0);
+  const usize mask = unique_.size() - 1;
+  usize at = static_cast<usize>(h) & mask;
+  for (;;) {
+    const u32 slot = unique_[at];
+    if (slot == 0) break;
+    const u32 b = slot & ((u32{1} << kNodeBits) - 1);
+    if ((slot ^ b) == tag && nodes_[b] == Node{v, lo, hi}) return Bool{b};
+    at = (at + 1) & mask;
+  }
   if (nodes_.size() >= kMaxNodes) {
     // The caller fails once it sees `overflow`.
     overflow_ = true;
@@ -256,7 +307,11 @@ Bool Bools::mk(u32 v, Bool lo, Bool hi) {
   }
   const Bool b{static_cast<u32>(nodes_.size())};
   nodes_.emplace_back(v, lo, hi);
-  unique_.insert(v, lo.id, hi.id, b);
+  if (2 * (nodes_.size() - 2) > unique_.size()) {
+    remake_unique(2 * unique_.size());
+  } else {
+    unique_[at] = unique_slot(h, b.id);
+  }
   return b;
 }
 
@@ -343,8 +398,7 @@ bool Bools::meet_in(usize at, std::vector<u32>& work, usize& budget, Meets& seen
     }
   }
   work.resize(end);
-  const auto first = work.begin() + static_cast<std::ptrdiff_t>(at);
-  if (seen.none.contains(std::vector<u32>(first, work.end()))) {
+  if (seen.none.contains(std::span<const u32>(work.data() + at, end - at))) {
     work.resize(at);
     return false;
   }

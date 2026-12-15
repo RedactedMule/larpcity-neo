@@ -23,6 +23,7 @@
 #include "larp/gpu/descriptor_stage.h"
 #include "larp/gpu/frame.h"
 #include "larp/gpu/texevents.h"
+#include "larp/gpu/texevents_slots.h"
 
 namespace larp::gpu::texevents {
 
@@ -365,24 +366,25 @@ bool give_up_hold(u64 handle) {
   return true;
 }
 
-Found find(const Registry& r, const descriptor::View& view) {
+Found find(const Registry& r, const descriptor::Placed& p, u64 at, const resource::Words& key,
+           std::shared_ptr<Hosted>* fresh = nullptr) {
+  const auto e = r.entries.find(at);
+  const bool matches = e != r.entries.end() && e->second.key == key;
+  // A matching texture still governs the hold even when its levels cannot
+  // be mapped to this view. Take both from the same entry under the lock.
+  if (fresh != nullptr && matches) *fresh = e->second.hosted;
   Found none;
-  const descriptor::Placed* const p = placed_view(view);
-  if (p == nullptr) return none;
-  const u64 at = detail::address(p->desc);
   if (at == 0) {
     none.miss = Miss::NoMemory;
     return none;
   }
-  const resource::Words key = resource::placed_desc_key(p->resource);
-  const auto e = r.entries.find(at);
   if (e == r.entries.end()) {
     none.miss = descriptor::mip_is_handle(at) ? Miss::Creation : Miss::NoEntry;
     return none;
   }
-  if (e->second.key != key) return none;
+  if (!matches) return none;
   Found found;
-  std::copy_n(p->desc.begin(), 10, found.words.begin());
+  std::copy_n(p.desc.begin(), 10, found.words.begin());
   const Shape& s = *e->second.shape;
   if (s.held > 0 && !detail::from_level(found.words, s.base, s.held, s.levels)) return none;
   found.hosted = e->second.hosted;
@@ -402,7 +404,9 @@ void read_late(Late& late, bool by_drain);
 struct TextureThread {
   std::mutex mu;
   std::condition_variable wake;
-  std::deque<std::shared_ptr<Late>> work;
+  // Queue::uploads owns the pending reads. A drain may finish one
+  // before the worker gets here. Avoid keeping its texture alive.
+  std::deque<std::weak_ptr<Late>> work;
   bool running = false;
 };
 
@@ -420,10 +424,10 @@ void send_late(const std::shared_ptr<Late>& late) {
           {
             std::unique_lock lock(t->mu);
             t->wake.wait(lock, [t] { return !t->work.empty(); });
-            next = std::move(t->work.front());
+            next = t->work.front().lock();
             t->work.pop_front();
           }
-          read_late(*next, false);
+          if (next) read_late(*next, false);
         }
       }).detach();
       t->running = true;
@@ -824,8 +828,13 @@ std::optional<bool> peek_ready(const descriptor::View& view) {
 }
 
 Found lookup(const descriptor::View& view) {
+  const descriptor::Placed* const p = placed_view(view);
+  if (p == nullptr) return {};
+  const u64 address = detail::address(p->desc);
+  if (address == 0) return Found{nullptr, {}, Miss::NoMemory};
+  const resource::Words key = resource::placed_desc_key(p->resource);
   const std::lock_guard lock(g_registry_mu);
-  return find(g_registry, view);
+  return find(g_registry, *p, address, key);
 }
 
 void unshown(u64 handle) {
@@ -864,24 +873,27 @@ Hold hold(u64 handle, u64 key, const descriptor::View& view, bool) {
     Registry& r = g_registry;
     // What the slot is made of if it is made: read under the lock the
     // decision is taken under.
-    texture = find(r, view);
+    texture = find(r, *p, address, new_key, &fresh);
     // What the slot shows: a texture of the registry, or one whose memory
     // the title released since, which the slot shows until it is made again
     // or its lists have finished.
     std::optional<std::pair<Shown, std::shared_ptr<Hosted>>> showing;
-    if (const auto s = r.by_handle.find(handle); s != r.by_handle.end()) {
-      if (const auto slots = r.by_address.find(s->second.address); slots != r.by_address.end())
-        for (const auto& [h, old] : slots->second)
-          if (h == handle) {
-            showing.emplace(s->second, old);
-            break;
-          }
+    const auto slot = r.by_handle.find(handle);
+    Slots* same = nullptr;
+    Slots::iterator hit;
+    if (slot != r.by_handle.end()) {
+      if (const auto slots = r.by_address.find(slot->second.address); slots != r.by_address.end()) {
+        auto& items = slots->second;
+        hit = std::find_if(items.begin(), items.end(), [handle](const auto& x) { return x.first == handle; });
+        if (hit != items.end()) {
+          showing.emplace(slot->second, hit->second);
+          if (slot->second.address == address) same = &items;
+        }
+      }
     } else {
       released = true;
       if (const auto l = r.lingering.find(handle); l != r.lingering.end()) showing = l->second;
     }
-    if (const auto e = r.entries.find(address); e != r.entries.end() && e->second.key == new_key)
-      fresh = e->second.hosted;
     if (!fresh) {
       released = released && showing.has_value();
       // (Kept on the released texture; else made null.)
@@ -909,7 +921,16 @@ Hold hold(u64 handle, u64 key, const descriptor::View& view, bool) {
       // HeldSlot on what it shows (below), or made of `texture` and noted so.
       if (showed != kShowedSame) early = exposure(*fresh);
       keep = early.has_value() && (showed == kShowedInPlace || showed == kShowedMoved || showed == kShowedNothing);
-      if (!keep) r.show(handle, view, texture);
+      if (!keep && same && texture.ok()) {
+        // Both indexes are stable under the registry lock. Replacing an
+        // existing record still moves this handle to the end in drain order.
+        slot->second.key = new_key;
+        std::copy_n(p->desc.begin(), 10, slot->second.view.begin());
+        hit->second = texture.hosted;
+        if (hit + 1 != same->end()) std::rotate(hit, hit + 1, same->end());
+      } else if (!keep) {
+        r.show(handle, view, texture);
+      }
     }
   }
   std::unique_lock held(g_held_mu, std::defer_lock);
@@ -1143,6 +1164,14 @@ void handle_sent(u64 handle, const std::shared_ptr<Hosted>& hosted) {
   if (made) told(handle);
 }
 
+std::vector<u64> slots_showing_batch(std::span<const u64> addresses) {
+  if (addresses.empty()) return {};
+  // Each handle occurs at most once across all address lists.
+  if (addresses.size() == 1) return slots_showing(addresses.front());
+  const std::lock_guard lock(g_registry_mu);
+  return detail::collect_slots_showing(addresses, g_registry.by_address);
+}
+
 std::vector<u64> slots_showing(u64 address) {
   std::vector<u64> out;
   const std::lock_guard lock(g_registry_mu);
@@ -1211,9 +1240,15 @@ std::optional<Drained> take() {
     Late& late = *p.late;
     late.hosted->queued.fetch_sub(1, kRelaxed);
     Upload upload;
-    upload.hosted = late.hosted;
     {
       const std::lock_guard state(late.mu);
+      // A cancelled upload can otherwise make its first allocation at
+      // the drain just to retire it. Keep the normal transitions for
+      // existing textures, readers, slots and surviving registry entries.
+      if (late.state == Bytes::Dropped && p.late.use_count() == 1 && late.hosted.use_count() == 1 &&
+          late.hosted->has_left() && !late.hosted->made())
+        continue;
+      upload.hosted = late.hosted;
       if (late.state == Bytes::Read && late.buffer) {
         upload.from = std::move(late.buffer);
         upload.offset = late.offset;

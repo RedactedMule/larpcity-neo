@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "larp/core/base.h"
+#include "larp/core/containers/flat_map.h"
 #include "larp/gpu/descriptor.h"
 #include "larp/gpu/descriptor_stage.h"
 #include "larp/gpu/list.h"
@@ -387,6 +388,9 @@ struct DrawHooks {
 };
 void set_draw_hooks(const DrawHooks& hooks) noexcept;
 [[nodiscard]] const DrawHooks& draw_hooks() noexcept;
+// Tables may pack their words more tightly only for the standard host allocator.
+// Respect a custom scratch hook even when the caller copied the defaults.
+[[nodiscard]] std::optional<ScratchView> table_scratch_view(const HostList* list, u64 len);
 // The commands as D3D12 calls, bufobj's count; the rest left as it is.
 void install_defaults() noexcept;
 // draw.rs in the tables of the modules that ask it (draw_install.cpp):
@@ -429,7 +433,7 @@ struct TableConstants {
 };
 
 struct Built {
-  std::map<u32, TableConstants> constants;
+  FlatMap<u32, TableConstants> constants;
   bool made = false;
   u64 part = 0;
   u64 list = 0;
@@ -671,9 +675,10 @@ struct Span {
 };
 struct PairHash {
   usize operator()(const std::pair<u64, u64>& p) const noexcept {
-    return std::hash<u64>{}(p.first * 0x9e37'79b9'7f4a'7c15ull ^ p.second);
+    return static_cast<usize>(mix64(p.first * 0x9e37'79b9'7f4a'7c15ull ^ p.second));
   }
 };
+using ListViews = FlatMap<std::pair<u64, u64>, u32, PairHash>;
 struct Picks {
   u64 passes = 0;
   u64 seq = 0;
@@ -961,11 +966,11 @@ struct State {
   Seen seen;
   std::unordered_map<RootUavKey, RootSlot, RootUavHash> root_uav_slots;
   std::array<std::vector<SlotTable>, 2> table_slots;
-  std::unordered_map<u32, std::unique_ptr<Built>> persistent;
+  FlatMap<u32, std::unique_ptr<Built>> persistent;
   std::vector<std::unique_ptr<Built>> built_pool;
   std::unique_ptr<Built> lent;
   std::pair<usize, std::vector<u32>> singles;
-  std::unordered_map<std::pair<u64, u64>, u32, PairHash> list_views;
+  ListViews list_views;
   bool tables_gone = false;
   std::vector<UploadBlock> upload_blocks;
   u64 part = 0;
@@ -1003,6 +1008,8 @@ struct State {
   // The block's bytes in the list's upload memory at `address`: (buffer,
   // offset, host address, bytes left).
   [[nodiscard]] std::optional<std::tuple<HostRef, u64, u64, u64>> upload_view(const HostList* list, u64 address);
+  // Same, returning only the host GPU virtual address without copying HostRef.
+  [[nodiscard]] std::optional<u64> upload_view_gpu(const HostList* list, u64 address);
   void reset(usize pipeline_now);
   // What dropping it and taking a new State did, keeping the containers'
   // room: each field in the order of its declaration.

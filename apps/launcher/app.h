@@ -49,12 +49,16 @@ struct State {
   Ini options_ini;
   Options options;
   std::string options_error;
+  // An edit can fail even when the file on disk is valid. Keep retrying and Play available.
+  std::string edit_error;
+  std::string choices_error;
   std::vector<std::string> options_warnings;  // lines of options.ini left out, as the script warns of them
   bool have_settings = false;
   Ini settings_ini;
   std::vector<SettingDef> defs;
 
-  // The player's choices for Play (launcher.ini).
+  // The player's choices for Play and Advanced settings (launcher.ini).
+  Ini launcher_ini;
   Console console = Console::SeriesX;
   Input input = Input::Auto;
   bool intro = false;
@@ -139,6 +143,7 @@ class App {
   void* window = nullptr;  // the owner of the dialogs
 
  private:
+  [[nodiscard]] Result<LaunchPlan> base_plan() const;
   void background(std::function<std::function<void(App&)>()> work);
   void save_choices();
   void set_option(std::string_view key, std::string_view value);

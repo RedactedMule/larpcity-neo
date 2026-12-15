@@ -9,21 +9,19 @@
 // gpu-host-9b2 added copyback's fields (texture_backs, readbacks, readback_backs) and the list's card constants
 // (CardConstants); the methods that fill them are host_backs.cpp's (host_backs.h).
 //
-// Differences from the Rust: Reuse keeps a vector's capacity by its bytes as the Rust; a hash map's or set's "capacity"
-// is its bucket count times the element's size (std::unordered_* grow by buckets, not by slots). keep() AddRefs the
-// object given in place of the Rust's cast to IUnknown (one interface per D3D12 object: the same pointer). Elements of
-// every container go in their order, as the Rust drops them; the maps' and sets' order is unspecified in both.
+// Reuse accounts for vector capacity in bytes and for both entries and metadata in flat maps.
+// keep() AddRefs the supplied object (one interface per D3D12 object). Elements of each vector
+// are dropped in order. The drop order of hash tables is unspecified.
 #pragma once
 
 #include <array>
 #include <functional>
 #include <memory>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "larp/core/base.h"
+#include "larp/core/containers/flat_map.h"
 #include "larp/gpu/copyback.h"
 #include "larp/gpu/fillclose.h"
 #include "larp/gpu/list.h"
@@ -96,7 +94,8 @@ struct RefreshKey {
 };
 struct RefreshKeyHash {
   usize operator()(const RefreshKey& k) const noexcept {
-    return std::hash<usize>{}(k.copy) ^ (std::hash<usize>{}(k.address) * 31) ^ (std::hash<usize>{}(k.len) * 131);
+    // Aligned addresses need entropy in the low bits of a power-of-two table.
+    return static_cast<usize>(mix64(k.copy ^ mix64(k.address ^ mix64(k.len))));
   }
 };
 
@@ -115,19 +114,22 @@ struct Deferred {
   u64 upload_bytes = 0;
   // Host objects the list's commands name, each once (kept_ids: by pointer; also first()'s ids).
   std::vector<IUnknown*> kept;
-  std::unordered_set<usize> kept_ids;
+  FlatMap<usize, u8> kept_ids;
   // Host copies whose card buffer is the layer's that the list reads or writes, each once, by pointer.
-  std::unordered_map<usize, std::shared_ptr<shadow::Shadow>> copies_held;
+  FlatMap<usize, std::shared_ptr<shadow::Shadow>> copies_held;
   // What else the list's commands need alive until it has run.
   std::vector<std::shared_ptr<void>> held;
   // Buffer ranges refreshed since the last title copy (an exact one's len has bit 63 set).
-  std::unordered_set<RefreshKey, RefreshKeyHash> refreshed;
+  FlatMap<RefreshKey, u8, RefreshKeyHash> refreshed;
   // Textures the list has used (first_use).
-  std::unordered_set<usize> textures;
+  FlatMap<usize, u8> textures;
   std::vector<DeferredWrite> writes;
   std::vector<Back> backs;
-  // For copyback: the textures the list moved into a write state, by resource, with their host copies.
-  std::unordered_map<usize, std::shared_ptr<resource::HostTexture>> wrote;
+  // The first host texture written for each title resource key.
+  FlatMap<usize, std::shared_ptr<resource::HostTexture>> wrote;
+  // Only when a key is reused within this list. Named holds the textures
+  // until reset, so remembering other sources needs no extra strong owners.
+  std::vector<std::pair<usize, std::weak_ptr<resource::HostTexture>>> other_texture_writes;
   // For copyback: the copies into textures' readback buffers recorded behind the list's submission, counted once
   // it has run; the ranges of readback objects the list declared written, by copy; the copies of readback objects
   // recorded behind its submission, landed once it has run (gpu-host-9b2).

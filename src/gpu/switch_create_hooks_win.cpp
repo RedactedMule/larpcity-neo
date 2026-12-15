@@ -16,6 +16,7 @@
 #include <dxgi1_6.h>
 
 #include "larp/core/log.h"
+#include "larp/gpu/heaps.h"
 #include "larp/gpu/host.h"
 #include "larp/gpu/host_pure.h"
 #include "larp/gpu/neo_card.h"
@@ -27,16 +28,15 @@ namespace {
 
 namespace blobs = pipeline::blobs;
 
-// NVIDIA's PCI vendor.
-constexpr u32 kNvidia = 0x10de;
-
-// host.rs's create: NVIDIA's graphics stages read user data at rows the driver cannot know (emit's USER_ZERO),
-// whichever way the device was chosen. Before the first shader is looked up (the cache's identity holds it).
+// Record the vendor before the first shader lookup. Missing descriptors
+// take the generic path, including when the callback receives no adapter.
 void adapter_found(void* adapter) {
   DXGI_ADAPTER_DESC1 desc{};
-  const bool nvidia = adapter != nullptr && SUCCEEDED(static_cast<IDXGIAdapter3*>(adapter)->GetDesc1(&desc)) &&
-                      desc.VendorId == kNvidia;
-  shader::emit::set_host_nvidia(nvidia);
+  const bool known = adapter != nullptr && SUCCEEDED(static_cast<IDXGIAdapter3*>(adapter)->GetDesc1(&desc));
+  shader::emit::set_host_vendor(shader::emit::vendor_for_pci(known ? desc.VendorId : 0),
+                                known ? desc.DeviceId : 0);
+  const auto block = heaps::configure_block_size(known ? desc.VendorId : 0, known ? desc.DedicatedVideoMemory : 0);
+  LARP_LOG(Info, "larp_gpu::host", "placed buffer heaps", log_arg("MiB", block >> 20));
 }
 
 // host.rs windows_pipeline_identity: native driver blob compatibility for the adapter the device was made on.

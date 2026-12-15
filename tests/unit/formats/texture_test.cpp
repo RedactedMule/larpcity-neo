@@ -2,13 +2,23 @@
 // the first 300 cases of the refdiff generator (texture_cases.h), each line
 // the exact text the Rust harness printed (see design/PROGRESS.md row 9).
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
+#include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "check.h"
 #include "formats/texture_cases.h"
+#include "larp/core/hash.h"
+#include "larp/core/platform.h"
 #include "larp/formats/texture.h"
 
 using namespace larp;
@@ -197,4 +207,589 @@ TEST(texture_planes_and_formats) {
   REQUIRE(chain.has_value());
   CHECK(chain->planes.size() == 1 && chain->planes[0].layout.mips.size() == 11);
   CHECK(chain->planes[0].layout.mips[0].width == 480 && chain->planes[0].layout.mips[0].height == 270);
+}
+
+// Layout and pitch cases adapted from leixner's Neo PR #201 (c088cd8).
+TEST(texture_thick_3d_mip_chain_shrinks_and_round_trips) {
+  tex::TextureDesc desc;
+  desc.dimension = tex::Dimension::Tex3d;
+  desc.width = desc.height = 128;
+  desc.depth_or_array = 64;
+  desc.mips = 0;  // The full chain.
+  desc.format = 28;  // RGBA8
+  desc.samples = 1;
+  desc.swizzle = tex::Swizzle::k64kbS;
+  const auto made = tex::Texture::make(desc);
+  REQUIRE(made.has_value() && made->planes.size() == 1);
+  const tex::Layout& l = made->planes[0].layout;
+  REQUIRE(l.thick && l.mips.size() == 8);
+  CHECK((l.block == std::array<u32, 3>{32, 32, 16}));
+  CHECK(l.first_tail_mip == 3 && l.alignment == 64 * 1024);
+  CHECK(l.mips[2].offset == 64 * 1024);
+  CHECK(l.mips[1].offset == 128 * 1024);
+  CHECK(l.mips[0].offset == 640 * 1024);
+  REQUIRE(l.size == 4736 * 1024);
+
+  // Fill every level before reading any back so an overlapping mip cannot
+  // pass by reading its own most recent write.
+  std::vector<u8> tiled(static_cast<usize>(l.size));
+  std::array<std::vector<u8>, 8> levels;
+  u64 end = l.size;
+  u64 seed = 17;
+  for (u32 mip = 0; mip < levels.size(); ++mip) {
+    const tex::Mip& m = l.mips[mip];
+    REQUIRE(m.tail.has_value() == (mip >= 3));
+    if (m.tail) {
+      const auto at = l.offset(mip, 0, 0, 0);
+      CHECK(at.has_value() && *at == m.tail->offset);
+    } else {
+      const u64 bytes = u64{m.pitch} * m.rows * m.depth_pitch * 4;
+      CHECK(m.offset >= l.alignment && m.offset + bytes == end);
+      end = m.offset;
+    }
+    const usize row = usize{m.width} * 4, slice = row * m.height;
+    levels[mip].resize(slice * m.depth);
+    for (u8& b : levels[mip]) b = static_cast<u8>(mix64(seed += 0x9e3779b97f4a7c15ULL));
+    REQUIRE(l.tile(tiled, mip, 0, levels[mip], row, slice).has_value());
+  }
+  CHECK(end == l.alignment);
+  for (u32 mip = 0; mip < levels.size(); ++mip) {
+    const tex::Mip& m = l.mips[mip];
+    const usize row = usize{m.width} * 4, slice = row * m.height;
+    std::vector<u8> back(levels[mip].size());
+    REQUIRE(l.detile(tiled, mip, 0, back, row, slice).has_value());
+    CHECK(back == levels[mip]);
+  }
+
+  // Width and height fit from the start. Depth first fits at mip 2.
+  desc.width = desc.height = 16;
+  const auto tall = tex::Texture::make(desc);
+  REQUIRE(tall.has_value() && tall->planes.size() == 1);
+  const tex::Layout& depth = tall->planes[0].layout;
+  REQUIRE(depth.thick && depth.mips.size() == 7);
+  CHECK(depth.first_tail_mip == 2);
+  CHECK(!depth.mips[0].tail && !depth.mips[1].tail && depth.mips[2].tail);
+}
+
+// Compare both copy directions to scalar offsets. A round trip alone
+// would miss a permutation used by both copies. Check padding and guards
+// on both buffers, including the bytes immediately outside the spans.
+TEST(texture_swizzle_matches_scalar_offsets) {
+  using tex::Dimension;
+  using tex::Swizzle;
+  u64 seed = 0xC0457E7AULL;
+  enum class Pitch { Padded, Tight, Upload };
+  const auto verify = [&](const tex::Desc& d, usize extra, Pitch pitch = Pitch::Padded) {
+    const auto made = tex::Layout::make(d);
+    REQUIRE(made.has_value());
+    const tex::Layout& l = *made;
+    REQUIRE(l.addressable());
+    REQUIRE(l.mips.size() == d.mips);
+    const bool volume = d.dimension == Dimension::Tex3d;
+    const usize eb = d.element_bytes;
+    for (const u32 side : l.block) CHECK(std::has_single_bit(side));
+    const usize full = static_cast<usize>(l.size);
+    const usize start = pitch == Pitch::Upload ? 0 : 1;
+    std::vector<u8> source(full + 2);
+    for (u8& b : source) b = static_cast<u8>(mix64(seed += 0x9e3779b97f4a7c15ULL));
+    for (u32 mip = 0; mip < d.mips; ++mip) {
+      const tex::Mip& m = l.mips[mip];
+      const usize resident = static_cast<usize>(l.bytes_from(mip));
+      REQUIRE(resident <= l.size);
+      const auto tiled = std::span<const u8>(source).subspan(start, full);
+      const usize row_bytes = usize{m.width} * eb + extra;
+      const usize row_pitch = pitch == Pitch::Upload ? (row_bytes + 255) / 256 * 256 : row_bytes;
+      const usize depth_pitch = row_pitch * m.height + (pitch == Pitch::Padded ? 7 : 0);
+      for (u32 slice = 0; slice < (volume ? 1u : d.depth); ++slice) {
+        std::vector<u8> linear(depth_pitch * m.depth + 2, 0xA5);
+        std::vector<u8> retiled(full + 2, 0x5A);
+        auto expected_linear = linear;
+        auto expected_tiled = retiled;
+        for (u32 z = 0; z < m.depth; ++z) {
+          for (u32 y = 0; y < m.height; ++y) {
+            const usize row = start + usize{z} * depth_pitch + usize{y} * row_pitch;
+            for (u32 x = 0; x < m.width; ++x) {
+              const auto off = l.offset(mip, x, y, volume ? z : slice);
+              REQUIRE(off.has_value() && *off <= resident && eb <= resident - *off);
+              const usize at = static_cast<usize>(*off);
+              std::memcpy(expected_linear.data() + row + usize{x} * eb, tiled.data() + at, eb);
+              std::memcpy(expected_tiled.data() + start + at, tiled.data() + at, eb);
+            }
+          }
+        }
+        const auto rows = std::span<u8>(linear).subspan(start, linear.size() - 2);
+        const auto copy = [&](usize bytes) {
+          const auto out = std::span<u8>(retiled).subspan(start, bytes);
+          REQUIRE(l.detile(tiled.first(bytes), mip, slice, rows, row_pitch, depth_pitch).has_value());
+          CHECK(linear == expected_linear);
+          REQUIRE(l.tile(out, mip, slice, rows, row_pitch, depth_pitch).has_value());
+          CHECK(retiled == expected_tiled);
+        };
+        copy(resident);
+        if (resident < full) {
+          std::fill(linear.begin(), linear.end(), u8{0xA5});
+          std::fill(retiled.begin(), retiled.end(), u8{0x5A});
+          copy(full);
+        }
+      }
+    }
+  };
+
+  for (u32 eb : {1u, 2u, 4u, 8u, 16u}) {
+    for (const auto sw : {Swizzle::k256bS, Swizzle::k256bD, Swizzle::k4kbS, Swizzle::k4kbD,
+                          Swizzle::k64kbS, Swizzle::k64kbD}) {
+      verify(desc_of(Dimension::Tex2d, 128, 64, 1, 1, eb, sw), 0);
+      verify(desc_of(Dimension::Tex2d, 73, 39, 1, 1, eb, sw), 11);
+    }
+    for (const auto sw : {Swizzle::k4kbS, Swizzle::k64kbS})
+      verify(desc_of(Dimension::Tex3d, 35, 19, 19, 4, eb, sw), 3);
+  }
+  auto bc = desc_of(Dimension::Tex2d, 260 * 4, 132 * 4, 1, 5, 16, Swizzle::k64kbD);
+  bc.block = 4;
+  verify(bc, 512);
+  verify(desc_of(Dimension::Tex1d, 137, 1, 3, 3, 4, Swizzle::k4kbS), 3);
+
+  // Tight rows on odd addresses, including an unaligned end of row.
+  verify(desc_of(Dimension::Tex2d, 133, 71, 1, 1, 4, Swizzle::k64kbS), 3, Pitch::Tight);
+  verify(desc_of(Dimension::Tex2d, 37, 19, 1, 2, 4, Swizzle::kLinear), 0, Pitch::Tight);
+  verify(desc_of(Dimension::Tex2d, 128, 64, 1, 2, 4, Swizzle::k64kbS), 0, Pitch::Tight);
+  verify(desc_of(Dimension::Tex2d, 64, 32, 1, 2, 16, Swizzle::k64kbD), 0, Pitch::Tight);
+  verify(desc_of(Dimension::Tex3d, 32, 16, 12, 2, 4, Swizzle::k64kbS), 0, Pitch::Tight);
+
+  // Upload rows align to 256 bytes. Include small tails, multiple array
+  // slices, compressed blocks and rows with two additional alignment units.
+  struct Shape {
+    u32 w, h, depth, mips;
+  };
+  constexpr Shape shapes[] = {{1, 1, 1, 1}, {3, 5, 1, 1}, {13, 7, 1, 4},
+                              {65, 67, 1, 7}, {128, 128, 2, 8}, {260, 132, 1, 5}};
+  for (u32 eb : {1u, 2u, 4u, 8u, 16u}) {
+    const u32 block = eb >= 8 ? 4 : 1;
+    for (const auto sw : {Swizzle::kLinear, Swizzle::k256bS, Swizzle::k256bD, Swizzle::k4kbS,
+                          Swizzle::k4kbD, Swizzle::k64kbS, Swizzle::k64kbD}) {
+      for (const Shape& shape : shapes) {
+        auto d = desc_of(Dimension::Tex2d, shape.w * block, shape.h * block, shape.depth, shape.mips, eb, sw);
+        d.block = block;
+        verify(d, 0, Pitch::Upload);
+      }
+    }
+    for (const auto sw : {Swizzle::k64kbS, Swizzle::k64kbD, Swizzle::k4kbS, Swizzle::k4kbD})
+      verify(desc_of(Dimension::Tex2d, 197, 131, 1, 4, eb, sw), 512, Pitch::Upload);
+    for (const auto sw : {Swizzle::kLinear, Swizzle::k4kbS, Swizzle::k64kbS})
+      verify(desc_of(Dimension::Tex3d, 35, 19, 19, 4, eb, sw), 0, Pitch::Upload);
+  }
+  for (u32 eb : {1u, 4u, 16u})
+    for (const auto sw : {Swizzle::kLinear, Swizzle::k256bS, Swizzle::k4kbS, Swizzle::k64kbS})
+      verify(desc_of(Dimension::Tex1d, 137, 1, 3, 3, eb, sw), 0, Pitch::Upload);
+}
+
+TEST(texture_swizzle_rejects_inconsistent_block_geometry_before_copy) {
+  const auto made = tex::Layout::make(desc_of(tex::Dimension::Tex2d, 32, 32, 1, 1, 4, tex::Swizzle::k4kbS));
+  REQUIRE(made.has_value());
+  std::vector<u8> tiled(static_cast<usize>(made->size), 0x55);
+  std::vector<u8> linear(32 * 32 * 4, 0xAA);
+  for (u32 field = 0; field < 3; ++field) {
+    auto layout = *made;
+    if (field == 0) layout.alignment /= 2;
+    if (field == 1) layout.block[1] *= 2;
+    if (field == 2) layout.desc.element_bytes /= 2;
+    const auto r = layout.detile(tiled, 0, 0, linear, 128, 0);
+    CHECK(!r && r.error().site == tex::kSiteInternal);
+    const auto w = layout.tile(tiled, 0, 0, linear, 128, 0);
+    CHECK(!w && w.error().site == tex::kSiteInternal);
+    CHECK(std::all_of(tiled.begin(), tiled.end(), [](u8 b) { return b == 0x55; }));
+    CHECK(std::all_of(linear.begin(), linear.end(), [](u8 b) { return b == 0xAA; }));
+  }
+}
+
+TEST(texture_volume_depth_pitch_must_cover_the_last_active_row) {
+  using tex::Swizzle;
+  const auto site_of = [](const Result<void>& r) { return r.has_value() ? u16{99} : r.error().site; };
+  const u8 pixels[12] = {1, 2, 0xcc, 0xcc, 3, 4, 5, 6, 0xcc, 0xcc, 7, 8};
+  for (const Swizzle swizzle : {Swizzle::kLinear, Swizzle::k4kbS}) {
+    const auto made = tex::Layout::make(desc_of(tex::Dimension::Tex3d, 2, 2, 2, 2, 1, swizzle));
+    REQUIRE(made.has_value());
+    const tex::Layout& layout = *made;
+    std::vector<u8> tiled(static_cast<usize>(layout.size), 0xaa);
+    u8 back[12];
+    std::memset(back, 0xcc, sizeof back);
+    for (const usize pitch : {usize{0}, usize{5}}) {
+      CHECK(site_of(layout.tile(tiled, 0, 0, pixels, 4, pitch)) == 2);
+      CHECK(std::all_of(tiled.begin(), tiled.end(), [](u8 b) { return b == 0xaa; }));
+      CHECK(site_of(layout.detile(tiled, 0, 0, back, 4, pitch)) == 2);
+      CHECK(std::all_of(std::begin(back), std::end(back), [](u8 b) { return b == 0xcc; }));
+    }
+    // The next slice may start right after the last active pixel.
+    CHECK(layout.tile(tiled, 0, 0, pixels, 4, 6).has_value());
+    CHECK(layout.detile(tiled, 0, 0, back, 4, 6).has_value());
+    CHECK(std::memcmp(back, pixels, 12) == 0);
+    // Mip 1 has one slice and needs no depth pitch.
+    const u8 one[1] = {42};
+    CHECK(layout.tile(tiled, 1, 0, one, 1, 0).has_value());
+    u8 mip[1] = {0};
+    CHECK(layout.detile(tiled, 1, 0, mip, 1, 0).has_value());
+    CHECK(mip[0] == 42);
+  }
+}
+
+namespace larp::tex::detail {
+struct DetileBandsStats {
+  u64 banded_calls = 0;
+  u64 helper_tasks = 0;
+  u64 inline_calls = 0;
+  usize max_active_helpers = 0;
+};
+bool detile_bands_enabled() noexcept;
+void reset_detile_bands_for_tests() noexcept;
+DetileBandsStats detile_bands_stats() noexcept;
+u32 claim_detile_helpers_for_tests(usize want) noexcept;
+void release_detile_helpers_for_tests(u32 mask) noexcept;
+usize active_detile_helpers_for_tests() noexcept;
+Result<void> detile_with_bands(const Layout& layout, std::span<const u8> tiled, u32 mip, u32 slice,
+                               std::span<u8> linear, usize row_pitch, usize depth_pitch, usize max_bands);
+}  // namespace larp::tex::detail
+
+namespace {
+
+void set_detile_bands_env(const char* val) {
+#if defined(_WIN32)
+  _putenv_s("LARP_NEO_DETILE_BANDS", val != nullptr ? val : "");
+#else
+  if (val != nullptr && *val != '\0') {
+    setenv("LARP_NEO_DETILE_BANDS", val, 1);
+  } else {
+    unsetenv("LARP_NEO_DETILE_BANDS");
+  }
+#endif
+  tex::detail::reset_detile_bands_for_tests();
+}
+
+struct DetileBandsEnvGuard {
+  std::string saved;
+  bool had = false;
+
+  DetileBandsEnvGuard() {
+    if (const char* raw = std::getenv("LARP_NEO_DETILE_BANDS")) {
+      saved = raw;
+      had = true;
+    }
+  }
+  ~DetileBandsEnvGuard() { set_detile_bands_env(had ? saved.c_str() : nullptr); }
+};
+
+void fill_prng_bytes(std::span<u8> out, u64 seed) noexcept {
+  u64 s = seed;
+  usize i = 0;
+  for (; i + 8 <= out.size(); i += 8) {
+    const u64 w = mix64(s += 0x9e3779b97f4a7c15ULL);
+    std::memcpy(out.data() + i, &w, 8);
+  }
+  if (i < out.size()) {
+    const u64 w = mix64(s += 0x9e3779b97f4a7c15ULL);
+    std::memcpy(out.data() + i, &w, out.size() - i);
+  }
+}
+
+double percentile_sorted(const std::vector<double>& sorted, double p) noexcept {
+  if (sorted.empty()) return 0.0;
+  const double idx = p * static_cast<double>(sorted.size() - 1);
+  const usize lo = static_cast<usize>(idx);
+  const usize hi = std::min(lo + 1, sorted.size() - 1);
+  const double frac = idx - static_cast<double>(lo);
+  return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+}
+
+}  // namespace
+
+TEST(texture_detile_bands_switch_adherence) {
+  const DetileBandsEnvGuard guard;
+
+  tex::Desc bc7_1m = desc_of(tex::Dimension::Tex2d, 1024, 1024, 1, 1, 16, tex::Swizzle::k64kbS);
+  bc7_1m.block = 4;
+  const auto made_1m = tex::Layout::make(bc7_1m);
+  REQUIRE(made_1m.has_value());
+  REQUIRE(made_1m->size == (u64{1} << 20));
+
+  std::vector<u8> tiled(static_cast<usize>(made_1m->size));
+  fill_prng_bytes(tiled, 0x51a7c0deULL);
+  std::vector<u8> out_off(tiled.size(), 0);
+  std::vector<u8> out_on(tiled.size(), 0);
+
+  // Default (unset): off, zero helper dispatches.
+  set_detile_bands_env(nullptr);
+  CHECK(!tex::detail::detile_bands_enabled());
+  REQUIRE(made_1m->detile(tiled, 0, 0, out_off, 256 * 16, 0).has_value());
+  const auto st_unset = tex::detail::detile_bands_stats();
+  CHECK(st_unset.banded_calls == 0);
+  CHECK(st_unset.helper_tasks == 0);
+  CHECK(st_unset.inline_calls == 0);  // Disabled mode does not update shared counters.
+
+  set_detile_bands_env("0");
+  CHECK(!tex::detail::detile_bands_enabled());
+  set_detile_bands_env(" off ");
+  CHECK(!tex::detail::detile_bands_enabled());
+
+  // Whitespace-trimmed "1" and case-insensitive "on" enable row-band detile.
+  set_detile_bands_env(" 1 ");
+  CHECK(tex::detail::detile_bands_enabled());
+  REQUIRE(made_1m->detile(tiled, 0, 0, out_on, 256 * 16, 0).has_value());
+  const auto st_on = tex::detail::detile_bands_stats();
+  if (std::thread::hardware_concurrency() > 1) {
+    CHECK(st_on.banded_calls == 1);
+    CHECK(st_on.helper_tasks >= 1);
+    CHECK(st_on.inline_calls == 0);
+  } else {
+    CHECK(st_on.banded_calls == 0);
+    CHECK(st_on.inline_calls == 1);
+  }
+  CHECK(blake3_256(out_off) == blake3_256(out_on));
+
+  set_detile_bands_env("\tON\r\n");
+  CHECK(tex::detail::detile_bands_enabled());
+
+  // Below the 1 MiB surface floor (512 KiB BC7), detile stays inline even when =1.
+  tex::Desc bc7_512k = desc_of(tex::Dimension::Tex2d, 1024, 512, 1, 1, 16, tex::Swizzle::k64kbS);
+  bc7_512k.block = 4;
+  const auto made_small = tex::Layout::make(bc7_512k);
+  REQUIRE(made_small.has_value());
+  std::vector<u8> small_tiled(static_cast<usize>(made_small->size), 0x3c);
+  std::vector<u8> small_out(small_tiled.size(), 0);
+  tex::detail::reset_detile_bands_for_tests();
+  set_detile_bands_env("1");
+  REQUIRE(made_small->detile(small_tiled, 0, 0, small_out, 256 * 16, 0).has_value());
+  // Huge row padding does not make this 512 KiB surface extra work.
+  constexpr usize padded_pitch = 16384;
+  std::vector<u8> padded(padded_pitch * 128, 0x5a);
+  REQUIRE(made_small->detile(small_tiled, 0, 0, padded, padded_pitch, 0).has_value());
+  for (usize row = 0; row < 128; ++row) {
+    CHECK(padded[row * padded_pitch] == 0x3c);
+    CHECK(padded[row * padded_pitch + 4095] == 0x3c);
+    CHECK(padded[row * padded_pitch + 4096] == 0x5a);
+  }
+  const auto st_small = tex::detail::detile_bands_stats();
+  CHECK(st_small.banded_calls == 0);
+  CHECK(st_small.helper_tasks == 0);
+}
+
+TEST(texture_detile_bands_blake3_parity_all_bpp_and_unaligned) {
+  const DetileBandsEnvGuard guard;
+  using tex::Dimension;
+  using tex::Swizzle;
+
+  struct CaseSpec {
+    Dimension dim;
+    u32 w;
+    u32 h;
+    u32 d;
+    u32 elem_bytes;
+    u32 block;
+    Swizzle swizzle;
+  };
+
+  // Covers all 5 element sizes (8, 16, 32, 64, 128 bpp), block=1 and block=4,
+  // 4 KiB and 64 KiB Standard/Display swizzles (all 4 StripKinds), odd/unaligned
+  // extents, and thick 3D multi-slice surfaces >= 1 MiB.
+  const CaseSpec cases[] = {
+      {Dimension::Tex2d, 1031, 1029, 1, 1, 1, Swizzle::k64kbS},   // 8 bpp Standard, odd
+      {Dimension::Tex2d, 1103, 997, 1, 1, 1, Swizzle::k4kbD},     // 8 bpp Display SingleRow, odd
+      {Dimension::Tex2d, 1027, 523, 1, 2, 1, Swizzle::k64kbS},    // 16 bpp Standard, odd
+      {Dimension::Tex2d, 733, 751, 1, 2, 1, Swizzle::k64kbD},     // 16 bpp Display, odd
+      {Dimension::Tex2d, 517, 521, 1, 4, 1, Swizzle::k64kbS},     // 32 bpp Standard, odd
+      {Dimension::Tex2d, 531, 509, 1, 4, 1, Swizzle::k64kbD},     // 32 bpp Display, odd
+      {Dimension::Tex2d, 515, 263, 1, 8, 1, Swizzle::k64kbS},     // 64 bpp Standard, odd
+      {Dimension::Tex2d, 2053, 1037, 1, 8, 4, Swizzle::k64kbS},   // 64 bpp BC1 (block=4), odd texels
+      {Dimension::Tex2d, 373, 367, 1, 8, 1, Swizzle::k64kbD},     // 64 bpp Display Rows2x16, odd
+      {Dimension::Tex2d, 259, 261, 1, 16, 1, Swizzle::k64kbS},    // 128 bpp Standard, odd
+      {Dimension::Tex2d, 1037, 1029, 1, 16, 4, Swizzle::k64kbS},  // 128 bpp BC7 (block=4), odd texels
+      {Dimension::Tex2d, 1044, 1036, 1, 16, 4, Swizzle::k64kbD},  // 128 bpp BC7 Display Rows2x32, odd blocks
+      {Dimension::Tex3d, 131, 129, 17, 4, 1, Swizzle::k64kbS},    // 32 bpp 3D thick multi-slab, odd X/Y/Z
+  };
+
+  set_detile_bands_env("1");
+  u64 seed = 0x123456789abcdef0ULL;
+  for (const CaseSpec& c : cases) {
+    tex::Desc d = desc_of(c.dim, c.w, c.h, c.d, 1, c.elem_bytes, c.swizzle);
+    d.block = c.block;
+    const auto made = tex::Layout::make(d);
+    REQUIRE(made.has_value());
+    const tex::Layout& l = *made;
+    const tex::Mip& m = l.mips[0];
+
+    // Add unaligned row_pitch padding, slice padding, and trailing sentinel bytes
+    // so BLAKE3 proves both exact texel bytes and zero out-of-band / padding writes.
+    const usize row_pitch = usize{m.width} * c.elem_bytes + 19;
+    const usize depth_pitch = row_pitch * usize{m.height} + 29;
+    const usize total_buf = depth_pitch * usize{m.depth} + 64;
+
+    std::vector<u8> tiled(static_cast<usize>(l.size));
+    fill_prng_bytes(tiled, seed += 0x9e3779b97f4a7c15ULL);
+
+    std::vector<u8> ref_linear(total_buf, 0xa5);
+    REQUIRE(tex::detail::detile_with_bands(l, tiled, 0, 0, ref_linear, row_pitch, depth_pitch, 1).has_value());
+    const auto ref_hash = blake3_256(ref_linear);
+
+    for (const usize bands : {usize{2}, usize{3}, usize{4}}) {
+      std::vector<u8> cand_linear(total_buf, 0xa5);
+      REQUIRE(tex::detail::detile_with_bands(l, tiled, 0, 0, cand_linear, row_pitch, depth_pitch, bands).has_value());
+      CHECK(blake3_256(cand_linear) == ref_hash);
+    }
+
+    // Also exercise Layout::detile directly under LARP_NEO_DETILE_BANDS=1.
+    std::vector<u8> env_linear(total_buf, 0xa5);
+    REQUIRE(l.detile(tiled, 0, 0, env_linear, row_pitch, depth_pitch).has_value());
+    CHECK(blake3_256(env_linear) == ref_hash);
+  }
+}
+
+TEST(texture_detile_bands_concurrency_and_helper_cap) {
+  const DetileBandsEnvGuard guard;
+  set_detile_bands_env("1");
+
+  tex::Desc bc7_4m = desc_of(tex::Dimension::Tex2d, 2048, 2048, 1, 1, 16, tex::Swizzle::k64kbS);
+  bc7_4m.block = 4;
+  const auto made = tex::Layout::make(bc7_4m);
+  REQUIRE(made.has_value());
+  const tex::Layout& l = *made;
+  const usize pitch = usize{l.mips[0].width} * 16;
+
+  std::vector<u8> tiled(static_cast<usize>(l.size));
+  fill_prng_bytes(tiled, 0xc0ffee42ULL);
+
+  std::vector<u8> ref_out(static_cast<usize>(l.size), 0);
+  REQUIRE(tex::detail::detile_with_bands(l, tiled, 0, 0, ref_out, pitch, 0, 1).has_value());
+  const auto ref_hash = blake3_256(ref_out);
+
+  // 1. Deterministic 3-helper budget test: claiming 8 yields at most 3 helpers,
+  // and a contended detile falls back inline cleanly without blocking.
+  const u32 held = tex::detail::claim_detile_helpers_for_tests(8);
+  CHECK(std::popcount(held) == 3);
+  CHECK(tex::detail::active_detile_helpers_for_tests() == 3);
+  CHECK(tex::detail::claim_detile_helpers_for_tests(2) == 0);
+
+  tex::detail::reset_detile_bands_for_tests();
+  set_detile_bands_env("1");
+  std::vector<u8> fallback_out(static_cast<usize>(l.size), 0);
+  REQUIRE(l.detile(tiled, 0, 0, fallback_out, pitch, 0).has_value());
+  CHECK(blake3_256(fallback_out) == ref_hash);
+  const auto st_fb = tex::detail::detile_bands_stats();
+  CHECK(st_fb.banded_calls == 0);
+  CHECK(st_fb.inline_calls == 1);
+
+  tex::detail::release_detile_helpers_for_tests(held);
+  CHECK(tex::detail::active_detile_helpers_for_tests() == 0);
+
+  // 2. Multi-threaded contention: 6 caller threads detiling 4 MiB BC7 surfaces
+  // simultaneously never exceed the 3-helper cap and all match BLAKE3 100%.
+  tex::detail::reset_detile_bands_for_tests();
+  set_detile_bands_env("1");
+  constexpr usize kCallers = 6;
+  std::atomic<u32> ready{0};
+  std::atomic<u32> go{0};
+  std::atomic<u32> bad{0};
+  std::vector<std::thread> callers;
+  callers.reserve(kCallers);
+  for (usize t = 0; t < kCallers; ++t) {
+    callers.emplace_back([&]() {
+      std::vector<u8> local_out(static_cast<usize>(l.size), 0);
+      ready.fetch_add(1u, std::memory_order_acq_rel);
+      while (go.load(std::memory_order_acquire) == 0u) {
+        thread::wait_on(go, 0u, 10);
+      }
+      for (usize iter = 0; iter < 4; ++iter) {
+        const auto res = l.detile(tiled, 0, 0, local_out, pitch, 0);
+        if (!res.has_value() || blake3_256(local_out) != ref_hash) {
+          bad.fetch_add(1u, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  while (ready.load(std::memory_order_acquire) < kCallers) {
+    thread::wait_on(ready, ready.load(std::memory_order_relaxed), 1);
+  }
+  go.store(1u, std::memory_order_release);
+  thread::wake_all(go);
+  for (std::thread& th : callers) th.join();
+
+  CHECK(bad.load(std::memory_order_relaxed) == 0u);
+  const auto st_mt = tex::detail::detile_bands_stats();
+  CHECK(st_mt.max_active_helpers <= 3);
+  CHECK(st_mt.banded_calls + st_mt.inline_calls == kCallers * 4);
+}
+
+TEST(texture_detile_bands_abba_benchmark) {
+  const DetileBandsEnvGuard guard;
+
+  struct BenchSurface {
+    const char* label;
+    u32 texels;
+    usize expected_bytes;
+  };
+  const BenchSurface surfaces[] = {
+      {"4MiB-BC7-2048x2048", 2048, usize{4} << 20},
+      {"16MiB-BC7-4096x4096", 4096, usize{16} << 20},
+  };
+
+  constexpr usize kRounds = 7;  // 7x ABBA = 14 paired A legs + 14 paired B legs
+  for (const BenchSurface& s : surfaces) {
+    tex::Desc d = desc_of(tex::Dimension::Tex2d, s.texels, s.texels, 1, 1, 16, tex::Swizzle::k64kbS);
+    d.block = 4;
+    const auto made = tex::Layout::make(d);
+    REQUIRE(made.has_value());
+    const tex::Layout& l = *made;
+    REQUIRE(l.size == s.expected_bytes);
+    const usize pitch = usize{l.mips[0].width} * 16;
+
+    std::vector<u8> tiled(s.expected_bytes);
+    fill_prng_bytes(tiled, 0x77aa55cc00ULL ^ s.expected_bytes);
+    std::vector<u8> out_a(s.expected_bytes, 0);
+    std::vector<u8> out_b(s.expected_bytes, 0);
+
+    // Warm up both paths (starts persistent helper threads before timing).
+    set_detile_bands_env("0");
+    REQUIRE(l.detile(tiled, 0, 0, out_a, pitch, 0).has_value());
+    set_detile_bands_env("1");
+    REQUIRE(l.detile(tiled, 0, 0, out_b, pitch, 0).has_value());
+    CHECK(blake3_256(out_a) == blake3_256(out_b));
+
+    std::vector<double> samples_a;
+    std::vector<double> samples_b;
+    samples_a.reserve(kRounds * 2);
+    samples_b.reserve(kRounds * 2);
+
+    const auto measure_leg = [&](usize bands, std::span<u8> out) -> double {
+      const u64 t0 = thread::now_ns();
+      const auto r = tex::detail::detile_with_bands(l, tiled, 0, 0, out, pitch, 0, bands);
+      const u64 t1 = thread::now_ns();
+      CHECK(r.has_value());
+      return static_cast<double>(t1 - t0) / 1000.0;
+    };
+
+    tex::detail::reset_detile_bands_for_tests();
+    for (usize round = 0; round < kRounds; ++round) {
+      samples_a.push_back(measure_leg(1, out_a));
+      samples_b.push_back(measure_leg(4, out_b));
+      samples_b.push_back(measure_leg(4, out_b));
+      samples_a.push_back(measure_leg(1, out_a));
+    }
+    CHECK(blake3_256(out_a) == blake3_256(out_b));
+    const auto st = tex::detail::detile_bands_stats();
+    CHECK(st.banded_calls == kRounds * 2);
+    CHECK(st.helper_tasks > 0);
+
+    std::sort(samples_a.begin(), samples_a.end());
+    std::sort(samples_b.begin(), samples_b.end());
+    const double med_a = percentile_sorted(samples_a, 0.50);
+    const double iqr_a = percentile_sorted(samples_a, 0.75) - percentile_sorted(samples_a, 0.25);
+    const double med_b = percentile_sorted(samples_b, 0.50);
+    const double iqr_b = percentile_sorted(samples_b, 0.75) - percentile_sorted(samples_b, 0.25);
+    const double gib = static_cast<double>(s.expected_bytes) / static_cast<double>(usize{1} << 30);
+    const double gib_s_a = med_a > 0.0 ? (gib / (med_a * 1e-6)) : 0.0;
+    const double gib_s_b = med_b > 0.0 ? (gib / (med_b * 1e-6)) : 0.0;
+    const double speedup = med_b > 0.0 ? (med_a / med_b) : 0.0;
+
+    std::printf(
+        "  [detile-bands 7x ABBA] %s: A(1-band)=%.1f us (IQR %.1f, %.2f GiB/s) vs "
+        "B(4-bands)=%.1f us (IQR %.1f, %.2f GiB/s) -> %.2fx\n",
+        s.label, med_a, iqr_a, gib_s_a, med_b, iqr_b, gib_s_b, speedup);
+  }
 }

@@ -325,6 +325,8 @@ rt::JobCalls job_stand_ins() {
 
 rt::RecordCalls record_stand_ins() {
   rt::RecordCalls c;
+  // The synthetic allocator has no arena boundaries. Reserved spans still apply.
+  c.build_room = [](u64, const rt::HostRef&) { return ~u64{0}; };
   c.buffer = [](u64 size, u32 state, const char* what) -> rt::HostRef {
     say(" M{}.{:x}.{}", size, state, what);
     if (r(8) == 0) {

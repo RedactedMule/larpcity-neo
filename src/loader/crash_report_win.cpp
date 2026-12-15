@@ -348,10 +348,13 @@ std::string_view export_named(uptr base, u32 start) noexcept {
 // executable the game tables' entry (the function it is in, else an
 // instruction of that function the tables name, else the nearest entry
 // below); for any other module the export its function starts at.
-void put_name(Text& t, const Where& w, uptr address) noexcept {
+// Use the instruction for the name and the saved address for the offsets,
+// even when it is just past the end of the function.
+void put_name(Text& t, const Where& w, uptr address, uptr instruction) noexcept {
   if (w.base == 0) return;
   const u32 rva = static_cast<u32>(address - w.base);
-  const std::optional<u32> start = function_start(address);
+  const u32 at = static_cast<u32>(instruction - w.base);
+  const std::optional<u32> start = function_start(instruction);
   if (w.owner != Owner::Title) {
     if (!start) return;
     const std::string_view name = export_named(w.base, *start);
@@ -360,11 +363,11 @@ void put_name(Text& t, const Where& w, uptr address) noexcept {
   }
   const std::vector<Site>* sites = g_sites.load(std::memory_order_acquire);
   if (sites == nullptr || sites->empty()) return;
-  // The last entry at or below the address.
-  auto after = std::upper_bound(sites->begin(), sites->end(), rva, [](u32 v, const Site& s) { return v < s.rva; });
+  // The last entry at or below the instruction.
+  auto after = std::upper_bound(sites->begin(), sites->end(), at, [](u32 v, const Site& s) { return v < s.rva; });
   if (after == sites->begin()) return;
-  // A trap names its own address and no other.
-  if ((after - 1)->kind == SiteKind::Trap && (after - 1)->rva == rva) {
+  // A trap names only its own instruction. A caller has yet to reach it.
+  if (instruction == address && (after - 1)->kind == SiteKind::Trap && (after - 1)->rva == rva) {
     t.s("  ").s((after - 1)->name);
     return;
   }
@@ -441,15 +444,18 @@ void put_access_violation(Text& t, const EXCEPTION_RECORD& record) noexcept {
 // The bytes at `at` as hex, as many as the longest x86 instruction (15),
 // but none past the end of `at`'s page: the next page may not be mapped.
 // For an instruction the CPU refused, they name it (0f 01 fd is rdpru),
-// which the address alone does not. `at`'s page is readable.
+// which the address alone does not. Skip bytes lost during reporting.
 void put_instruction_bytes(Text& t, uptr at) noexcept {
   const usize room = 0x1000 - (at & 0xfff);
   const usize n = room < 15 ? room : 15;
-  const u8* bytes = reinterpret_cast<const u8*>(at);
+  u8 bytes[15];
+  if (!detail::read_bytes_if_readable(at, {bytes, n})) return;
+  t.s(" (code ");
   for (usize i = 0; i < n; ++i) {
     if (i != 0) t.c(' ');
     t.byte(bytes[i]);
   }
+  t.c(')');
 }
 
 // `thread 4660 "title-main"`; a thread without a name gets where it started.
@@ -683,19 +689,23 @@ void write_title_said(const Sink& sink, u32 to) noexcept {
 
 void write_frames(const Sink& sink, u32 to, const CONTEXT& context, uptr low, uptr high) noexcept {
   g_frames.clear();
+  u64 callers = 0;
   if (low < high) {
-    unwind_into(context, low, high, g_frames);
+    unwind_into(context, low, high, g_frames, &callers);
   } else {
     g_frames.push_back(context.Rip);
   }
   Text t;
   for (usize i = 0; i < g_frames.size(); ++i) {
     const uptr address = static_cast<uptr>(g_frames[i]);
-    const Where w = where(address);
+    // A return address can be the next function or a known trap. The
+    // preceding byte belongs to the call, even at a module boundary.
+    const uptr instruction = (callers & (u64{1} << i)) != 0 ? address - 1 : address;
+    const Where w = where(instruction);
     t.s("  #").d(i).s(i < 10 ? "  " : " ");
     put_location(t, w, address);
     t.s(owner_tag(w.owner));
-    put_name(t, w, address);
+    put_name(t, w, address, instruction);
     sink.line(to, t);
   }
 }
@@ -711,25 +721,50 @@ void write_minidump(const Sink& sink, const detail::Job& job) noexcept {
   if (file.size() < 4 || file.size() + 1 > std::size(path)) return;
   std::memcpy(path, file.data(), file.size() * sizeof(wchar_t));
   std::memcpy(path + file.size() - 4, L".dmp", 5 * sizeof(wchar_t));
-  t.s("minidump    ");
-  put_short_path(t, std::wstring_view(path, file.size()));
-  sink.put(kFile, t.view());
-  t.clear();
-  const HANDLE dump = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+  // Only a completed dump gets the .dmp name. The reporter may time out
+  // during DbgHelp, including after it has already sized the output file.
+  constexpr wchar_t suffix[] = L".partial";
+  wchar_t partial[std::size(path) + std::size(suffix)];
+  std::memcpy(partial, path, file.size() * sizeof(wchar_t));
+  std::memcpy(partial + file.size(), suffix, sizeof(suffix));
+  const HANDLE dump = CreateFileW(partial, GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
   if (dump == INVALID_HANDLE_VALUE) {
-    sink.put(kFile, ": could not be made\n");
+    const DWORD error = GetLastError();
+    t.s("minidump    could not create temporary file (error ").x(error).s(")");
+    sink.line(kFile, t);
     return;
   }
+  sink.put(kFile, "writing optional minidump (.partial files are unfinished)\n");
+  if (sink.file != INVALID_HANDLE_VALUE) FlushFileBuffers(sink.file);
   const DumpException exception{job.thread, job.info, FALSE};
   const BOOL ok = g_write_dump(GetCurrentProcess(), GetCurrentProcessId(), dump, kDumpThreadInfo | kDumpIndirectMemory,
                                job.info != nullptr ? &exception : nullptr, nullptr, nullptr);
+  const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
   LARGE_INTEGER size{};
-  GetFileSizeEx(dump, &size);
-  CloseHandle(dump);
-  if (ok != 0) {
-    t.s(" (").d(static_cast<u64>(size.QuadPart) >> 10).s(" KB: threads, stacks and the memory they point at)");
+  const auto read = [&](u64 offset, std::span<u32> words) noexcept {
+    LARGE_INTEGER at{};
+    at.QuadPart = static_cast<LONGLONG>(offset);
+    DWORD received = 0;
+    const DWORD length = static_cast<DWORD>(words.size_bytes());
+    return SetFilePointerEx(dump, at, nullptr, FILE_BEGIN) &&
+           ReadFile(dump, words.data(), length, &received, nullptr) && received == length;
+  };
+  const bool complete = ok && GetFileSizeEx(dump, &size) && size.QuadPart > 0 &&
+                        detail::has_dump_streams(static_cast<u64>(size.QuadPart), read);
+  const BOOL closed = CloseHandle(dump);
+  t.s("minidump    ");
+  if (!ok) {
+    t.s("not written (error ").x(error).s(")");
+  } else if (!complete || !closed) {
+    t.s("incomplete (.partial file, use this text report)");
+  } else if (!MoveFileW(partial, path)) {
+    const DWORD rename_error = GetLastError();
+    t.s("could not finalize .partial file (error ").x(rename_error).s(")");
   } else {
-    t.s(": not written (error ").x(GetLastError()).s(")");
+    put_short_path(t, std::wstring_view(path, file.size()));
+    t.s(" (").d(static_cast<u64>(size.QuadPart) >> 10).s(" KB: threads, stacks and the memory they point at)");
   }
   sink.line(kFile, t);
 }
@@ -827,10 +862,7 @@ void run(const detail::Job& job) noexcept {
         t.s(" (C++ exception metadata unavailable)");
       }
     } else if (code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION) {
-      // The CPU refused the instruction at `at`, so it fetched it.
-      t.s(" (code ");
       put_instruction_bytes(t, at);
-      t.s(")");
     }
     sink.line(kAll, t);
     t.s("  ");
@@ -841,6 +873,10 @@ void run(const detail::Job& job) noexcept {
     }
     put_thread(t, job.thread);
     sink.line(kAll, t);
+    if (job.pipeline[0] != 0) {
+      t.s("  pipeline worker: ").s(job.pipeline.data());
+      sink.line(kAll, t);
+    }
     if (job.early != nullptr) {
       t.s("  written in full as it was raised: ").s(job.early);
       sink.line(kAll, t);
@@ -860,8 +896,12 @@ void run(const detail::Job& job) noexcept {
     // it was.
     if (code == 0x80000003u && job.tls_block != 0) {
       t.s("  the title's thread-local block at ").x(job.tls_block).s(", +0x180 to +0x1c8:");
-      for (uptr offset = 0x180; offset < 0x1D0; offset += 8) {
-        t.c(' ').x(*reinterpret_cast<const u64*>(job.tls_block + offset));
+      // This runs on the reporter thread after the original TLS lookup.
+      u64 words[10];
+      if (detail::read_bytes_if_readable(job.tls_block + 0x180, {reinterpret_cast<u8*>(words), sizeof words})) {
+        for (const u64 word : words) t.c(' ').x(word);
+      } else {
+        t.s(" unavailable");
       }
       sink.line(kAll, t);
     }
@@ -891,9 +931,11 @@ void run(const detail::Job& job) noexcept {
     if (first) {
       sink.put(kFile, "\n");
       write_run(sink);
-      write_minidump(sink, job);
       sink.put(kFile, "\n");
       write_log_lines(sink);
+      // Finish the usable text before an optional, potentially slow dump.
+      sink.put(kFile, "\n");
+      write_minidump(sink, job);
     }
     if (sink.file != INVALID_HANDLE_VALUE) {
       FlushFileBuffers(sink.file);
@@ -1167,6 +1209,7 @@ std::optional<Path> crash_file() {
 namespace detail {
 
 void report(Job& job) noexcept {
+  job.pipeline = pipeline_note;
   const DWORD me = GetCurrentThreadId();
   // The report thread's own fault: nobody is left to write it.
   if (g_worker_id != 0 && me == g_worker_id) return;

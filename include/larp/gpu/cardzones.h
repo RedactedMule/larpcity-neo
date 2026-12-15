@@ -95,6 +95,8 @@ void set_cardzones_calls(const CardzonesCalls& calls) noexcept;
   return value.has_value() && !value->empty() && *value != "0";
 }
 // Whether the card's time is summed by what ran (LARP_CARD_TIMES, read once).
+// 'full' adds queue categories. 'passes' also records every timed name with
+// its queue clock for tools/neo_pass_report.py. Neither is enabled by default.
 [[nodiscard]] bool times() noexcept;
 // Whether lists take timestamps at all in this run.
 [[nodiscard]] inline bool on() noexcept { return kTracy || times(); }
@@ -304,6 +306,8 @@ void landed_on(usize queue, OnList& zones, Sending sent);
 void row_zones(void* row, std::span<const Mark> marks, std::span<const u64> t);
 // times() and the names file are read again at their next ask (the refdiff's cases set them).
 void forget_env() noexcept;
+// Test fixtures use independent clocks. Draining between() preserves the last tick.
+void reset_spans(usize queue) noexcept;
 // str::lines of `text`: split at '\n', a '\r' before it dropped, no last empty line.
 [[nodiscard]] std::vector<std::string_view> lines(std::string_view text);
 // Whether `bytes` are UTF-8 as Rust's String::from_utf8 takes them.

@@ -54,10 +54,12 @@ Touch Touch::of(std::span<const list::HostList* const> runs, std::span<const usi
   Touch t;
   t.from = from;
   for (const list::HostList* list : runs) {
+    t.rt_read |= list->rt_read.load(std::memory_order_relaxed);
+    t.rt_write |= list->rt_write.load(std::memory_order_relaxed);
     {
       const std::lock_guard lock(list->named_mu);
       if (t.textures.empty() && !list->named.empty()) t.textures.reserve(list->named.size());
-      for (const auto& [k, n] : list->named) use_of(t.textures, k).write |= n.write;
+      list->named.for_each([&](const usize& k, const list::Named& n) { use_of(t.textures, k).write |= n.write; });
     }
     {
       const std::lock_guard lock(list->deferred_mu);
@@ -76,7 +78,8 @@ Touch Touch::of(std::span<const list::HostList* const> runs, std::span<const usi
             break;
         }
       }
-      for (const auto& entry : list->deferred.copies_held) t.held.insert(entry.first);
+      list->deferred.copies_held.for_each(
+          [&](const usize& k, const std::shared_ptr<shadow::Shadow>&) { t.held.insert(k); });
     }
     {
       const std::lock_guard lock(list->card_declared_mu);
@@ -135,6 +138,12 @@ template <bool count_pairs>
 Shared compare_touches(const Touch& a, const Touch& b) {
   if (a.textures.size() > b.textures.size()) return compare_touches<count_pairs>(b, a);
   Shared s;
+  // Structure addresses and pooled positions can alias across the two queues.
+  // Read-only traversals can overlap. A writer needs the other queue's last use.
+  s.order = (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read);
+  if constexpr (!count_pairs) {
+    if (s.order) return s;
+  }
   for (const auto& [k, u] : a.textures) {
     const auto it = b.textures.find(k);
     if (it == b.textures.end()) continue;

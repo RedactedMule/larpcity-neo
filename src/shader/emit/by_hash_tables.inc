@@ -419,6 +419,26 @@ inline constexpr u32 kCodeWords9[] = {
     0x4380'0000, // 1d4
     // 1d8 s_nop 0
 };
+// The entries of the fog tile-list bounds check in by_hash::CODE (Rust ebdec909 + 1205bba8).
+// The active lanes hold an unpacked tile coordinate in v0 (x), v5 (y).
+inline constexpr u32 kFogTileBoundsGuard[] = {
+    0x7DA8'000C, // v_cmpx_gt_u32 s12, v0 (x < width)
+    0x7DA8'0A0D, // v_cmpx_gt_u32 s13, v5 (y < height)
+    0xBF88'0016, // s_cbranch_execz 0x7b4 (exit before the atomic and store)
+};
+inline constexpr u32 kCodeWords10[] = {
+    0xBF88'002A,              // s_cbranch_execz 0x7b4 (same exit, after the last barrier)
+    0xF424'0318, 0xFA00'0B90, // s_buffer_load_dwordx2 s[12:13], s[48:51], 0xb90
+    0xBF8C'C07F,              // s_waitcnt lgkmcnt(0)
+};
+inline constexpr u32 kCodeWords11[] = {
+    0xD501'0002, 0x0011'0081, // v_cndmask_b32 v2, 1, 0, s4 (fold the list-select XOR)
+    0xD76F'0000, 0x0415'2100, // v_lshl_or_b32 v0, v0, 16, v5 (pack x:y)
+    0x7E02'0280,              // v_mov_b32 v1, 0 (unused output channel)
+};
+inline constexpr u32 kCodeWords12[] = {
+    0x9304'0D0C, // s_mul_i32 s4, s12, s13 (the list stride)
+};
 inline constexpr Code kCode[] = {
     // CS_DefragHeap_ComputeRelocations: thread groups of 128, two console waves, LDS.
     //
@@ -860,6 +880,51 @@ inline constexpr Code kCode[] = {
         .to = 0x1dc,
         .every_host = true,
         .words = kCodeWords9,
+    },
+    // The reconstruction pass emits a 2x2 block of fog
+    // reconstruction tiles per group. The final group can extend one tile
+    // past the visible grid on either axis. Padding must never take a slot
+    // from either compacted list. Use the same dimensions as the list stride.
+    // A 16384x16384 D3D12 fog image has at most 2048x2048 8x8 tiles,
+    // so even two lists of width*height entries fit signed 32-bit indices.
+    // Keep the last instruction at its original offset: the code is followed
+    // by a PC-relative lookup table read during the preceding texture work.
+    // Adapted from LarpCity v1.3.1, #2998. Neo limits these four rules to AMD.
+    Code{
+        .len = 2240,
+        .fnv = 0x344d'95a2'00f6'26b7,
+        .from = 0x708,
+        .to = 0x718,
+        .every_host = true,
+        .amd_only = true,
+        .words = kCodeWords10,
+    },
+    Code{
+        .len = 2240,
+        .fnv = 0x344d'95a2'00f6'26b7,
+        .from = 0x750,
+        .to = 0x75c,
+        .every_host = true,
+        .amd_only = true,
+        .words = kFogTileBoundsGuard,
+    },
+    Code{
+        .len = 2240,
+        .fnv = 0x344d'95a2'00f6'26b7,
+        .from = 0x76c,
+        .to = 0x780,
+        .every_host = true,
+        .amd_only = true,
+        .words = kCodeWords11,
+    },
+    Code{
+        .len = 2240,
+        .fnv = 0x344d'95a2'00f6'26b7,
+        .from = 0x798,
+        .to = 0x79c,
+        .every_host = true,
+        .amd_only = true,
+        .words = kCodeWords12,
     },
 };
 

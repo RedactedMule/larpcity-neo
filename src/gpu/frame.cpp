@@ -5,9 +5,14 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <utility>
 
 #include "larp/core/log.h"
 #include "larp/core/prof.h"
+
+#if defined(_WIN32)
+#include "larp/gpu/framewaits.h"
+#endif
 
 namespace larp::gpu::frame {
 namespace {
@@ -24,6 +29,11 @@ struct Pace {
 
 std::mutex g_mu;
 std::optional<Pace> g_clock;
+// The title's frame-rate cap as its settings last had it, in frames a second (0: none seen, or no cap), and the
+// interval the title last asked for. Both under g_mu, so a change of one is never overwritten by what was computed
+// before it.
+u32 g_cap = 0;
+nanoseconds g_asked = kSixtieth;
 std::atomic<u64> g_frame{0};
 // Per event kind (origin, vblank, flip and later kinds): the last tick a wait
 // for it ended on.
@@ -36,6 +46,15 @@ std::atomic<u64>& last(u32 kind) { return g_last[std::min<usize>(kind, 2)]; }
 
 void call(const std::atomic<void (*)()>& f) {
   if (const auto p = f.load(std::memory_order_acquire)) p();
+}
+
+// With g_mu held. A repeated request must leave elapsed ticks intact. Restarting
+// an unchanged interval can make a late frame wait another full tick.
+void set_period(nanoseconds interval) {
+  if (g_clock && g_clock->interval == interval) return;
+  u64 first = 0;
+  for (const auto& l : g_last) first = std::max(first, l.load(std::memory_order_relaxed));
+  g_clock = Pace{Clock::now(), interval, first};
 }
 
 }  // namespace
@@ -67,9 +86,27 @@ Next next_tick(u64 first, nanoseconds interval, nanoseconds elapsed, u64 last_ti
   return {tick, nanoseconds(static_cast<i64>(at > e ? at - e : 0))};
 }
 
+nanoseconds paced(nanoseconds asked, u32 cap) noexcept {
+  return cap == 0 || cap > 1'000'000'000u ? asked : nanoseconds(1'000'000'000 / i64{cap});
+}
+
+std::optional<nanoseconds> interval() noexcept {
+  std::lock_guard lock(g_mu);
+  if (!g_clock) return std::nullopt;
+  return g_clock->interval;
+}
+
+std::optional<Clock::time_point> clock_start() noexcept {
+  std::lock_guard lock(g_mu);
+  if (!g_clock) return std::nullopt;
+  return g_clock->start;
+}
+
 void reset() noexcept {
   std::lock_guard lock(g_mu);
   g_clock.reset();
+  g_cap = 0;
+  g_asked = kSixtieth;
   g_frame.store(0);
   for (auto& l : g_last) l.store(0);
 }
@@ -79,12 +116,18 @@ void reset() noexcept {
 Hresult set_interval(const void*, const void*, u32 length, u32, u32) {
   const nanoseconds interval = length == 0 ? nanoseconds(kSixtieth) : nanoseconds(std::chrono::microseconds(length));
   LARP_LOG(Info, "gpu", "frame interval: asked by the title", log_arg("interval_us", interval.count() / 1000));
-  // A new interval starts from now, after the last tick handed out.
-  u64 first = 0;
-  for (const auto& l : g_last) first = std::max(first, l.load(std::memory_order_relaxed));
   std::lock_guard lock(g_mu);
-  g_clock = Pace{Clock::now(), interval, first};
+  g_asked = interval;
+  set_period(detail::paced(g_asked, g_cap));
   return kOk;
+}
+
+void set_cap(u32 fps) {
+  std::lock_guard lock(g_mu);
+  if (std::exchange(g_cap, fps) == fps || !g_clock) return;
+  const nanoseconds interval = detail::paced(g_asked, g_cap);
+  LARP_LOG(Info, "gpu", "frame interval: the title's new cap", log_arg("interval_us", interval.count() / 1000));
+  set_period(interval);
 }
 
 Hresult schedule(const void*, u32, u32, const u8*, u32) { return kOk; }
@@ -95,15 +138,23 @@ Hresult wait(const void*, u32 kind, u32 timeout_ms, const u8*, u32 flags, u64* t
   LARP_ZONE("frame wait");
   const bool origin = kind == kOrigin;
   detail::Next next;
+  nanoseconds interval{};
   {
     std::lock_guard lock(g_mu);
-    if (!g_clock) g_clock = Pace{Clock::now(), nanoseconds(kSixtieth), 0};
-    next = detail::next_tick(g_clock->first, g_clock->interval, Clock::now() - g_clock->start,
+    if (!g_clock) g_clock = Pace{Clock::now(), detail::paced(g_asked, g_cap), 0};
+    interval = g_clock->interval;
+    next = detail::next_tick(g_clock->first, interval, Clock::now() - g_clock->start,
                              last(kind).load(std::memory_order_relaxed));
   }
   u64 tick = next.tick;
   nanoseconds wait = next.wait;
   const nanoseconds limit = std::chrono::milliseconds(timeout_ms);
+#if defined(_WIN32)
+  // Same classification as frame.rs. Use the period sampled with next_tick,
+  // even if a live cap change arrives while the wait runs. The remaining
+  // fraction of a tick does not determine whether the caller is polling.
+  const framewaits::Timed timed(limit < interval ? framewaits::Call::EventPoll : framewaits::Call::EventWait);
+#endif
   // A blocking wait for an event that has happened since the last wait for it
   // ended (a frame took longer than a tick) ends at once, on the tick that
   // passed: sleeping on to the next one cost 17 ms of every 730 ms frame.

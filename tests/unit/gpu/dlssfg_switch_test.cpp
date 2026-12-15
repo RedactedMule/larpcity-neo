@@ -2,13 +2,16 @@
 // is in use changes nothing, a switch off lets it and the inputs go; no fence gives the generator up; the pacer moves
 // the pictures that wait once the card made the first and shows what is due; a resize drops what waits. The calls
 // table saved and restored.
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <expected>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -65,7 +68,7 @@ struct Calls {
     c.reset_list = [](ID3D12GraphicsCommandList*, ID3D12CommandAllocator*) -> std::expected<void, std::string> {
       return {};
     };
-    c.run_own = [](ID3D12GraphicsCommandList*, void*, u64) -> std::expected<void, std::string> { return {}; };
+    c.run_own = [](ID3D12GraphicsCommandList*, void*, u64) -> fg::RunResult { return {fg::Submission::Tracked, {}}; };
     c.back_buffer = [](void*) -> std::expected<ID3D12Resource*, std::string> { return ptr<ID3D12Resource>(9); };
     c.present = [](void* sc, u32) -> i32 {
       g_said.push_back("present " + n(sc));
@@ -191,4 +194,294 @@ TEST(dlssfg_before_resize_drops_what_waits) {
   fg::before_resize();
   std::lock_guard held(s.lock);
   CK(s.dropped.load() == 2 && s.presenting->waiting.empty() && !s.presenting->anchor && s.presenting->anew);
+}
+
+TEST(dlssfg_inflight_resize_and_switch_off_retain_resources_after_the_wait_limit) {
+  for (const bool resize : {false, true}) {
+    for (const bool unavailable : {false, true}) {
+      Calls calls;
+      auto c = fg::dlssfg_calls();
+      c.signal_only = [](void*, u64) {
+        CK(false);  // The original submission already has a signal.
+        return false;
+      };
+      fg::set_dlssfg_calls(c);
+      auto& s = fg::detail::presenting_state();
+      const auto resource = std::make_shared<int>(7);
+      const auto change = [&](u32 n) { return fg::switch_to(s.presenting, ptr(5), {64, 64}, 28, fg::Generator::Fsr, n); };
+      {
+        std::lock_guard held(s.lock);
+        CK(change(1) == 1);
+        REQUIRE(s.presenting);
+        REQUIRE(s.presenting->pictures_for({64, 64}, 28, 1, {}));
+        CK(s.presenting->run("tracked", [](ID3D12GraphicsCommandList*, gpu::cardzones::OwnerLanded&) {}));
+        s.presenting->retire(resource);
+        if (unavailable) g_completed = ~u64{0};
+        if (!resize) CK(change(0) == 0);
+      }
+      if (resize) CK(!fg::before_resize());
+      CK(s.draining.load() && s.presenting && !s.retry_signal);
+      CK(s.uncertain_submissions == 0 && resource.use_count() == 2);
+      {
+        std::lock_guard held(s.lock);
+        REQUIRE(s.presenting);
+        const auto original = s.presenting->pictures;
+        CK(!s.presenting->pictures_for({64, 64}, 28, 1, {}));
+        CK(!s.presenting->pictures_for({128, 64}, 28, 1, {}));
+        CK(original && s.presenting->pictures == original);
+      }
+      int waits = 0;
+      fg::pacer([&](std::unique_lock<std::mutex>& held, std::optional<fg::Nanos> timeout) {
+        CK(held.owns_lock() && !timeout);
+        ++waits;
+        return false;
+      });
+      CK(waits == 1);
+      CK(g_clock == (unavailable ? 0u : 2'000'000'000u));
+      const u64 waited = g_clock;
+      CK(!fg::before_resize() && g_clock == waited);
+      CK(!fg::running() && fg::generated_each() == 0 && resource.use_count() == 2);
+      g_completed = 1;
+      CK(fg::before_resize() && !s.draining.load() && !s.presenting);
+      CK(resource.use_count() == 1 && s.deferred_released == 1);
+      CK(fg::before_resize() && s.deferred_released == 1);
+    }
+  }
+}
+
+TEST(dlssfg_rejected_list_can_be_reused_without_a_recovery_signal) {
+  Calls calls;
+  auto& s = fg::detail::presenting_state();
+  std::lock_guard held(s.lock);
+  const auto change = [&](u32 n) { return fg::switch_to(s.presenting, ptr(5), {64, 64}, 28, fg::Generator::Fsr, n); };
+  CK(change(1) == 1);
+  REQUIRE(s.presenting);
+  const auto record = [](ID3D12GraphicsCommandList*, gpu::cardzones::OwnerLanded&) {};
+  auto c = fg::dlssfg_calls();
+  const auto submit = c.run_own;
+  c.run_own = [](ID3D12GraphicsCommandList*, void*, u64) -> fg::RunResult {
+    return {fg::Submission::NotSubmitted, "rejected before execute"};
+  };
+  c.signal_only = [](void*, u64) {
+    CHECK(false);
+    return false;
+  };
+  fg::set_dlssfg_calls(c);
+  CK(!s.presenting->run("rejected", record));
+  CK(!s.draining.load() && s.presenting->sent == 0 && s.uncertain_submissions == 0);
+  c.run_own = submit;
+  fg::set_dlssfg_calls(c);
+  CK(s.presenting->run("submitted", record));
+  CK(s.presenting->sent == 1 && s.presenting->lists.size() == 1 && !s.draining.load());
+  g_completed = 1;
+  CK(change(0) == 0 && !s.presenting);
+}
+
+TEST(dlssfg_timing_failure_after_signal_keeps_the_original_fence_without_retry) {
+  Calls calls;
+  auto c = fg::dlssfg_calls();
+  c.run_own = [](ID3D12GraphicsCommandList*, void*, u64 target) -> fg::RunResult {
+    CK(target == 1);
+    g_said.emplace_back("execute");
+    return {fg::Submission::Tracked, {}, 0, true};
+  };
+  c.signal_only = [](void*, u64) {
+    g_said.emplace_back("retry");
+    return false;
+  };
+  fg::set_dlssfg_calls(c);
+  auto& s = fg::detail::presenting_state();
+  {
+    std::lock_guard held(s.lock);
+    CK(fg::switch_to(s.presenting, ptr(5), {64, 64}, 28, fg::Generator::Fsr, 1) == 1);
+    REQUIRE(s.presenting);
+    auto& p = *s.presenting;
+    CK(p.run("tracked", [](ID3D12GraphicsCommandList*, gpu::cardzones::OwnerLanded&) {}));
+    CK(p.sent == 1 && p.lists.size() == 1 && p.lists.front().sent == 1);
+    CK(!s.draining.load() && !s.retry_signal && s.uncertain_submissions == 0 && s.recovery_errors == 1);
+  }
+  g_completed = 1;
+  CK(fg::before_resize() && g_clock == 0);
+  CK(std::ranges::count(g_said, std::string("execute")) == 1);
+  CK(std::ranges::count(g_said, std::string("retry")) == 0);
+}
+
+TEST(dlssfg_failed_signal_keeps_back_buffer_and_list_until_device_removal) {
+  Calls calls;
+  auto c = fg::dlssfg_calls();
+  c.run_own = [](ID3D12GraphicsCommandList*, void*, u64) -> fg::RunResult {
+    g_said.emplace_back("execute");
+    return {fg::Submission::Uncertain, "signal failed"};
+  };
+  c.signal_only = [](void* fence, u64 target) {
+    CK(fence == ptr(7) && target == 1);
+    g_said.emplace_back("retry");
+    return false;
+  };
+  c.device_removed = [] {
+    CK(!fg::before_resize());  // A callback cannot re-enter the poll.
+    return false;
+  };
+  c.overlay_shown = [] { return true; };
+  c.overlay_record = [](ID3D12GraphicsCommandList*, ID3D12Resource*, i32, u32, u32) {
+    return std::shared_ptr<void>(ptr(999), [](void*) {
+      if (fg::detail::presenting_state().polling) CK(!fg::before_resize());
+      g_said.emplace_back("panel released");
+    });
+  };
+  c.zones_not_sent = [](gpu::cardzones::OwnerLanded&) { CHECK(false); };
+  fg::set_dlssfg_calls(c);
+  auto& s = fg::detail::presenting_state();
+  {
+    std::lock_guard held(s.lock);
+    CK(fg::switch_to(s.presenting, ptr(5), {64, 64}, 28, fg::Generator::Fsr, 1) == 1);
+    REQUIRE(s.presenting);
+    auto& p = *s.presenting;
+    CK(p.pictures_for({64, 64}, 28, 1, {}));
+    REQUIRE(p.pictures);
+    p.waiting.emplace_back(fg::Instant{}, fg::Shown{false, 0});
+    p.waiting.emplace_back(fg::Instant(fg::Nanos(5'000'000)), fg::Shown{true, 0});
+  }
+  fg::pacer([](std::unique_lock<std::mutex>&, std::optional<fg::Nanos> delay) {
+    CK(!delay);
+    return false;
+  });
+  {
+    std::lock_guard held(s.lock);
+    REQUIRE(s.draining.load() && s.presenting && s.presenting->lists.size() == 1);
+    auto& p = *s.presenting;
+    CK(p.sent == 1 && p.lists[0].sent == 1 && p.waiting.empty() && s.dropped.load() == 1);
+    p.show(fg::Shown{true, 0});
+    CK(!p.run("blocked", [](ID3D12GraphicsCommandList*, gpu::cardzones::OwnerLanded&) {}));
+  }
+  const auto count = [](std::string_view line) { return std::ranges::count(g_said, std::string(line)); };
+  CK(count("execute") == 1 && count("retry") == 0 && count("rel 9") == 0 && count("present 5") == 0);
+  CK(!fg::before_resize() && g_clock == 0 && s.uncertain_submissions == 1);
+  const auto completed = c.fence_completed;
+  c.fence_completed = nullptr;
+  fg::set_dlssfg_calls(c);
+  CK(!fg::before_resize() && count("rel 9") == 0);
+  c.fence_completed = completed;
+  fg::set_dlssfg_calls(c);
+  g_completed = ~u64{0};
+  CK(!fg::before_resize() && count("rel 9") == 0);
+  CK(count("retry") == 1 && count("panel released") == 0);
+  c.device_removed = [] { return true; };
+  fg::set_dlssfg_calls(c);
+  CK(fg::before_resize() && count("rel 9") == 1 && g_clock == 0);
+  CK(count("retry") == 1 && count("panel released") == 1);
+  std::lock_guard held(s.lock);
+  CK(!s.presenting && s.device_lost && s.deferred_released == 1 && !s.draining.load());
+  CK(fg::switch_to(s.presenting, ptr(5), {64, 64}, 28, fg::Generator::Fsr, 1) == 0 && !s.presenting);
+}
+
+TEST(dlssfg_switch_off_keeps_a_failed_catch_up_until_its_own_target_completes) {
+  Calls calls;
+  auto c = fg::dlssfg_calls();
+  c.run_own = [](ID3D12GraphicsCommandList*, void*, u64 target) -> fg::RunResult {
+    if (target == 1) return {fg::Submission::Tracked, {}};
+    CK(target == 2);
+    return {fg::Submission::Uncertain, "catch up signal"};
+  };
+  c.signal_only = [](void* fence, u64 target) {
+    CK(fence == ptr(7) && target == 2);
+    CK(!fg::before_resize());
+    g_said.emplace_back("retry");
+    return true;
+  };
+  fg::set_dlssfg_calls(c);
+  auto& s = fg::detail::presenting_state();
+  auto resource = std::make_shared<int>(1);
+  const auto change = [&](u32 n) { return fg::switch_to(s.presenting, ptr(5), {64, 64}, 28, fg::Generator::Fsr, n); };
+  {
+    std::lock_guard held(s.lock);
+    CK(change(1) == 1);
+    REQUIRE(s.presenting);
+    auto& p = *s.presenting;
+    CK(p.run("first", [](ID3D12GraphicsCommandList*, gpu::cardzones::OwnerLanded&) {}));
+    p.retire(resource);
+    CK(p.pictures_for({64, 64}, 28, 1, {}));
+    p.waiting.emplace_back(fg::Instant{}, fg::Shown{true, 0});
+    CK(change(0) == 0 && s.draining.load() && s.presenting);
+    CK(change(0) == 0 && change(1) == 0 && fg::generated_each() == 0 && !fg::running());
+    CK(s.presenting && s.presenting->sent == 2 && resource.use_count() == 2 && g_clock == 0);
+  }
+  g_completed = 1;
+  CK(!fg::before_resize() && resource.use_count() == 2);
+  CK(!fg::before_resize() && g_clock == 0 && s.uncertain_submissions == 1);
+  g_completed = 2;
+  CK(fg::before_resize() && resource.use_count() == 1);
+  CK(!s.presenting && !s.draining.load() && s.deferred_released == 1);
+  CK(std::ranges::count(g_said, std::string("retry")) == 1);
+  std::lock_guard held(s.lock);
+  CK(change(1) == 1 && g_pacers == 1);
+}
+
+TEST(dlssfg_reentrant_recovery_survives_allocation_failure_without_repeating_the_retry) {
+  Calls calls;
+  auto c = fg::dlssfg_calls();
+  c.run_own = [](ID3D12GraphicsCommandList*, void*, u64) -> fg::RunResult {
+    return {fg::Submission::Uncertain, {}, -1};
+  };
+  c.device_removed = []() -> bool { throw std::bad_alloc{}; };
+  c.signal_only = [](void*, u64) -> bool {
+    g_said.emplace_back("retry");
+    throw std::bad_alloc{};
+  };
+  c.log = [](int, const std::string& text) {
+    if (text.starts_with("frame generation disabled:") || text.starts_with("frame generation: retained lists")) {
+      CK(!fg::before_resize());
+      throw std::bad_alloc{};
+    }
+  };
+  fg::set_dlssfg_calls(c);
+  auto& s = fg::detail::presenting_state();
+  {
+    std::lock_guard held(s.lock);
+    CK(fg::switch_to(s.presenting, ptr(5), {64, 64}, 28, fg::Generator::Fsr, 1) == 1);
+    REQUIRE(s.presenting);
+    auto& p = *s.presenting;
+    CK(p.pictures_for({64, 64}, 28, 1, {}));
+    p.show(fg::Shown{true, 0});
+    CK(s.draining.load() && p.retained_back == ptr<ID3D12Resource>(9));
+    CK(s.reason == fg::DeferredReason::Signal && s.signal_hr == -1);
+  }
+  CK(!fg::before_resize() && !s.polling && s.retry_signal && s.recovery_errors == 2);
+  c.device_removed = [] { return false; };
+  fg::set_dlssfg_calls(c);
+  CK(!fg::before_resize() && !s.polling && !s.retry_signal);
+  CK(!fg::before_resize() && g_clock == 0 && s.draining.load());
+  CK(std::ranges::count(g_said, std::string("retry")) == 1);
+  CK(std::ranges::count(g_said, std::string("rel 9")) == 0);
+  g_completed = 1;
+  CK(fg::before_resize() && !s.polling && !s.draining.load() && !s.presenting);
+  CK(std::ranges::count(g_said, std::string("rel 9")) == 1 && s.recovery_errors == 5);
+}
+
+TEST(dlssfg_retirement_keeps_incomplete_captures_and_reserves_before_execute) {
+  Calls calls;
+  auto& s = fg::detail::presenting_state();
+  std::lock_guard held(s.lock);
+  CK(fg::switch_to(s.presenting, ptr(5), {64, 64}, 28, fg::Generator::Fsr, 1) == 1);
+  REQUIRE(s.presenting);
+  auto& p = *s.presenting;
+  auto a = std::make_shared<int>(0);
+  auto b = std::make_shared<int>(0);
+  auto c = std::make_shared<int>(0);
+  const auto record = [&](ID3D12GraphicsCommandList*, gpu::cardzones::OwnerLanded&) {
+    CK(p.retiring.capacity() >= p.retiring.size() + 2);
+  };
+  CK(p.run("first", record));
+  p.retire(a);
+  p.retire(b);
+  CK(p.run("second", record));
+  p.retire(c);
+  CK(a.use_count() == 2 && b.use_count() == 2 && c.use_count() == 2);
+  g_completed = 1;
+  CK(p.run("third", record));
+  CK(a.use_count() == 1 && b.use_count() == 1 && c.use_count() == 2);
+  CK(p.retiring.size() == 1 && p.retiring[0].first == 2);
+  g_completed = 3;
+  CK(fg::switch_to(s.presenting, ptr(5), {64, 64}, 28, fg::Generator::Fsr, 0) == 0);
+  CK(!s.presenting && c.use_count() == 1);
 }

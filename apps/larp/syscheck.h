@@ -39,13 +39,21 @@ struct CardKind {
 
 // The PC. Every field that could not be read is none (or empty, or 0 for a count).
 struct Profile {
-  // The card the layer takes (the first high-performance adapter).
+  // The preferred adapter as DXGI describes it. A wrapper can override its name and vendor.
   std::string card;
   Vendor vendor = Vendor::Unknown;
+  Vendor kernel_vendor = Vendor::Unknown;  // WDDM, for the same LUID and one physical adapter only.
+  [[nodiscard]] bool vendor_mismatch() const noexcept {
+    return vendor != Vendor::Unknown && kernel_vendor != Vendor::Unknown && vendor != kernel_vendor;
+  }
   std::optional<u64> vram_mb;
   std::optional<u64> budget_mb;  // what Windows lets this process use of it now
   std::string driver;            // the user-mode driver's version, as 32.0.15.6094
   u32 cards = 0;                 // the hardware adapters DXGI lists
+  bool preferred_confirmed = false;  // completed enumeration included the preferred LUID
+  [[nodiscard]] Vendor confirmed_vendor() const noexcept {
+    return preferred_confirmed && cards == 1 && vendor == kernel_vendor ? vendor : Vendor::Unknown;
+  }
   std::optional<u32> shader_heap_mb;  // NVIDIA's shader cache size of the profile (not read by this build yet)
   std::optional<bool> on_battery;
   // The processor.
@@ -53,11 +61,26 @@ struct Profile {
   std::optional<u32> cores;
   std::optional<u32> threads;
   std::optional<u32> mhz;
+  bool clock_from_power_manager = false;
+  void set_rated_mhz(u32 value) noexcept {
+    if (value == 0) return;
+    mhz = value;
+    clock_from_power_manager = true;
+  }
   std::optional<bool> hybrid;  // cores of two efficiency classes
   std::optional<u32> dies;     // separate third-level caches of the largest size
   // Memory and the page file.
   std::optional<u64> ram_mb;
   std::optional<u64> ram_free_mb;
+  std::optional<u64> commit_limit_mb;
+  std::optional<u64> commit_free_mb;
+  void set_commit(u64 total_pages, u64 limit_pages, u64 page_size) noexcept {
+    commit_limit_mb.reset();
+    commit_free_mb.reset();
+    if (page_size == 0 || limit_pages == 0 || limit_pages > ~u64{0} / page_size) return;
+    commit_limit_mb = (limit_pages * page_size) >> 20;
+    commit_free_mb = total_pages < limit_pages ? ((limit_pages - total_pages) * page_size) >> 20 : 0;
+  }
   std::optional<u64> pagefile_mb;  // 0: none
   std::string pagefile_at;         // as Windows names it, e.g. C:\pagefile.sys
   // The drive of the game's folder: whether it seeks (a hard disk).
@@ -68,7 +91,12 @@ struct Profile {
   std::optional<u32> display_hz;
   // Windows.
   std::optional<u32> windows_build;
-  std::optional<bool> hags;       // hardware-accelerated GPU scheduling
+  // Hardware-accelerated GPU scheduling reported for this adapter by WDDM. No registry inference.
+  enum class Scheduling : u8 { Unknown, Unsupported, Off, On };
+  Scheduling hags = Scheduling::Unknown;
+  void set_scheduling(bool supported, bool enabled) noexcept {
+    hags = !supported ? Scheduling::Unsupported : enabled ? Scheduling::On : Scheduling::Off;
+  }
   std::optional<bool> game_mode;
 };
 
@@ -133,6 +161,7 @@ struct Report {
 [[nodiscard]] Report check(const Path& game_dir, const Current& now);
 // The whole check, after hle::settings::load. `title_exe`: the title's program (its folder is the
 // game's); `series_s`: the console this run is.
-void run(const Path& title_exe, bool series_s);
+// Return a vendor for profile advice only when a single hardware adapter is confirmed.
+[[nodiscard]] Vendor run(const Path& title_exe, bool series_s);
 
 }  // namespace larp::app::syscheck

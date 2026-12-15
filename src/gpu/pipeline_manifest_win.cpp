@@ -57,10 +57,30 @@ constexpr std::array<std::string_view, 2> kRuntimeOnlyPrefixes = {"LARP_PRELOAD_
 // launchers and larp.exe's start set more LARP_ variables than the release's launchers did: the data folder, the
 // frame-rate cap, and the choices of the layer's menu put in the environment at each start. None of them reaches
 // a pipeline's description: they are input, display, logging and Neo's own runtime switches.
-constexpr std::array<std::string_view, 13> kNeoRuntimeNames = {
+constexpr std::array<std::string_view, 38> kNeoRuntimeNames = {
     "LARP_DATA_DIR",
     "LARP_FRAME_RATE",
+    // Pacing diagnostics change only the records written to the log.
+    "LARP_FRAME_INTERVALS",
+    "LARP_PERF_LOG",
+    "LARP_DEVICE_MEMORY_TRACE",
+    // The launcher sets different values for keyboard and controller runs.
+    // These exact names affect input only. Keep unknown switches in the hash.
     "LARP_CONTROLS",
+    "LARP_CONTROLS_INI",
+    "LARP_KEYBOARD_DRIVING",
+    "LARP_VEHICLE_AUTO_CENTER",
+    "LARP_FLIGHT_MOUSE",
+    "LARP_MOUSE_CAMERA",
+    "LARP_MOUSE_SENS",
+    "LARP_MOUSE_INVERT_Y",
+    "LARP_LMB_MELEE",
+    "LARP_MAP_MOUSE",
+    "LARP_STICK_DRAG_RANGE",
+    "LARP_WALK_KEY",
+    "LARP_WALK_SCALE",
+    "LARP_ADS_SENS",
+    "LARP_WHEEL_SCROLL_INVERT",
     "LARP_PROMPTS",
     "LARP_HAPTICS_GAIN_DB",
     "LARP_PERF_OVERLAY",
@@ -71,6 +91,15 @@ constexpr std::array<std::string_view, 13> kNeoRuntimeNames = {
     "LARP_MINIDUMP",
     "LARP_RESIDENCY_PRIORITY",
     "LARP_ASYNC_PIPELINES",
+    // Scheduling, draw history and resource placement do not change PSO descriptions.
+    "LARP_PROFILE_WARMUP",
+    "LARP_PIPELINE_NEIGHBORS",
+    "LARP_PIPELINE_SEED",
+    "LARP_TEXTURE_PACK",
+    "LARP_COMPACT_TEXHEAPS",
+    "LARP_BUFFER_HEAP_MB",
+    "LARP_COLD_SCRATCH",
+    "LARP_EXPOSURE_WAIT",
 };
 // Prefixes: the pad's triggers, light bar and haptics, the panel's place and looks, and Neo's own switches.
 constexpr std::array<std::string_view, 3> kNeoRuntimePrefixes = {"LARP_DS_", "LARP_PANEL_", "LARP_NEO_"};
@@ -126,8 +155,8 @@ void append_le(std::vector<u8>& out, T v) {
 
 // The settings a translation runs with, as the shader cache's identity takes
 // them in: the loop limit, the view heap's null slot and the end of the
-// title's slots there, whether the host runs waves of 32, whether the host is
-// NVIDIA's (shader::emit::host_nvidia), the clean-up passes
+// title's slots there, whether the host runs waves of 32, the selected
+// adapter vendor and wave profile, the clean-up passes, enabled Intel forms
 // and every switch a translation reads, by name whatever their prefix; the
 // sources are in the executable's hash (the package version is not part of
 // the shader cache's identity since Neo patch upstream/0106). An input
@@ -142,11 +171,24 @@ std::array<u8, 32> translation_settings() {
   hash.pod(descriptor::view_title_limit());
   const auto& translator = shader_cache::translator_hooks();
   hash.pod(u8{translator.host_uses_wave32 != nullptr && translator.host_uses_wave32()});
-  hash.pod(u8{shader::emit::host_nvidia()});
+  const auto vendor = shader::emit::host_vendor();
+  hash.pod(static_cast<u8>(vendor));
+  shader::emit::hash_wave_profile(hash, vendor, shader::emit::host_max_wave());
+  shader::emit::hash_join_edges(hash, shader::emit::join_edges());
+  // Host defaults need a distinct manifest even with no explicit setting.
+  // Per-program shader keys already include the effective discard rule.
+  if (vendor == shader::emit::HostVendor::Intel && shader::emit::no_live_quads().all)
+    hash.str("INTEL_EARLY_DISCARD");
   hash.pod(shader::emit::shader_opt());
-  if (const auto options = shader::emit::translation_options(); options.native_f16) {
+  const auto options = shader::emit::translation_options();
+  if (options.sdk_layout && vendor == shader::emit::HostVendor::Nvidia && shader::emit::host_max_wave() == 32)
+    hash.str("NVIDIA_WAVE32_SDK_LAYOUT");
+  if (options.heap_first_lane) hash.str("AMD_PIXEL_FIRST_LANE");
+  if (options.rdna2_heap_fix) hash.str("AMD_RDNA2_DIVERGENT_COMPUTE");
+  if (options.native_f16) {
     hash.pod(static_cast<u8>(options.supports_f16));
   }
+  shader::emit::hash_intel_forms(hash, shader::emit::intel_forms_for(vendor));
   hash.pod(u64{shader::kSwitches.size()});
   for (const std::string_view name : shader::kSwitches) {
     hash.pod(u64{name.size()});
@@ -452,6 +494,12 @@ void count_skipped() noexcept { g_skipped.fetch_add(1, std::memory_order_relaxed
 
 namespace detail {
 
+void detach_loaded() noexcept {
+  // The worker fixture installs one process-lifetime manifest. Detach it
+  // without freeing storage a background writer might still reference.
+  g_manifest.store(nullptr, std::memory_order_release);
+}
+
 Mode parse_mode(std::optional<std::string_view> value) {
   const auto word = switches::word_in("LARP_WARM_MANIFEST", value, kWords);
   if (!word) return Mode::On;
@@ -551,6 +599,11 @@ bool affects_blobs(std::string_view key) {
     if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 32);
   if (!upper.starts_with("LARP_") && !upper.starts_with("VKD3D_")) return false;
   if (std::ranges::find(kRuntimeOnly, std::string_view(upper)) != kRuntimeOnly.end()) return false;
+  // translation_settings hashes the resolved values, including adapter defaults.
+  // Spelling the effective value explicitly must not invalidate the same warmup.
+  if (upper == "LARP_COMMITTED_GUARD" || upper == "LARP_JOIN_EDGES" || upper == "LARP_HEAP_FIRST_LANE" ||
+      upper == "LARP_HEAP_NONUNIFORM")
+    return false;
   if (neo_runtime_only(upper)) return false;
   return !std::ranges::any_of(kRuntimeOnlyPrefixes, [&](std::string_view prefix) { return upper.starts_with(prefix); });
 }

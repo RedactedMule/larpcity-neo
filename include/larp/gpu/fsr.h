@@ -137,6 +137,8 @@ struct FsrCalls {
   void (*dlssfg_dispatched)(const list::HostList* list, object::This title_list, const Dispatched& dispatched) = nullptr;
   // The module's lines: level 0 debug, 1 info, 2 warn, 3 error. Unset: core log.
   void (*log)(int level, const std::string& text) = nullptr;
+  // At debug level report the first provider call of each context and whether it returned.
+  bool trace_first_dispatch = false;
 };
 [[nodiscard]] const FsrCalls& fsr_calls() noexcept;
 void set_fsr_calls(const FsrCalls& calls) noexcept;

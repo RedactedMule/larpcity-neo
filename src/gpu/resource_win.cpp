@@ -9,11 +9,13 @@
 #include <format>
 #include <limits>
 #include <map>
-#include <set>
+#include <mutex>
+#include <shared_mutex>
 
 #include "larp/core/log.h"
 #include "larp/core/prof.h"
 #include "larp/gpu/layouts.h"
+#include "larp/gpu/skinstat.h"
 #include "larp/gpu/residency.h"
 
 namespace larp::gpu::resource {
@@ -73,11 +75,6 @@ ResourceDesc from_words(const Words& w) noexcept {
   ResourceDesc d;
   std::memcpy(&d, w.data(), sizeof d);
   return d;
-}
-Words to_words(const ResourceDesc& d) noexcept {
-  Words w;
-  std::memcpy(w.data(), &d, sizeof d);
-  return w;
 }
 static_assert(sizeof(ResourceDesc1) == sizeof(D3D12_RESOURCE_DESC1) &&
               alignof(ResourceDesc1) == alignof(D3D12_RESOURCE_DESC1) &&
@@ -300,7 +297,7 @@ struct Heap {
 // would be).
 struct Backing {
   enum class Kind : u8 { Committed, Placed, Address, Handle } kind;
-  std::optional<Memory> memory;  // Committed
+  std::optional<Memory> memory{};  // Committed
   This heap = nullptr;           // Placed
   u64 offset = 0;                // Placed
   u8* address = nullptr;         // Address
@@ -335,7 +332,7 @@ struct Backing {
 struct Hosted {
   // The host copy (and twin) once made. Taken out again only when the
   // title releases the resource.
-  std::mutex mu;
+  std::shared_mutex mu;
   Made made;
   // The layout (a D3D12_BARRIER_LAYOUT; for a creation with a legacy state,
   // the layout of that state) and clear value the title created it with.
@@ -395,7 +392,9 @@ This as_this(usize at) noexcept { return reinterpret_cast<This>(at); }
 // three before it is freed.
 struct Tables {
   std::mutex textures_mu;
-  std::set<usize> textures;
+  // Object address -> temporary readback holds. These references keep the
+  // object alive during setup but cannot own the CPU pointer afterwards.
+  std::map<usize, u32> textures;
   std::mutex targets_mu;
   std::map<u64, usize> targets_at;
   std::mutex addressed_mu;
@@ -769,7 +768,12 @@ std::shared_ptr<Twin> twin_texture(const ResourceDesc& desc, ID3D12Resource* dep
 Made hosted(This self, bool make) {
   Resource& r = res(self);
   if (r.desc.dimension == kBuffer) return {};
-  std::lock_guard lock(r.host.mu);
+  {
+    std::shared_lock lock(r.host.mu);
+    if (r.host.made) return r.host.made;
+    if (!make || r.host.refused.load(std::memory_order_relaxed)) return {};
+  }
+  std::unique_lock lock(r.host.mu);
   if (!r.host.made) {
     if (!make || r.host.refused.load(std::memory_order_relaxed)) return {};
     const void* const clear = r.host.clear ? r.host.clear->data() : nullptr;
@@ -855,7 +859,7 @@ Hresult hand_out_resource(const ResourceDesc& desc, const HeapProperties& heap, 
     Tables& t = tables();
     {
       std::lock_guard lock(t.textures_mu);
-      t.textures.insert(at);
+      t.textures.try_emplace(at, 0u);
     }
     if (!fills(desc)) {
       {
@@ -1397,9 +1401,11 @@ HostTexture::HostTexture(ID3D12Resource* t, u32 layout) : texture(t), layouts_{l
   g_host_textures[1].fetch_add(bytes_, std::memory_order_relaxed);
   shape_ = shape_of(t, desc);
   flags_ = static_cast<u32>(desc.Flags);
+  skin_candidate_ = skinstat::identify(desc, log_cap() >= Level::Debug);
 }
 
 HostTexture::~HostTexture() {
+  if (skin_candidate_) skinstat::forget(skin_candidate_);
   g_host_textures[0].fetch_sub(1, std::memory_order_relaxed);
   g_host_textures[1].fetch_sub(bytes_, std::memory_order_relaxed);
   if (!casts_.empty()) {
@@ -1410,43 +1416,73 @@ HostTexture::~HostTexture() {
   texture->Release();
 }
 
-std::vector<std::pair<std::array<u32, 6>, u32>> HostTexture::layouts() const {
-  std::lock_guard lock(mu_);
+std::vector<std::pair<std::array<u32, 6>, u32>> SubresourceLayouts::ranges() const {
   std::vector<std::pair<std::array<u32, 6>, u32>> out;
-  if (layouts_.each.empty()) {
-    out.emplace_back(barriers::kWhole, layouts_.all);
+  if (each.empty()) {
+    out.emplace_back(barriers::kWhole, all);
   } else {
-    out.reserve(layouts_.each.size());
-    for (usize i = 0; i < layouts_.each.size(); ++i)
-      out.emplace_back(std::array<u32, 6>{static_cast<u32>(i), 0, 0, 0, 0, 0}, layouts_.each[i]);
+    out.reserve(each.size());
+    for (usize i = 0; i < each.size(); ++i)
+      out.emplace_back(std::array<u32, 6>{static_cast<u32>(i), 0, 0, 0, 0, 0}, each[i]);
   }
   return out;
 }
 
-void HostTexture::stated(const std::array<u32, 6>& sub, u32 layout) {
-  const auto [mips, slices, planes] = shape_;
-  std::lock_guard lock(mu_);
+void SubresourceLayouts::stated(const std::array<u32, 3>& shape, const std::array<u32, 6>& sub, u32 layout) {
+  const auto [mips, slices, planes] = shape;
+  const usize ms = usize{mips} * slices;
+  if (!ms || !planes || ms > D3D12_REQ_SUBRESOURCES / planes) return;
+  const usize total = ms * planes;
   if (sub[1] == 0 && sub[0] == barriers::kAllSubresources) {
-    layouts_.all = layout;
-    layouts_.each.clear();
+    all = layout;
+    each.clear();
     return;
   }
-  if (layouts_.each.empty()) {
-    if (layouts_.all == layout) return;
-    layouts_.each.assign(usize{mips} * slices * planes, layouts_.all);
-  }
+  if (!each.empty() && each.size() != total) return;
+  // Each is filled from the one for all the first time a part differs.
+  const auto split = [&] {
+    if (!each.empty()) return true;
+    if (all == layout) return false;
+    each.assign(total, all);
+    return true;
+  };
   if (sub[1] == 0) {
-    if (sub[0] < layouts_.each.size()) layouts_.each[sub[0]] = layout;
+    if (sub[0] >= total) return;
+    if (!split()) return;
+    each[sub[0]] = layout;
   } else {
-    for (u32 plane = sub[4]; plane < std::min<u32>(sub[4] + sub[5], planes); ++plane)
-      for (u32 slice = sub[2]; slice < std::min<u32>(sub[2] + sub[3], slices); ++slice)
-        for (u32 mip = sub[0]; mip < std::min<u32>(sub[0] + sub[1], mips); ++mip)
-          layouts_.each[usize{mip} + usize{slice} * mips + usize{plane} * mips * slices] = layout;
+    // Bound the count before adding it to the start of the range.
+    const auto end = [](u32 first, u32 count, u32 bound) {
+      return first >= bound ? bound : first + std::min(count, bound - first);
+    };
+    const u32 p_end = end(sub[4], sub[5], planes);
+    const u32 s_end = end(sub[2], sub[3], slices);
+    const u32 m_end = end(sub[0], sub[1], mips);
+    if (sub[4] >= p_end || sub[2] >= s_end || sub[0] >= m_end) return;
+    if (sub[4] == 0 && p_end == planes && sub[2] == 0 && s_end == slices && sub[0] == 0 && m_end == mips) {
+      all = layout;
+      each.clear();
+      return;
+    }
+    if (!split()) return;
+    for (u32 plane = sub[4]; plane < p_end; ++plane)
+      for (u32 slice = sub[2]; slice < s_end; ++slice)
+        for (u32 mip = sub[0]; mip < m_end; ++mip) each[usize{mip} + usize{slice} * mips + usize{plane} * ms] = layout;
   }
-  if (std::ranges::all_of(layouts_.each, [&](u32 l) { return l == layout; })) {
-    layouts_.all = layout;
-    layouts_.each.clear();
+  if (std::ranges::all_of(each, [&](u32 l) { return l == layout; })) {
+    all = layout;
+    each.clear();
   }
+}
+
+std::vector<std::pair<std::array<u32, 6>, u32>> HostTexture::layouts() const {
+  std::lock_guard lock(mu_);
+  return layouts_.ranges();
+}
+
+void HostTexture::stated(const std::array<u32, 6>& sub, u32 layout) {
+  std::lock_guard lock(mu_);
+  layouts_.stated(shape_, sub, layout);
 }
 
 void HostTexture::note_cast_view() noexcept {
@@ -1590,6 +1626,46 @@ Hresult create_placed(This, This heap, u64 offset, const ResourceDesc* pdesc, u3
 
 bool is_resource(This self) noexcept { return self != nullptr && self->table() == kResourceFunctions.data(); }
 
+TextureHold::TextureHold(usize candidate) {
+  Tables& t = tables();
+  std::lock_guard lock(t.textures_mu);
+  // Release removes the texture under this lock before freeing its header.
+  // An unknown title value must never be dereferenced, even to read a table.
+  const auto entry = t.textures.find(candidate);
+  if (entry == t.textures.end()) return;
+  const This self = as_this(candidate);
+  if (!is_resource(self)) return;
+  // Require an owner beyond our own holds, including on concurrent requests.
+  // This also excludes objects before handout and after their final Release.
+  auto& refs = const_cast<object::Object*>(self)->refs;
+  u32 n = refs.load(std::memory_order_acquire);
+  while (n > entry->second && n != std::numeric_limits<u32>::max()) {
+    if (refs.compare_exchange_weak(n, n + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      ++entry->second;
+      self_ = self;
+      return;
+    }
+  }
+}
+
+TextureHold::~TextureHold() { (void)release(); }
+
+bool TextureHold::release() {
+  const This self = std::exchange(self_, nullptr);
+  if (self == nullptr) return false;
+  Tables& t = tables();
+  std::unique_lock lock(t.textures_mu);
+  // Keep both counts in step with every other hold. On final release the
+  // zero reference count already prevents acquisition, and the destructor
+  // needs this mutex to remove the entry before running release hooks.
+  const u32 others = --t.textures.at(reinterpret_cast<usize>(self));
+  const u32 left = object::release_held<Resource>(self, [&lock] {
+    lock.unlock();
+    return 0;
+  });
+  return left > others;
+}
+
 Creation creation(This self) {
   const Resource& r = res(self);
   switch (r.backing.kind) {
@@ -1659,9 +1735,10 @@ std::optional<std::pair<u8*, u64>> buffer_bytes(This self) {
 bool host_waits(This self) {
   if (self == nullptr) return false;
   Resource& r = res(self);
-  if (r.desc.dimension == kBuffer || r.host.refused.load(std::memory_order_relaxed)) return false;
-  std::lock_guard lock(r.host.mu);
-  return !r.host.made;
+  if (r.desc.dimension == kBuffer) return false;
+  std::shared_lock lock(r.host.mu);
+  // A creator can mark a texture refused while this reader waits for the lock.
+  return !r.host.made && !r.host.refused.load(std::memory_order_relaxed);
 }
 
 ID3D12Resource* host_resource(This self) {
@@ -1771,7 +1848,7 @@ std::vector<AtAddress> textures_at(u64 address) {
     Resource& one = res(as_this(r));
     std::shared_ptr<HostTexture> host;
     {
-      std::lock_guard lock(one.host.mu);
+      std::shared_lock lock(one.host.mu);
       host = one.host.made.host;
     }
     return AtAddress{as_this(r), placed, one.desc, std::move(host)};
@@ -1897,6 +1974,10 @@ Words placed_desc_from(const Words& desc, u32 first, u32 mips) noexcept {
   ResourceDesc d = from_words(desc);
   d.width = std::max<u64>(d.width >> std::min<u32>(first, 63), 1);
   d.height = std::max<u32>(d.height >> std::min<u32>(first, 31), 1);
+  if (d.dimension == kTexture3d) {
+    const u32 depth = u32{d.depth_or_array_size} >> std::min<u32>(first, 31);
+    d.depth_or_array_size = static_cast<u16>(std::max<u32>(depth, 1));
+  }
   d.mip_levels = static_cast<u16>(std::clamp<u32>(mips > first ? mips - first : 0, 1, 0xffff));
   Words out{};
   std::memcpy(out.data(), &d, sizeof d);

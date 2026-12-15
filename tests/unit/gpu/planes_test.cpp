@@ -90,6 +90,44 @@ TEST(gpu_planes_draw_parameters) {
   CHECK(d.viewport.width == 3440.0f);
 }
 
+TEST(gpu_planes_32_9_centres_the_legacy_interface_only_once) {
+  // Default composition centers the authored 16:9 plane, preserving the scene's full width.
+  constexpr std::array<u32, 2> size{5120, 1440};
+  const auto overlay = pd::drawn(size, true, false, 0.0f, 150.0f, std::nullopt, true, 3840, 2160);
+  CHECK(overlay.viewport == (pn::Viewport{1280, 0, 2560, 1440, 0, 1}));
+  const auto scene = pd::drawn(size, false, false, 0.0f, 150.0f, std::nullopt, true, 3840, 2160);
+  CHECK(scene.viewport == (pn::Viewport{0, 0, 5120, 1440, 0, 1}));
+  // Explicit radar layout centers other draws inside the legacy plane, so the final blend stays full-width.
+  const auto adjusted = pd::drawn(size, true, false, 0.0f, 150.0f, std::nullopt, true, 3840, 2160, 28u);
+  CHECK(adjusted.viewport == scene.viewport);
+  const pn::Viewport full{0, 0, 3840, 2160, 0, 1};
+  const auto ui = gpu::hud_layout::detail::viewport_on(full, false, {5120, 1440}, true, 0.75f);
+  const auto radar = gpu::hud_layout::detail::viewport_on(full, true, {5120, 1440}, true, 0.75f);
+  CHECK(ui && *ui == (pn::Viewport{960, 0, 1920, 2160, 0, 1}));
+  CHECK(radar && *radar == (pn::Viewport{0, 540, 1440, 1620, 0, 1}));
+}
+
+TEST(gpu_planes_radar_layout_leaves_other_16_9_overlays_centered) {
+  // Format 29 also samples as 28. Only the original resource format
+  // identifies the target eligible for layout during drawing.
+  constexpr std::array<u32, 2> wide{5120, 1440};
+  const pn::Viewport center{1280, 0, 2560, 1440, 0, 1};
+  const auto hd = pd::drawn(wide, true, false, 0.0f, 150.0f, std::nullopt, true, 1920, 1080, 28u);
+  const auto srgb = pd::drawn(wide, true, true, 0.0f, 150.0f, std::nullopt, true, 3840, 2160, 29u);
+  CHECK(hd.viewport == center && !hd.clear);
+  CHECK(srgb.viewport == center && !srgb.clear && srgb.constants[2] == 2);
+  const auto native = pd::drawn(wide, true, false, 0.0f, 150.0f, std::nullopt, true, 5120, 1440, 28u);
+  CHECK(native.viewport == (pn::Viewport{0, 0, 5120, 1440, 0, 1}));
+  const auto mid = pd::drawn({3440, 1440}, true, false, 0.0f, 150.0f, std::nullopt, true, 1920, 1080, 28u);
+  CHECK(mid.viewport == (pn::Viewport{440, 0, 2560, 1440, 0, 1}));
+  const auto window = pd::aspect_viewport_for(wide, {2560, 1440});
+  REQUIRE(window.has_value());
+  const auto smaller = pd::drawn(wide, true, false, 0.0f, 150.0f, window, true, 1920, 1080, 28u);
+  CHECK(smaller.viewport == (pn::Viewport{1280, 360, 2560, 720, 0, 1}) && !smaller.clear);
+  const auto base = pd::drawn({2560, 1440}, true, false, 0.0f, 150.0f, std::nullopt, false, 1920, 1080);
+  CHECK(base.viewport == (pn::Viewport{0, 0, 2560, 1440, 0, 1}));
+}
+
 TEST(gpu_planes_source_and_templates) {
   const std::string_view source = pd::source();
   CHECK(source.starts_with("\nTexture2D<float4> plane : register(t0);"));

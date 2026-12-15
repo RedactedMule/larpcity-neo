@@ -7,8 +7,8 @@
 // Three kinds of rule, each with the key available where it is consulted:
 //
 // - Replaced code (codes()): a stretch of the program's GFX10 code is swapped
-//   for other GFX10 code before the program is decoded, on a host of 32-lane
-//   waves or on every host as the rule says (replace_code, consulted from
+//   for other GFX10 code before the program is decoded, according to the
+//   wave width and adapter vendor (replace_code, consulted from
 //   NativeProgram::patched_code). The key is the length and FNV-1a of the
 //   code, the only bytes that path holds.
 // - Lowering rules (Rules): what the lowering does differently for the
@@ -39,6 +39,7 @@
 namespace larp::shader::emit {
 
 struct TranslationOptions;
+struct NoLiveQuads;
 
 // A short list held in place (the Rust's `&'static [T]` in a table entry).
 template <class T, usize N>
@@ -82,9 +83,14 @@ struct Code {
   // The bytes replaced, from..to: `words`, then s_nop up to `to`.
   usize from = 0;
   usize to = 0;
-  // Whether the rule holds on every host, or only on one of 32-lane waves.
+  // Wave-width policy. The vendor restriction is independent of it.
   bool every_host = false;
+  bool amd_only = false;
   std::span<const u32> words;
+
+  [[nodiscard]] constexpr bool enabled_on(bool wave32, bool amd) const noexcept {
+    return (every_host || wave32) && (!amd_only || amd);
+  }
 };
 
 // The table.
@@ -334,7 +340,8 @@ namespace detail {
 [[nodiscard]] std::array<u8, 32> rules_digest(const NativeProgram* program, std::optional<u64> key, u64 hash,
                                               bool host_wave32, const ScopedDigests& scoped,
                                               std::vector<u64>* tags = nullptr,
-                                              const TranslationOptions* options = nullptr);
+                                              const TranslationOptions* options = nullptr,
+                                              const NoLiveQuads* quads = nullptr);
 }  // namespace detail
 
 }  // namespace by_hash

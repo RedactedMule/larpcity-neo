@@ -5,11 +5,15 @@
 #include <d3d12.h>
 
 #include <array>
+#include <atomic>
+#include <barrier>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <source_location>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include "check.h"
 #include "larp/gpu/cardmem.h"
@@ -26,6 +30,25 @@ namespace hm = larp::gpu::hostmem;
 namespace th = larp::gpu::texheap;
 using hm::Place;
 using hm::Pool;
+
+TEST(texheap_auto_layout_checks_the_adapter_budget_and_tier) {
+  using th::detail::choose_layout;
+  using th::detail::Layout;
+  constexpr u64 gib = u64{1} << 30;
+  CHECK(choose_layout("", 0x10de, 8 * gib, true) == Layout::Shared);
+  CHECK(choose_layout("", 0x10de, 6 * gib, true) == Layout::Shared);
+  CHECK(choose_layout("", 0x10de, 8 * gib + 1, true) == Layout::Default);
+  CHECK(choose_layout("", 0x10de, 0, true) == Layout::Default);
+  CHECK(choose_layout("", 0x10de, 8 * gib, false) == Layout::Default);
+  for (const u32 vendor : {0u, 0x1002u, 0x8086u})
+    CHECK(choose_layout("", vendor, 8 * gib, true) == Layout::Default);
+  for (const bool tier2 : {false, true}) {
+    CHECK(choose_layout("0", 0x10de, 8 * gib, tier2) == Layout::Default);
+    CHECK(choose_layout("invalid", 0x10de, 8 * gib, tier2) == Layout::Default);
+    CHECK(choose_layout("1", 0x10de, 8 * gib, tier2) == Layout::Compact);
+    CHECK(choose_layout("shared", 0x1002, 16 * gib, tier2) == (tier2 ? Layout::Shared : Layout::Compact));
+  }
+}
 
 namespace {
 
@@ -93,6 +116,58 @@ TEST(gpu_cardmem_target_and_reserve_follow_the_budget) {
   CHECK(cm::detail::figures_of(8 * kGib, 1, 6 * kGib).system == 8 * kGib);
 }
 
+TEST(gpu_cardmem_growth_and_placement_never_wrap_the_budget) {
+  const cm::Figures f{8 * kGib, 8 * kGib, 5 * kGib};
+  const u64 pending = kGib;
+  const u64 growth = f.target() - f.used - pending;
+  const u64 placement = f.budget / 10 * 8 - f.used - pending;
+  CHECK(cm::detail::may_grow_by(f, pending, growth));
+  CHECK(!cm::detail::may_grow_by(f, pending, growth + 1));
+  CHECK(cm::detail::may_place_by(f, pending, placement));
+  CHECK(!cm::detail::may_place_by(f, pending, placement + 1));
+  for (const u64 large : {~u64{0}, ~u64{0} - f.used + 1}) {
+    CHECK(!cm::detail::may_grow_by(f, large, 1));
+    CHECK(!cm::detail::may_grow_by(f, pending, large));
+    CHECK(!cm::detail::may_place_by(f, large, 1));
+    CHECK(!cm::detail::may_place_by(f, pending, large));
+    const cm::Figures over{f.budget, f.system, large};
+    CHECK(!cm::detail::may_grow_by(over, f.used, 1));
+    CHECK(!cm::detail::may_place_by(over, f.used, 1));
+  }
+}
+
+TEST(gpu_cardmem_streamed_growth_and_copies_share_the_same_headroom) {
+  constexpr u64 budget = 8 * kGib;
+  constexpr u64 limit = budget / 10 * 8;
+  constexpr u64 block = 64 * kMib;
+  constexpr u64 copy = 16 * kMib;
+  const cm::Figures f{budget, budget, limit - block - copy};
+  const auto grown = cm::detail::with_heap_growth(f, kGib, kGib + block);
+  CHECK(cm::detail::may_place_by(grown, 0, copy));
+  CHECK(!cm::detail::may_place_by(grown, 0, copy + 1));
+  CHECK(!cm::detail::may_place_by(grown, copy, 1));
+  CHECK(cm::detail::with_heap_growth(f, kGib, kGib - block).used == f.used);
+  CHECK(cm::detail::with_heap_growth(f, kGib, kGib + block, grown.used).used == grown.used);
+  CHECK(cm::detail::with_heap_growth(f, kGib, kGib + block, limit).used == limit);
+  CHECK(cm::detail::with_heap_growth(f, 0, ~u64{0}).used == ~u64{0});
+
+  const auto before = cm::cardmem_hooks();
+  const auto video = g_video;
+  const bool given = g_video_given;
+  cm::ask(std::nullopt);
+  card(budget, f.used);
+  CHECK(cm::may_place(copy));
+  // If a slow run crosses the sample interval, the driver now sees the copy.
+  g_video[1] += copy;
+  const auto room = f.target() - f.used - copy;
+  CHECK(cm::may_grow(room));
+  CHECK(!cm::may_grow(room + 1));
+  cm::set_cardmem_hooks(before);
+  cm::detail::reset();
+  g_video = video;
+  g_video_given = given;
+}
+
 TEST(gpu_cardmem_every_pool_has_a_class) {
   CHECK(cm::class_of(Pool::Streamed) == cm::Class::TitleDemand);
   CHECK(cm::class_of(Pool::Geometry) == cm::Class::TitleDemand);
@@ -144,6 +219,90 @@ TEST(gpu_cardmem_figures_are_the_hosts_and_bound_what_may_be_made) {
   card(8 * kGib, kGib);
   CHECK(cm::figures()->budget == 6 * kGib && cm::figures()->system == 8 * kGib);
   cm::ask(std::nullopt);
+  cm::set_cardmem_hooks(before);
+  cm::detail::reset();
+}
+
+TEST(gpu_cardmem_concurrent_copies_cannot_both_spend_the_last_room) {
+  constexpr u64 kBudget = 8 * kGib;
+  constexpr u64 kLimit = kBudget / 10 * 8;
+  constexpr u64 kCopy = 16 * kMib;
+  constexpr usize kReaders = 8;
+  const auto before = cm::cardmem_hooks();
+  cm::CardmemHooks hooks;
+  hooks.host_initialized = [] { return true; };
+  static std::atomic<bool> sampled;
+  hooks.host_video_memory = [](std::array<u64, 4>* out) {
+    // A later sample already includes the one allowed copy. This also
+    // covers a slow test run that crosses the 50 ms sampling interval.
+    *out = {kBudget, sampled.exchange(true) ? kLimit : kLimit - kCopy, 0, 0};
+    return true;
+  };
+  cm::set_cardmem_hooks(hooks);
+  cm::ask(std::nullopt);
+  cm::detail::reset();
+  sampled.store(false);
+  std::array<std::thread, kReaders> workers;
+  std::barrier start(static_cast<std::ptrdiff_t>(kReaders));
+  std::atomic<usize> admitted{0};
+  for (auto& worker : workers) {
+    worker = std::thread([&] {
+      start.arrive_and_wait();
+      if (cm::may_place(kCopy)) ++admitted;
+    });
+  }
+  for (auto& worker : workers) worker.join();
+  CHECK(admitted.load() == 1);
+  CHECK(!cm::may_place(1));
+  // A new sample with room can admit a copy again.
+  cm::detail::reset();
+  sampled.store(false);
+  CHECK(cm::may_place(kCopy));
+  cm::set_cardmem_hooks(before);
+  cm::detail::reset();
+}
+
+TEST(gpu_cardmem_whole_geometry_needs_both_capacity_and_room) {
+  constexpr u64 kBuffer = 256 * kMib;
+  constexpr u64 kCard = 16 * kGib;
+  constexpr u64 kLimit = kCard / 10 * 8;
+  const auto before = cm::cardmem_hooks();
+  const auto video = g_video;
+  const bool given = g_video_given;
+  cm::ask(std::nullopt);
+  cm::set_cardmem_hooks({});
+  cm::detail::reset();
+  CHECK(!cm::reserve_geometry(kCard, kBuffer));
+  card(kCard, 4 * kGib);
+  CHECK(!cm::reserve_geometry(0, kBuffer));
+  CHECK(!cm::reserve_geometry(12 * kGib, kBuffer));
+  CHECK(!cm::reserve_geometry(14 * kGib - 1, kBuffer));
+  CHECK(cm::reserve_geometry(14 * kGib, kBuffer));
+  CHECK(!cm::reserve_geometry(kCard, 0));
+  CHECK(!cm::reserve_geometry(kCard, ~u64{0}));
+  card(kCard, kLimit - kBuffer);
+  CHECK(cm::reserve_geometry(kCard, kBuffer));
+  card(kCard, kLimit - kBuffer + 1);
+  CHECK(!cm::reserve_geometry(kCard, kBuffer));
+  card(kCard, 12 * kGib);
+  CHECK(!cm::reserve_geometry(14 * kGib, kBuffer));
+  cm::ask(8 * kGib);
+  card(kCard, 7 * kGib);
+  CHECK(!cm::reserve_geometry(kCard, kBuffer));
+  cm::ask(std::nullopt);
+
+  // Do not rely on a previous frame sample when the driver has newer figures.
+  card(kCard, 4 * kGib);
+  CHECK(cm::figures().has_value());
+  g_video[1] = 14 * kGib;
+  CHECK(!cm::reserve_geometry(kCard, kBuffer));
+  g_video = {0, 0, 0, 0};
+  CHECK(!cm::reserve_geometry(kCard, kBuffer));
+  g_video = {kCard, 0, 0, 0};
+  g_video_given = false;
+  CHECK(!cm::reserve_geometry(kCard, kBuffer));
+  g_video = video;
+  g_video_given = given;
   cm::set_cardmem_hooks(before);
   cm::detail::reset();
 }
@@ -236,6 +395,28 @@ TEST(gpu_hostmem_pieces_and_heaps_are_counted_until_given_back) {
   CHECK(a.largest(Place::Pc).size() == 1);
 }
 
+TEST(gpu_hostmem_pressure_requires_a_real_local_budget_and_an_elapsed_interval) {
+  hm::Groups groups = {{{0, kGib, 0, 0}, {kGib, 2 * kGib, 0, 0}}};
+  CHECK(!hm::detail::pressure_due(groups, 0, 0));
+  groups[0][0] = kGib;
+  CHECK(!hm::detail::pressure_due(groups, 0, 0));  // shared alone is over
+  groups[0][1] += 1;
+  CHECK(hm::detail::pressure_due(groups, 0, 0));
+  CHECK(!hm::detail::pressure_due(groups, 59'999, 60'000));
+  CHECK(hm::detail::pressure_due(groups, 60'000, 60'000));
+  const auto before = cm::cardmem_hooks();
+  cm::detail::reset();
+  cm::CardmemHooks hooks;
+  hooks.host_initialized = [] { return true; };
+  hooks.host_video_memory = [](std::array<u64, 4>*) {
+    CHECK(false);  // A diagnostic must never initiate a new look.
+    return false;
+  };
+  cm::set_cardmem_hooks(hooks);
+  CHECK(!cm::sampled_streamed_bytes());
+  cm::set_cardmem_hooks(before);
+}
+
 TEST(gpu_hostmem_line) {
   const hm::HostmemHooks before = hm::hostmem_hooks();
   hm::set_hostmem_hooks({});
@@ -262,6 +443,12 @@ TEST(gpu_hostmem_line) {
         "handed out, its largest allocation 64, committed for it 512 (at most 600), 3 pages committed for an access "
         "outside an allocation, 0 commits refused, 1.2 commits (0.013 ms) and 0.8 decommits (0.500 ms) a frame; 2 "
         "objects not counted (they took no private data); X");
+  const auto pressure = hm::detail::line_text(a, std::nullopt, groups, false, std::nullopt, std::nullopt, 0, {});
+  CHECK(pressure.find("streamed textures 3000, texture objects 1000") != std::string::npos);
+  CHECK(pressure.find("kept mip textures") == std::string::npos);
+  CHECK(pressure.find("in no pool") == std::string::npos);
+  CHECK(pressure.ends_with("streamed heap counts sampled within the last second"));
+  CHECK(pressure.find("in use 4000 of a budget of 8192") != std::string::npos);
   const std::string bare =
       hm::detail::line_text(hm::Account{}, 0, std::nullopt, false, std::array<u64, 3>{1, 0, 1}, std::nullopt, 0, "");
   CHECK(bare ==
@@ -356,6 +543,32 @@ TEST(gpu_hostmem_counts_host_objects_until_the_host_destroys_them) {
   hm::set_hostmem_hooks(before_hooks);
 }
 
+TEST(gpu_texheap_failed_attachment_destroys_texture_before_returning_memory) {
+  struct Reference {
+    unsigned& calls;
+    unsigned& order;
+    void Release() { order = ++calls; }
+  };
+  unsigned calls = 0, texture_order = 0, allocation_order = 0;
+  Reference resource{calls, texture_order}, piece{calls, allocation_order};
+  Reference* texture = &resource;
+
+  // CreatePlacedResource succeeded but SetPrivateDataInterface failed.
+  th::detail::finish_placement(texture, &piece, false);
+  CHECK(texture == nullptr && calls == 2 && texture_order == 1 && allocation_order == 2);
+
+  // Creation itself failed. Only the allocation needs releasing.
+  calls = texture_order = allocation_order = 0;
+  th::detail::finish_placement(texture, &piece, false);
+  CHECK(texture == nullptr && calls == 1 && texture_order == 0 && allocation_order == 1);
+
+  // The texture holds its own allocation reference and stays with the caller.
+  calls = texture_order = allocation_order = 0;
+  texture = &resource;
+  th::detail::finish_placement(texture, &piece, true);
+  CHECK(texture == &resource && calls == 1 && texture_order == 0 && allocation_order == 1);
+}
+
 // Textures placed in the allocator's heaps on the host's device: tiny ones
 // on 4 KiB, larger ones in the pools' heaps, one larger than a heap in a
 // heap of its own; a piece goes back when the host destroys its texture.
@@ -385,9 +598,14 @@ TEST(gpu_texheap_places_textures_in_heaps_that_stay) {
   REQUIRE(a != nullptr);
   const auto bytes_a = th::bytes();
   REQUIRE(bytes_a.has_value());
-  const u64 first_block = th::packed() ? th::kPackedBlock : th::kBlock;
-  CHECK((*bytes_a)[0] >= first_block && (*bytes_a)[1] != 0 && (*bytes_a)[1] <= 65536);
+  const auto layout = th::detail::active_layout();
+  REQUIRE(layout.has_value());
+  const bool compact = *layout != th::detail::Layout::Default;
+  const u64 normal_block = compact ? th::kCompactBlock : th::kBlock;
   const D3D12_RESOURCE_DESC got = a->GetDesc();
+  const bool small_alignment = got.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+  const u64 first_block = th::packed() || (small_alignment && compact) ? th::kPackedBlock : normal_block;
+  CHECK((*bytes_a)[0] == first_block && (*bytes_a)[1] != 0 && (*bytes_a)[1] <= 65536);
   CHECK(got.Width == 64 && got.Height == 64 && got.Format == DXGI_FORMAT_R8G8B8A8_UNORM);
   // 1024x1024 with its levels: in a pool's heap, on 64 KiB.
   const D3D12_RESOURCE_DESC large = texture_desc(1024, 1024, 0);
@@ -407,11 +625,9 @@ TEST(gpu_texheap_places_textures_in_heaps_that_stay) {
   const auto blocks = th::blocks();
   REQUIRE(blocks.has_value());
   CHECK((*blocks)[0] >= 1 && (*blocks)[2] >= (*blocks)[1] + 64 * kMib);
-  if (th::packed()) {
-    CHECK((*blocks)[1] == (*blocks)[0] * th::kBlock - (th::kBlock - th::kPackedBlock));
-  } else {
-    CHECK((*blocks)[1] == (*blocks)[0] * th::kBlock);
-  }
+  // The tiny texture can use a separate 8 MiB heap. The larger one
+  // uses the main pool, including on the automatic shared layout.
+  CHECK((*blocks)[1] == first_block + ((*blocks)[0] - 1) * normal_block);
   CHECK(g_made_told == 3);
   const std::string line = cm::line(hm::now(), 0);
   CHECK(line.find("0 textures placed in a heap made past it, 1 given a heap of their own; of 3 streamed textures placed") !=

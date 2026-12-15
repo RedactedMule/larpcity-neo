@@ -26,6 +26,9 @@
 #include "larp/gpu/descriptor.h"
 #include "larp/gpu/descriptor_host.h"
 #include "larp/gpu/device.h"
+#include "larp/gpu/host.h"
+#include "larp/shader/emit/dense.h"
+#include "larp/shader/emit/emit.h"
 
 using namespace larp;
 namespace ob = larp::gpu::object;
@@ -35,7 +38,7 @@ namespace dh = larp::gpu::descriptor::host;
 namespace {
 template <class F>
 F at(ob::This o, usize slot) {
-  return reinterpret_cast<F>(o->table()[slot]);
+  return std::bit_cast<F>(o->table()[slot]);
 }
 ID3D12Device* g_host = nullptr;
 u32 g_retired = 0;
@@ -115,6 +118,41 @@ TEST(gpu_descriptor_host_what_the_host_takes_for_a_buffer_view) {
   CK(dh::typeless_as_float(39) == 41u && !dh::typeless_as_float(27) && !dh::typeless_as_float(41));
 }
 
+TEST(gpu_descriptor_host_typed_buffer_support) {
+  constexpr u32 buffer = D3D12_FORMAT_SUPPORT1_BUFFER;
+  constexpr u32 typed = D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
+  for (const bool wine : {false, true}) {
+    CK(!dh::buffer_support_ok(0, false, wine) && !dh::buffer_support_ok(typed, true, wine));
+    CK(dh::buffer_support_ok(buffer, false, wine));
+    CK(dh::buffer_support_ok(buffer, true, wine) == wine);
+    CK(dh::buffer_support_ok(buffer | typed, true, wine));
+  }
+  // Element size alone is insufficient for a depth or sRGB buffer view.
+  for (const auto f : {DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB}) {
+    CK(dh::buffer_view_ok(f, 0, 16, 0, false, 4096));
+    CK(!dh::buffer_support_ok(D3D12_FORMAT_SUPPORT1_TEXTURE2D, false, false));
+  }
+}
+
+TEST(gpu_descriptor_host_format_support_is_device_local) {
+  gpu::host::Host::Answers first, second;
+  constexpr u32 f = DXGI_FORMAT_R32_FLOAT;
+  constexpr u32 flags = u32{D3D12_FORMAT_SUPPORT1_BUFFER} | u32{D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW};
+  unsigned calls = 0;
+  const auto ask = [&](std::optional<u32> reply) {
+    ++calls;
+    return reply;
+  };
+  CK(first.format_support(f, [&] { return ask(std::nullopt); }) == 0 && calls == 1);
+  CK(first.format_support(f, [&] { return ask(flags); }) == flags && calls == 2);
+  CK(first.format_support(f, [&] { return ask(0); }) == flags && calls == 2);
+  CK(second.format_support(f, [&] { return ask(0); }) == 0 && calls == 3);
+  CK(second.format_support(f, [&] { return ask(flags); }) == 0 && calls == 3);
+  CK(first.format_support(f + 1, [&] { return ask(0); }) == 0 && calls == 4);
+  CK(first.format_support(256, [&] { return ask(flags); }) == flags && calls == 5);
+  CK(first.format_support(~u32{0}, [&] { return ask(std::nullopt); }) == 0 && calls == 6);
+}
+
 TEST(gpu_descriptor_host_the_memory_a_buffer_view_reads) {
   dh::set_host_hooks({});
   // A structured view of a buffer the title placed: 4 elements of 16 bytes from the third.
@@ -148,6 +186,22 @@ TEST(gpu_descriptor_host_the_memory_a_buffer_view_reads) {
   typed[0] = 2;
   typed[7] = 0;
   CK(dh::buffer_range(ds::Placed{false, buffer, typed}) == std::pair<u64, u64>(0x10020, 64));
+  // Multiplication wraps for a 16-byte stride and a first element of 2^60. Never watch the base instead.
+  auto wrapped = view;
+  wrapped[4] = 0;
+  wrapped[5] = 1u << 28;
+  const ds::Placed bad_srv{false, buffer, wrapped};
+  CK(!dh::buffer_range(bad_srv) && !dh::buffer_copy_watched(bad_srv));
+  CK(dh::fed_bytes(buffer, wrapped) == std::unexpected(dh::NotFed::Outside));
+  // The start of this UAV fits, but the exclusive end overflows. A neighboring span is still valid.
+  auto late = unordered;
+  late[10] = 0xffff'ffb0;
+  late[11] = ~u32{0};
+  CK(!dh::buffer_range(ds::Placed{true, buffer, late}));
+  late[10] = 0xffff'ff90;
+  CK(dh::buffer_range(ds::Placed{true, buffer, late}) == std::pair<u64, u64>(~u64{0} - 79, 64));
+  late[10] = 0xffff'fff0;
+  CK(!dh::buffer_range(ds::Placed{true, buffer, late}));
   // Not buffers, and views of nothing.
   auto texture = buffer;
   texture[0] = 3;
@@ -218,6 +272,19 @@ TEST(gpu_descriptor_host_sampler_heap_on_the_host) {
   CK(heap->mirror_by(0, start, dh::By::Write) == ds::View(ds::Sampler{plain}));
   CK(heap->mirror(0, start, true) == ds::View(ds::Sampler{plain}));
   CK(heap->mirror_by(1, start + 16, dh::By::Write) == ds::View(ds::ConsoleSampler{console}));
+  // Mirror through the actual device's Options19 path. Sanitizing the host
+  // sampler must leave the guest record intact for a later remake.
+  auto aniso = console;
+  aniso[1] = aniso[2] = 3;
+  aniso[3] = 1;
+  aniso[6] = 0;
+  aniso[9] = std::bit_cast<u32>(2.75f);
+  aniso[10] = std::bit_cast<u32>(8.0f);
+  aniso[13] = 8;
+  at<void (*)(ob::This, const std::array<u32, 27>*, u64)>(dev, 61)(dev, &aniso, start + 48);
+  CK(heap->mirror_by(3, start + 48, dh::By::Write) == ds::View(ds::ConsoleSampler{aniso}));
+  heap->remake(3, start + 48, dh::By::Draw);
+  CK(ds::view(start + 48) == ds::View(ds::ConsoleSampler{aniso}) && !dh::device_removed());
   // A slot never written reads nothing; one past the heap is not made.
   CK(!heap->mirror_by(2, start + 32, dh::By::Write) && !heap->mirror_by(8, start, dh::By::Write));
   // The record goes: the slot is a plain sampler again.
@@ -266,6 +333,12 @@ TEST(gpu_descriptor_host_view_heap_on_the_host) {
   // No tables of strides and shifts without the host's buffers.
   CK(!heap->strides_gpu() && !heap->shifts_gpu() && heap->strides_buffer() == nullptr);
   heap->set_shift(3, 4);
+  const bool packed = (shader::emit::shader_opt() & (shader::emit::kOptSelectiveBias | shader::emit::kOptPackedBias)) != 0;
+  CK(heap->held_shift(3) == (packed ? 4u : 0u));
+  heap->set_shift(3, 12);
+  CK(heap->held_shift(3) == (packed ? 12u : 0u));
+  heap->set_shift(3, 0);
+  CK(heap->held_shift(3) == 0 && !heap->shifts_gpu() && !heap->shifts_buffer());
 
   // Dynamic slots: runs after the heap view's own slot, given back and taken again.
   const u32 base = heap->title_null() + 1;
@@ -300,10 +373,34 @@ TEST(gpu_descriptor_host_view_heap_on_the_host) {
   CK(references(buffer) == before + 2 && heap->keeps(*run) && heap->keeps(*run + 1));
   heap->null_raw_uav_at(*run + 1);
   CK(references(buffer) == before + 1 && !heap->keeps(*run + 1));
+  // A failed TryCreate does not replace an old descriptor. The caller must invalidate it and release its hold.
+  auto rejecting = with_device();
+  rejecting.byteviews_srv = [](ID3D12Device*, ID3D12Resource*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, u64, usize) {
+    return false;
+  };
+  static ID3D12Resource* card;
+  card = buffer;
+  rejecting.heapfeed_card_buffer = [](ID3D12Resource** out, u64* from, u64* len) {
+    card->AddRef();
+    *out = card;
+    *from = 0x10000;
+    *len = 4096;
+    return true;
+  };
+  dh::set_host_hooks(rejecting);
+  CK(!heap->raw_at(*run, buffer, 48, 256));
+  CK(!heap->keeps(*run) && references(buffer) == before);
+  CK(!heap->heap_view(0x10000, 16) && !heap->heap_view(0x10010, 16));
+  CK(!heap->keeps(base) && references(buffer) == before);
+  dh::set_host_hooks(with_device());
+  card = nullptr;
+  CK(heap->raw_at(*run, buffer, 32, 256));
+  heap->raw_uav_at(*run + 1, buffer, 0, 4096);
   g_retired = 0;
   heap->release(*run, 2);
-  CK(references(buffer) == before && g_retired == 1 && !heap->keeps(*run));
-  heap->null_raw_at(*run);
+  CK(references(buffer) == before && g_retired == 2 && !heap->keeps(*run) && !heap->keeps(*run + 1));
+  heap->release(*run, 2);
+  CK(references(buffer) == before && g_retired == 2);
 
   // Title slots from their records: a constant view with no host copy reads a null view, and
   // waits for a draw as buffer views do.
@@ -564,6 +661,24 @@ TEST(gpu_descriptor_host_a_null_unordered_view_has_its_views_dimension_and_class
   CK(null_unordered(placed_uav(3, 10, 42, 4))[0] == kR32Uint);
   CK(null_unordered(placed_uav(4, 42, 10, 8))[0] == kR32Float && null_unordered(placed_uav(4, 42, 10, 8))[1] == 8);
   CK(null_unordered(placed_uav(1, 0, 2, 1))[0] == kR32Float && null_unordered(placed_uav(1, 0, 2, 1))[1] == 1);
+}
+
+TEST(gpu_descriptor_host_dynamic_uav_release_keeps_dimension_and_channel_class) {
+  // Compare the defined fields only. The final word is union padding.
+  const auto same = [](const auto& restored, const auto& expected) {
+    return restored && std::equal(expected.begin(), expected.begin() + 9, restored->begin());
+  };
+  for (const u32 dim : {2u, 3u, 4u, 5u, 8u}) {
+    for (const u32 format : {28u, 30u, 41u, 42u, 43u}) {
+      CK(same(dh::detail::released_uav_words({format, dim}), dh::null_uav_words(dim, format)));
+    }
+  }
+  for (const u32 format : {28u, 30u, 41u, 42u, 43u}) {
+    CK(same(dh::detail::released_uav_words({format, 1}), dh::null_uav_buffer_words(buffer_uav(format, 0, 0))));
+  }
+  CK(same(dh::detail::released_uav_words({39, 1, 0, 0, 1, 0, 0, 0, 1}), kRawNull));
+  CK(!dh::detail::released_uav_words({0, 4}));
+  CK(!dh::detail::released_uav_words({28, 6}));
 }
 
 TEST(gpu_descriptor_host_a_null_unordered_view_of_no_known_class_is_unsigned) {
@@ -974,4 +1089,145 @@ TEST(gpu_descriptor_host_default_and_unknown_stripe_modes_keep_the_original_mapp
   }
   CK(ok);
   CK(dh::Stripes(1'000'000, 1).len() == 1024 && dh::Stripes(1'000'000, 2).len() == 16384);
+}
+
+// The stage region can outlive the heap that created its shifts mapping.
+// A separate witness keeps this test safe even when the region loses its reference.
+TEST(gpu_descriptor_host_shift_mapping_survives_the_host_heap) {
+  MEMORYSTATUSEX memory{};
+  memory.dwLength = sizeof memory;
+  if (!host_device() || !GlobalMemoryStatusEx(&memory) || memory.ullAvailPhys < (u64{3} << 30)) {
+    std::printf("  (shift mapping lifetime needs a host device and 3 GiB of free memory)\n");
+    return;
+  }
+  static std::shared_ptr<dh::Shifts> staged;
+  staged.reset();
+  ds::detail::reset();
+  dh::detail::reset();
+  ds::set_host_side({});
+  ds::set_descriptor_hooks({});
+  const u32 limit = ds::view_heap_limit(), end = ds::view_title_limit();
+  auto h = with_device();
+  h.upload_buffer = [](u64 bytes, ID3D12Resource** buffer, u8** data) {
+    D3D12_HEAP_PROPERTIES props{};
+    props.Type = D3D12_HEAP_TYPE_UPLOAD;
+    props.CreationNodeMask = props.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = bytes;
+    rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* resource = nullptr;
+    if (FAILED(g_host->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                               nullptr, IID_PPV_ARGS(&resource))))
+      return false;
+    D3D12_RANGE no_read{};
+    void* ptr = nullptr;
+    if (FAILED(resource->Map(0, &no_read, &ptr))) {
+      resource->Release();
+      return false;
+    }
+    *buffer = resource;
+    *data = static_cast<u8*>(ptr);
+    return true;
+  };
+  h.stage_use_region = [](ID3D12DescriptorHeap*, usize, u32, u32, u32, const std::shared_ptr<dh::Shifts>& table) {
+    staged = table;
+  };
+  dh::set_host_hooks(h);
+  auto heap = dh::HostHeap::make(false, 64);
+  CK(heap && staged && heap->shifts_buffer());
+  if (heap && staged && heap->shifts_buffer()) {
+    ID3D12Resource* const buffer = heap->shifts_buffer();
+    const dh::Kept witness(buffer);
+    heap->set_shift(7, 8);
+    CK(heap->held_shift(7) == 8);
+    const auto run = heap->dynamic(2);
+    CK(run.has_value());
+    if (run) {
+      // A slot can show a raw view until its owning list finishes. An
+      // adjacent slot must keep its shift and reference until its own release.
+      CK(heap->raw_at(*run, buffer, 0, 256) && heap->raw_at(*run + 1, buffer, 0, 256));
+      heap->set_shift(*run, 4);
+      heap->set_shift(*run + 1, 8);
+      heap->release(*run, 1);
+      CK(heap->held_shift(*run) == 0 && !heap->keeps(*run));
+      CK(heap->held_shift(*run + 1) == 8 && heap->keeps(*run + 1));
+      heap->release(*run + 1, 1);
+      CK(heap->held_shift(*run + 1) == 0 && !heap->keeps(*run + 1));
+    }
+    // A placed texture is held by the recording list, not by kept_[index].
+    // The lookup's actual descriptor is the one to clear when the list ends.
+    static ID3D12Resource* texture = nullptr;
+    D3D12_HEAP_PROPERTIES props{};
+    props.Type = D3D12_HEAP_TYPE_DEFAULT;
+    props.CreationNodeMask = props.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC image{};
+    image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    image.Width = image.Height = 4;
+    image.DepthOrArraySize = 2;
+    image.MipLevels = 1;
+    image.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    image.SampleDesc.Count = 1;
+    const auto single = heap->dynamic(1);
+    CK(single.has_value());
+    if (single && SUCCEEDED(g_host->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &image,
+                                                           D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                           IID_PPV_ARGS(&texture)))) {
+      auto registry = ds::descriptor_hooks();
+      registry.texevents_takes = [](const ds::View&) { return true; };
+      ds::set_descriptor_hooks(registry);
+      auto lookup = h;
+      lookup.texevents_lookup = [](const ds::View&) {
+        dh::EventFound found;
+        found.found = true;
+        found.texture = texture;
+        found.words = {28, 8, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, 0, 1};
+        return found;
+      };
+      dh::set_host_hooks(lookup);
+      {
+        const auto held = heap->make_held(*single, ds::Placed{false, {}, {}});
+        CK(held.get() == texture && !heap->keeps(*single));
+        heap->set_shift(*single, 8);
+        heap->release(*single, 1);
+        CK(heap->held_shift(*single) == 0 && held.get() == texture && !dh::device_removed());
+      }
+      ds::set_descriptor_hooks({});
+      dh::set_host_hooks(h);
+      CK(texture->Release() == 0);
+      texture = nullptr;
+    } else {
+      CK(false);
+    }
+    heap.reset();
+    const u32 before = references(buffer);
+    dh::write_shift(staged.get(), 7, 8);
+    dh::write_shift(staged.get(), 7, 4);
+    dh::write_shift(staged.get(), dh::kSlotStridesCount, 4);
+    staged.reset();
+    CK(before == references(buffer) + 1);
+  }
+  heap.reset();
+  staged.reset();
+  ds::set_view_heap_limit(limit);
+  ds::set_view_title_limit(end);
+  dh::detail::reset();
+  dh::set_host_hooks({});
+}
+
+// A staged view can be reissued without a store to write-combined memory.
+TEST(gpu_descriptor_host_shifts_write_only_a_changed_slot) {
+  std::vector<u32> slots(dh::kSlotStridesCount + 1, 0);
+  dh::Shifts table(slots.data(), dh::Kept{});
+  dh::write_shift(&table, 7, 8);
+  CK(slots[7] == 8);
+  slots[7] = 0xDEADBEEF;
+  dh::write_shift(&table, 7, 8);
+  CK(slots[7] == 0xDEADBEEF);
+  dh::write_shift(&table, 7, 4);
+  CK(slots[7] == 4);
+  dh::write_shift(&table, dh::kSlotStridesCount, 4);
+  CK(slots.back() == 0);
 }

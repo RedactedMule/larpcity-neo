@@ -226,10 +226,9 @@ struct Got {
 void forgot(u32 i, u32 generation);
 // Whether `view` is one the title made of no resource: a null view of its own.
 [[nodiscard]] bool of_nothing(const View& view) noexcept;
-// Every kSweepFrames frames: lets go of the kept views no list used for
-// kIdleFrames frames and of those that answer no more, and ends the sets of
-// threads that make views no more. Called before a submission starts, by the
-// thread that submits.
+// Spread the table scan over kSweepFrames frames. Let go of kept views
+// idle for more than kIdleFrames or no longer answering. Check the shared
+// maps and abandoned sets every kSweepFrames. Called before submission.
 void sweep();
 
 // What carry made of a placed buffer view named whole in its record.
@@ -476,8 +475,28 @@ struct SlotsNow {
   u32 slots = 0;
 };
 [[nodiscard]] SlotsNow slots_now();
-// For tests: the frame the last sweep ran at is forgotten, so the next one
-// runs.
+// Each allocated page is checked once per sweep interval. Scanning part
+// of each page balances sparse tables without a second page index. A gap
+// in submissions catches up any missed slices, up to a full page.
+inline constexpr usize kPageEntries = usize{1} << 12;
+inline constexpr u64 kSweepAgain = ~u64{0};
+struct SweepWindow {
+  usize first = 0;
+  usize count = 0;
+
+  [[nodiscard]] constexpr usize index(usize offset) const noexcept { return (first + offset) % kPageEntries; }
+};
+
+[[nodiscard]] constexpr SweepWindow sweep_window(u64 last, u64 frame) noexcept {
+  static_assert(kPageEntries % kSweepFrames == 0);
+  constexpr usize slice = kPageEntries / kSweepFrames;
+  if (last == kSweepAgain) return {0, kPageEntries};
+  if (frame <= last) return {};
+  if (frame - last >= kSweepFrames) return {0, kPageEntries};
+  return {static_cast<usize>(last % kSweepFrames) * slice, static_cast<usize>(frame - last) * slice};
+}
+
+// For tests: make the next sweep a full one even in the current frame.
 void sweep_again() noexcept;
 
 }  // namespace detail

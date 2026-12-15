@@ -55,12 +55,13 @@ struct Copy {
 };
 
 // A packed index buffer to decode: the geometry, the source (host address on 16 and its bias), its triangles, the
-// corner swap.
+// corner swap, the bytes of the buffer.
 struct Decode {
   usize geometry = 0;
   std::pair<u64, u64> source;
   u32 triangles = 0;
   bool swap = false;
+  u32 bytes = 0;
 };
 // Quantised positions (vertex format 16) to decode: the geometry, the source of the header and vertices, the
 // vertices, the stride.
@@ -123,7 +124,7 @@ void size_job(const Ready& ready, Job& job);
 // host copies it reads go into `copies`.
 struct Geometry {
   GeometryDesc desc;
-  std::optional<std::tuple<std::pair<u64, u64>, u32, bool>> decode;
+  std::optional<std::tuple<std::pair<u64, u64>, u32, bool, u32>> decode;
   std::optional<std::pair<std::pair<u64, u64>, u32>> positions;
   std::optional<std::pair<u64, std::array<u32, 12>>> transform;
 };
@@ -144,6 +145,25 @@ template <class Items>
   if (cursor >= items.size()) return nullptr;
   if (items[cursor].first != index) return nullptr;
   return &items[cursor++].second;
+}
+
+// What copied barriers ahead of CopyRaytracingAccelerationStructure and the
+// positions' copy that goes with it, each once (upstream larp #5484): always
+// the source; the destination where it is another buffer (a reused
+// destination's earlier reads and writes on the list); the positions' pool
+// where the positions are copied.
+template <class T>
+[[nodiscard]] constexpr std::pair<std::array<T, 3>, usize> pre_copy_uav_targets(T from, T dest,
+                                                                                const std::optional<T>& pool) {
+  std::array<T, 3> out{from, from, from};
+  usize len = 1;
+  if (!(dest == from)) out[len++] = dest;
+  if (pool) {
+    bool seen = false;
+    for (usize i = 0; i < len; ++i) seen = seen || out[i] == *pool;
+    if (!seen) out[len++] = *pool;
+  }
+  return {out, len};
 }
 
 // ---- calls ----
@@ -174,6 +194,7 @@ struct JobCalls {
   void (*root_uav)(const list::HostList* list, u32 index, u64 gpu) = nullptr;
   void (*dispatch)(const list::HostList* list, u32 x, u32 y, u32 z) = nullptr;
   // HostList::noted_barrier, keep(resource), hold of two ranges, scratch(len) (none: no upload memory).
+  void (*note_rt_write)(const list::HostList* list) = nullptr;
   void (*noted_barrier)(const list::HostList* list) = nullptr;
   void (*keep)(const list::HostList* list, const HostRef& resource) = nullptr;
   void (*hold_ranges)(const list::HostList* list, std::array<std::shared_ptr<Range>, 2> ranges) = nullptr;

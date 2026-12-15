@@ -596,7 +596,7 @@ int key_run(const char* spec) {
   build.pod(heap);
   build.pod(title);
   build.pod(static_cast<u8>(em::host_uses_wave32()));
-  build.pod(static_cast<u8>(em::host_nvidia()));
+  build.pod(static_cast<u8>(em::host_vendor()));
   for (const std::string_view name : larp::shader::kSwitches) {
     build.update(name.data(), name.size());
     build.update("=", 1);

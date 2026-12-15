@@ -1,4 +1,5 @@
 #include "larp/gpu/list.h"
+#include "larp/gpu/list_guards.h"
 #include "larp/gpu/host.h"
 #include "larp/gpu/host_list.h"
 
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <memory>
 #include <unordered_set>
 
 #include "larp/core/log.h"
@@ -19,6 +21,7 @@
 #include "larp/gpu/device.h"
 #include "larp/gpu/perf_flags.h"
 #include "larp/gpu/pix.h"
+#include "larp/gpu/record_priority.h"
 #include "larp/gpu/signature.h"
 
 namespace larp::gpu::list {
@@ -111,7 +114,10 @@ using State = Owned<RecordState>;
 // The host list's methods (host.rs's HostList), through the hooks.
 namespace hl {
 ID3D12GraphicsCommandList* commands(const HostList* l) {
+  // Test and invoke the same callback. A separately published flag can
+  // outlive its table and bypass an override installed by another thread.
   const auto f = hooks().host_list_commands;
+  if (f == direct_host_commands) [[likely]] return direct_host_commands(l);
   return f != nullptr ? f(l) : nullptr;
 }
 void open(const HostList* l) {
@@ -284,8 +290,10 @@ struct List {
   // the draw state the title set.
   std::mutex uploads_mu;
   std::vector<Upload> uploads;
+  u8* upload_cur = nullptr;
+  u8* upload_end = nullptr;
   Host host;
-  std::mutex state_mu;
+  OwnerMutex state_mu;
   State state;
   // The parts of the recording before `host`, in order, each closed: the
   // list is cut at its waits for memory values (cut).
@@ -325,6 +333,14 @@ static_assert(offsetof(List, uploads_mu) >= 0x560 + 1024);
 
 List& list_of(This self) { return *reinterpret_cast<List*>(const_cast<object::Object*>(self)); }
 
+// Waits can put one recording into separate submissions. A queue can drop
+// a waiting tail while the GPU still reads an earlier part. Each submission
+// that names the recording therefore keeps its slots and upload memory.
+struct SplitRecording {
+  State state;
+  std::vector<Upload> uploads;
+};
+
 // The host side of a submitted list, taken from it: a queue that waits for a
 // fence runs it later, and the title may reset the list meanwhile. With it
 // go the upload memory and the dynamic descriptor slots its commands name,
@@ -332,14 +348,23 @@ List& list_of(This self) { return *reinterpret_cast<List*>(const_cast<object::Ob
 struct Detached {
   Host host;
   std::vector<Upload> uploads;
-  // The recording's draw state; none with an earlier part of a list cut at
-  // waits (the state goes with the list's last part).
   State state;
+  std::shared_ptr<SplitRecording> split;
 
   Detached(Host h, std::vector<Upload> u, State s) noexcept
       : host(std::move(h)), uploads(std::move(u)), state(std::move(s)) {}
   Detached(Detached&&) noexcept = default;
   Detached& operator=(Detached&&) noexcept = default;
+  // All references are made before detach_parts returns. No new references
+  // can appear once a submission lands. Reuse a sole owner's state if we
+  // can. If two owners finish together, both may skip pooling, in which
+  // case the shared recording releases its resources on the last drop.
+  void reclaim_split() noexcept {
+    if (split && split.use_count() == 1) {
+      state = std::move(split->state);
+      uploads = std::move(split->uploads);
+    }
+  }
   // In the order the Rust drops its fields.
   ~Detached() {
     host.reset();
@@ -477,6 +502,7 @@ void recycle_lists(std::vector<Detached> lists, std::span<const usize> ran) {
     }
     for (usize i = 0; i < lists.size(); ++i) {
       Detached d = std::move(lists[i]);
+      d.reclaim_split();
       if (d.state) {
         draw(hooks().draw_clear, d.state.get());
         states.push_back(std::move(d.state));
@@ -509,6 +535,7 @@ void recycle_lists(std::vector<Detached> lists, std::span<const usize> ran) {
   }
   for (usize i = 0; i < lists.size(); ++i) {
     Detached d = std::move(lists[i]);
+    d.reclaim_split();
     // The descriptor slots and the upload memory its commands named (the
     // state cleared as dropping it did, and kept for another).
     if (d.state) {
@@ -756,6 +783,8 @@ Took take_from(List& list, bool with_gate) {
   {
     std::lock_guard lock(list.uploads_mu);
     t.uploads = std::exchange(list.uploads, {});
+    list.upload_cur = nullptr;
+    list.upload_end = nullptr;
   }
   State spare = spare_state();
   {
@@ -797,13 +826,13 @@ extern const std::array<object::Fn, 160> kListFunctions;
 extern const std::array<object::Fn, 160> kNewerListFunctions;
 
 // Runs `f` with the host list and draw state of a title list, if there is a
-// host GPU.
+// host GPU. The fast claim excludes both state_of readers and other recorders.
 template <class F>
 void with_state(This self, F&& f) {
   const HostList* const list = host_list(self);
   if (list == nullptr) return;
   List& l = list_of(self);
-  std::lock_guard lock(l.state_mu);
+  OwnerMutex::OwnerGuard lock(l.state_mu);
   f(list, l.state.get());
 }
 
@@ -842,8 +871,42 @@ Hresult close(This self) {
   return object::kOk;
 }
 
+// A zero handle asks about this worker. The retained handle is used only
+// by the meter and teardown to restore the same worker, even while idle.
+struct RecordThreads {
+  static constexpr int highest = THREAD_PRIORITY_HIGHEST;
+  static std::optional<int> priority(usize id) noexcept {
+    const int value = GetThreadPriority(id ? reinterpret_cast<HANDLE>(id) : GetCurrentThread());
+    if (value == THREAD_PRIORITY_ERROR_RETURN) return std::nullopt;
+    return value;
+  }
+  static usize keep_current() noexcept {
+    HANDLE thread = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &thread,
+                         THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION | SYNCHRONIZE, FALSE, 0))
+      return 0;
+    return reinterpret_cast<usize>(thread);
+  }
+  static bool set(usize id, int value) noexcept {
+    return SetThreadPriority(reinterpret_cast<HANDLE>(id), value) != 0;
+  }
+  static bool ended(usize id) noexcept { return WaitForSingleObject(reinterpret_cast<HANDLE>(id), 0) == WAIT_OBJECT_0; }
+  static void close(usize id) noexcept { CloseHandle(reinterpret_cast<HANDLE>(id)); }
+};
+
+std::atomic<detail::RecordTiming*> g_record_timing{nullptr};
+
+void recording_priority() {
+  if (auto* timing = g_record_timing.load(std::memory_order_acquire)) {
+    thread_local u64 observed = 0;
+    RecordThreads threads;
+    timing->recording(threads, observed);
+  }
+}
+
 Hresult reset(This self, This allocator, This pipeline) {
   if (allocator == nullptr) return object::kInvalidArg;
+  recording_priority();
   LARP_ZONE("list: reset");
   if (const auto f = hooks().dlssfg_discard_recording) f(self);
   // Every submission of the list has run (submissions are waited for).
@@ -851,6 +914,8 @@ Hresult reset(This self, This allocator, This pipeline) {
   {
     std::lock_guard lock(list.uploads_mu);
     list.uploads.clear();
+    list.upload_cur = nullptr;
+    list.upload_end = nullptr;
   }
   // The parts of a recording that was cut and never submitted go with it (a
   // submission takes the parts it runs). The title neither records into the
@@ -865,13 +930,14 @@ Hresult reset(This self, This allocator, This pipeline) {
     list.open_events.clear();
     list.open_overflow = 0;
   }
-  with_state(self, [&](const HostList* host, RecordState* state) {
+  if (const HostList* const host = host_list(self)) {
+    std::lock_guard lock(list.state_mu);
     descriptor::host::clear_list_memo(reinterpret_cast<usize>(host));
     hl::reset(host);
     record_compute(host, list.kind);
     if (const auto f = hooks().cardzones_own_start) f(host);
-    draw(hooks().draw_reset, state, pipeline);
-  });
+    draw(hooks().draw_reset, list.state.get(), pipeline);
+  }
   return object::kOk;
 }
 
@@ -879,54 +945,43 @@ Hresult reset(This self, This allocator, This pipeline) {
 // does not have (buffers so far), or is a transition of a texture: recorded
 // here as the texture barrier it stands for (barriers::title_transition).
 std::optional<Barrier> host_barrier(const HostList* list, const Barrier& b) {
+  if (b.kind == 0) {
+    // A split barrier's first half: its second half transitions.
+    constexpr u32 kBeginOnly = 1;
+    if ((b.flags & kBeginOnly) != 0) return std::nullopt;
+    if (resource::host_side(b.first)) {
+      const u32 subresource = static_cast<u32>(b.second);
+      const u32 before = static_cast<u32>(b.second >> 32);
+      if (const auto f = hooks().barriers_title_transition)
+        f(list, reinterpret_cast<usize>(b.first), subresource, before, static_cast<u32>(b.last));
+    }
+    return std::nullopt;
+  }
   // A title texture's host texture is named by enhanced barriers alone: a
   // legacy barrier that names one names no resource on the host, which is
   // every resource. A texture of the layer's own (an object at a loaded
-  // handle) is named as it is. False: no host side.
-  const auto host = [](This r, This* out) {
-    const resource::Made made = resource::host_side(r);
-    if (!made) return false;
-    *out = made.host->rest().has_value() ? reinterpret_cast<This>(made.host->texture) : nullptr;
-    return true;
-  };
-  switch (b.kind) {
-    case 0: {
-      // A split barrier's first half: its second half transitions.
-      constexpr u32 kBeginOnly = 1;
-      if ((b.flags & kBeginOnly) != 0) return std::nullopt;
-      if (resource::host_side(b.first)) {
-        const u32 subresource = static_cast<u32>(b.second);
-        const u32 before = static_cast<u32>(b.second >> 32);
-        if (const auto f = hooks().barriers_title_transition)
-          f(list, reinterpret_cast<usize>(b.first), subresource, before, static_cast<u32>(b.last));
-      }
-      return std::nullopt;
-    }
-    case 1: {
-      Barrier out = b;
-      if (b.first != nullptr && !host(b.first, &out.first)) return std::nullopt;
-      if (b.second != 0) {
-        This second = nullptr;
-        if (!host(reinterpret_cast<This>(static_cast<uptr>(b.second)), &second)) return std::nullopt;
-        out.second = reinterpret_cast<u64>(second);
-      }
-      return out;
-    }
-    case 2: {
-      Barrier out = b;
-      if (b.first != nullptr) {
-        // A depth texture's unordered access is its colour twin's (the host
-        // gives the depth texture none): the barrier is on the texture
-        // shaders write, one of the layer's own.
-        if (ID3D12Resource* const twin = resource::twin_resource(b.first))
-          out.first = reinterpret_cast<This>(twin);
-        else if (!host(b.first, &out.first))
-          return std::nullopt;
-      }
-      return out;
-    }
-    default: return std::nullopt;
-  }
+  // handle) is named as it is, and a depth texture's unordered access is its
+  // colour twin's (the host gives the depth texture none): the barrier is on
+  // the texture shaders write. The list holds either until its reset.
+  return legacy_barrier(
+      b,
+      [](This r, bool prefer_twin) -> std::optional<LegacyNamed> {
+        resource::Made made = resource::host_side(r);
+        if (!made) return std::nullopt;
+        if (prefer_twin && made.twin != nullptr) {
+          const This named = reinterpret_cast<This>(made.twin->colour->texture);
+          return LegacyNamed{named, std::move(made.twin), nullptr};
+        }
+        if (!made.host->rest().has_value()) return LegacyNamed{};
+        const This named = reinterpret_cast<This>(made.host->texture);
+        return LegacyNamed{named, nullptr, std::move(made.host)};
+      },
+      [list](const std::shared_ptr<resource::Twin>& twin) {
+        if (const auto f = hooks().host_list_holds_twin) f(list, twin);
+      },
+      [list](std::shared_ptr<resource::HostTexture> texture) {
+        if (const auto f = hooks().host_list_hold) f(list, std::move(texture));
+      });
 }
 
 // An unordered access barrier on every resource: earlier shader writes
@@ -1095,12 +1150,16 @@ bool unlike(This dst, This src) {
 
 void copy_resource(This self, This dst, This src) {
   LARP_ZONE_FINE("list: copy resource");
+  // Buffers also pass through here. A whole-buffer self-copy must not
+  // schedule a deferred copy or change ownership of the buffer.
+  if (dst == src) return;
   const HostList* const list = host_list(self);
   if (list == nullptr) return;
   ID3D12Resource* const to = resource::host_resource(dst);
   ID3D12Resource* const from = resource::host_resource(src);
   if (to != nullptr && from != nullptr) {
-    if (unlike(dst, src)) return;
+    // A resource copied onto itself is invalid in D3D12.
+    if (to == from || unlike(dst, src)) return;
     uses(list, dst, kCopyDest);
     uses(list, src, kCopySource);
     texture_host_written(dst);
@@ -1306,6 +1365,13 @@ void copy_texture_region(This self, const CopyLocation* dst_at, u32 x, u32 y, u3
   } else {
     ID3D12Resource* const texture = resource::host_resource(src.resource);
     if (texture == nullptr) return;
+    // A subresource copied onto itself, or onto an overlapping part of it,
+    // is invalid in D3D12.
+    if (to == texture) {
+      const auto dst_sub = copy_location_subresource(dst);
+      const auto src_sub = copy_location_subresource(src);
+      if (dst_sub && src_sub && same_subresource_copy_conflicts(*dst_sub, *src_sub, x, y, z, source_box)) return;
+    }
     uses(list, src.resource, kCopySource);
     from.resource = as_this(texture);
   }
@@ -1386,6 +1452,9 @@ void clear_rtv(This self, u64 handle, const std::array<f32, 4>* color, u32 count
 // 1 depth, 2 stencil.
 void clear_dsv(This self, u64 handle, u32 flags, f32 depth, u8 stencil, u32 count, const Rect* rects) {
   LARP_ZONE_FINE("list: clear");
+  // Flags naming neither plane clear nothing, and D3D12 refuses them.
+  const auto clear_flags = dsv_clear_flags(flags);
+  if (!clear_flags) return;
   const ListHooks& h = hooks();
   const HostList* const list = host_list(self);
   This record = nullptr;
@@ -1404,7 +1473,7 @@ void clear_dsv(This self, u64 handle, u32 flags, f32 depth, u8 stencil, u32 coun
   // An open list, a fresh view of a live texture.
   if (ID3D12GraphicsCommandList* const commands = hl::commands(list))
     commands->ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE{dsv},
-                                    static_cast<D3D12_CLEAR_FLAGS>(static_cast<i32>(flags) & 3), depth, stencil,
+                                    static_cast<D3D12_CLEAR_FLAGS>(*clear_flags), depth, stencil,
                                     some ? count : 0, some ? reinterpret_cast<const D3D12_RECT*>(rects) : nullptr);
 }
 
@@ -1476,11 +1545,15 @@ void end_query(This self, This heap, u32 kind, u32 index) {
 // of them.
 void resolve_queries(This self, This heap, u32 kind, u32 first, u32 count, This buffer, u64 offset) {
   LARP_ZONE_FINE("list: resolve queries");
+  if (count == 0) return;
   const auto bytes_of = resource::buffer_bytes(buffer);
   if (!bytes_of) return;
   const auto [data, size] = *bytes_of;
+  // Every result needs at least one aligned word. Check it before
+  // collecting answers, then check the full range after heap clipping.
+  if (!resolve_range_fits(offset, 1, 8, size)) return;
   if (auto answered = query::resolved(heap, kind, first, count)) {
-    if (offset + u64{answered->at.size()} * 8 > size) return;
+    if (answered->at.empty() || !resolve_range_fits(offset, u64{answered->at.size()}, 8, size)) return;
     if (const HostList* list = host_list(self))
       if (const auto f = hooks().host_list_hold_answers) f(list, answered->answers);
     for (usize i = 0; i < answered->at.size(); ++i) {
@@ -1508,7 +1581,7 @@ void resolve_queries(This self, This heap, u32 kind, u32 first, u32 count, This 
     case query::kPipelineStatistics: bytes = 88; break;
     default: break;
   }
-  if (offset + u64{count} * bytes > size) return;
+  if (!resolve_range_fits(offset, u64{count}, bytes, size)) return;
   for (u64 i = 0; i < count; ++i) {
     // Wider results are written as 8-byte pieces.
     for (u64 piece = 0; piece < bytes / 8; ++piece) {
@@ -1558,17 +1631,41 @@ u8* allocate_upload(This self, u32 size32, u32 alignment) {
   // (both 32 bits wide: the upper halves of their registers are not the title's)
   const u64 size = size32;
   const usize align = std::max<usize>(alignment, 16);
-  const usize len = static_cast<usize>(size) + align;
   if (self == nullptr || !std::has_single_bit(align)) return nullptr;
-  Upload block(static_cast<u8*>(std::calloc(len, 1)));
-  if (block == nullptr) return nullptr;
-  // The offset is below `align`, so `size` bytes fit after it.
-  const uptr start = reinterpret_cast<uptr>(block.get());
-  u8* const at = block.get() + (((start + (align - 1)) & ~(uptr{align} - 1)) - start);
   List& list = list_of(self);
+  u8* at = nullptr;
   {
     std::lock_guard lock(list.uploads_mu);
-    list.uploads.push_back(std::move(block));
+    constexpr usize kArenaChunk = 65536;
+    // Keep zero-length allocations distinct, even at the end of a full chunk.
+    if (size != 0 && size <= kArenaChunk / 2 && align <= 4096) {
+      if (list.upload_cur != nullptr) {
+        const uptr cur = reinterpret_cast<uptr>(list.upload_cur);
+        const uptr aligned = (cur + (align - 1)) & ~(uptr{align} - 1);
+        const uptr end = reinterpret_cast<uptr>(list.upload_end);
+        if (aligned <= end && static_cast<usize>(end - aligned) >= size) at = reinterpret_cast<u8*>(aligned);
+      }
+      if (at == nullptr) {
+        Upload chunk(static_cast<u8*>(std::malloc(kArenaChunk)));
+        if (chunk == nullptr) return nullptr;
+        // Take ownership before publishing either cursor.
+        list.uploads.push_back(std::move(chunk));
+        u8* const base = list.uploads.back().get();
+        const uptr start = reinterpret_cast<uptr>(base);
+        const uptr aligned = (start + (align - 1)) & ~(uptr{align} - 1);
+        at = reinterpret_cast<u8*>(aligned);
+        list.upload_end = base + kArenaChunk;
+      }
+      list.upload_cur = at + size;
+      std::memset(at, 0, static_cast<usize>(size));
+    } else {
+      const usize len = static_cast<usize>(size) + align;
+      Upload block(static_cast<u8*>(std::calloc(len, 1)));
+      if (block == nullptr) return nullptr;
+      const uptr start = reinterpret_cast<uptr>(block.get());
+      at = block.get() + (((start + (align - 1)) & ~(uptr{align} - 1)) - start);
+      list.uploads.push_back(std::move(block));
+    }
   }
   with_state(self, [&](const HostList*, RecordState* s) {
     draw(hooks().draw_upload_block, s, reinterpret_cast<u64>(at), size);
@@ -1774,15 +1871,21 @@ void draw_indexed(This self, u32 indices, u32 instances, u32 first, i32 base, u3
 // per signature).
 void execute_indirect(This self, This signature, u32 max, This arguments, u64 offset, This count, u64 count_offset) {
   LARP_ZONE_FINE("list: ExecuteIndirect");
+  if (max == 0) return;
   count_draw();
   const auto layout = signature::layout(signature);
   if (!layout) return;
   const u32 stride = layout->stride;
   const auto args = layout->arguments;
+  // Both ranges must lie inside their buffers: the arguments' by the bytes
+  // the records span, the count's by its one 32-bit word.
   std::optional<u64> address;
-  if (const auto b = resource::buffer_bytes(arguments)) address = reinterpret_cast<u64>(b->first) + offset;
+  if (const auto bytes = indirect_record_bytes(args, stride, max))
+    if (const auto b = resource::buffer_bytes(arguments))
+      address = indirect_buffer_address(reinterpret_cast<u64>(b->first), b->second, offset, *bytes);
   std::optional<u64> counter;
-  if (const auto b = resource::buffer_bytes(count)) counter = reinterpret_cast<u64>(b->first) + count_offset;
+  if (const auto b = resource::buffer_bytes(count))
+    counter = indirect_buffer_address(reinterpret_cast<u64>(b->first), b->second, count_offset, 4);
   bool ran = false;
   if (args.size() == 1 && address && (count == nullptr || counter)) {
     constexpr u32 kDispatch = 2;
@@ -2065,6 +2168,14 @@ void set_list_hooks(const ListHooks& h) noexcept { g_hooks.store(new ListHooks(h
 
 ListHooks list_hooks() noexcept { return hooks(); }
 
+const ListHooks& list_hooks_view() noexcept { return hooks(); }
+
+ID3D12GraphicsCommandList* direct_host_commands(const HostList* list) {
+  return list != nullptr ? list->list : nullptr;
+}
+
+ID3D12GraphicsCommandList* host_commands(const HostList* list) { return hl::commands(list); }
+
 Hresult create_allocator(This, u32 kind, const Iid* iid, This* out) {
   auto* const allocator = new Allocator{object::Object(kAllocatorFunctions.data()), kind};
   return object::hand_out(object::kAllocator, allocator, iid, kAllocatorIids, out);
@@ -2209,6 +2320,18 @@ std::vector<queue::Part> detach_parts(std::span<const This> lists) {
     for (Part& part : took.earlier)
       pieces.emplace_back(std::move(part.waits), Detached(std::move(part.host), {}, State()));
     pieces.emplace_back(std::move(took.gate), Detached(std::move(host), std::move(took.uploads), std::move(took.state)));
+    // A leading wait does not divide the recording. Cuts at writes
+    // without intervening waits also travel in one Taken, so the last
+    // host list can own everything directly in both cases.
+    if (pieces.size() > 1 && std::any_of(pieces.begin() + 1, pieces.end(),
+                                         [](const auto& piece) { return !piece.first.empty(); })) {
+      auto split = std::make_shared<SplitRecording>();
+      split->state = std::move(pieces.back().second.state);
+      split->uploads = std::move(pieces.back().second.uploads);
+      pieces.front().second.split = split;
+      for (usize i = 1; i < pieces.size(); ++i)
+        if (!pieces[i].first.empty()) pieces[i].second.split = split;
+    }
     std::vector<usize> places;
     for (auto& [waits, detached] : pieces) {
       if (!waits.empty()) parts.push_back(Entry{std::move(waits), {}, {}});
@@ -2287,6 +2410,43 @@ void install() noexcept {
   h.list_tables_done = &tables_done;
   h.list_recycle = &recycle;
   queue::set_queue_hooks(h);
+}
+
+RecordPriorityRun::RecordPriorityRun() {
+  char value[64];
+  const DWORD n = GetEnvironmentVariableA("LARP_OPT_RECORD_PRIORITY", value, sizeof value);
+  if (n == 0 || n >= sizeof value || !perf_flags::record_priority_ab(std::string_view(value, n))) return;
+  // A worker that observed the pointer just before shutdown can arrive late.
+  // Keep the stopped object for the process lifetime, with its handles closed.
+  static auto* const timing = new (std::nothrow) detail::RecordTiming;
+  if (!timing) {
+    LARP_LOG(Warn, "gpu", "recording threads: no memory for the priority measurement");
+    return;
+  }
+  detail::RecordTiming* expected = nullptr;
+  active_ = g_record_timing.compare_exchange_strong(expected, timing, std::memory_order_release);
+}
+
+RecordPriorityRun::~RecordPriorityRun() {
+  if (!active_) return;
+  RecordThreads threads;
+  if (auto* timing = g_record_timing.exchange(nullptr, std::memory_order_acq_rel)) {
+    if (!timing->finish(threads))
+      LARP_LOG(Warn, "gpu", "recording threads: could not restore every saved thread priority on exit");
+  }
+}
+
+void record_priority_line() {
+  auto* const timing = g_record_timing.load(std::memory_order_acquire);
+  if (!timing) return;
+  RecordThreads threads;
+  const auto window = timing->advance(threads);
+  if (window == detail::RecordWindow::RestoreFailed)
+    LARP_LOG(Warn, "gpu", "recording threads: priority restoration failed, measurement stopped, retrying restoration");
+  else if (window == detail::RecordWindow::Invalid)
+    LARP_LOG(Warn, "gpu", "recording threads: skipped a window with an unverified priority change");
+  else if (const auto line = detail::record_line(window); !line.empty())
+    log_text(Level::Info, "larp_gpu::list", line);
 }
 
 namespace detail {

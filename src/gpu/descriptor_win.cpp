@@ -39,6 +39,10 @@ const DescriptorHooks& hooks() noexcept {
   return h != nullptr ? *h : none;
 }
 
+// A descriptor table can be retired after its heap object has gone.
+// Reserve zero for a draw state that has yet to bind a heap.
+std::atomic<usize> g_next_heap_key{1};
+
 // The translator's limits where no hook keeps them.
 std::atomic<u32> g_view_limit{0}, g_title_limit{0};
 
@@ -49,6 +53,7 @@ std::atomic<u32> g_view_limit{0}, g_title_limit{0};
 class Heap {
  public:
   object::Object header;
+  const usize key = g_next_heap_key.fetch_add(1, std::memory_order_relaxed);
   HeapDesc desc;
   // The first descriptor: in `memory`, or in the title's own memory.
   u64 start;
@@ -79,11 +84,12 @@ class Heap {
 
 namespace {
 
-// A shader-visible heap's address range: start, end, heap.
+// A shader-visible heap's address range and identity.
 struct Range {
   u64 start;
   u64 end;
   const Heap* heap;
+  usize key;
 };
 
 // Shader-visible heaps by address range, for mirroring descriptor writes.
@@ -128,6 +134,8 @@ Heap::~Heap() {
 const Heap& heap_of(This self) noexcept { return *reinterpret_cast<const Heap*>(self); }
 
 bool samplers(const Heap& heap) noexcept { return heap.desc.kind == kSamplers; }
+
+usize heap_key(const Heap& heap) noexcept { return heap.key; }
 
 u64 start_of(const Heap& heap) noexcept { return heap.start; }
 
@@ -263,14 +271,12 @@ bool unmake_shown(u64 handle, ID3D12Resource* texture) {
   return host != nullptr && side().unmake_shown != nullptr && side().unmake_shown(host, slot->index, handle, texture);
 }
 
-void release_dynamic(usize heap, u32 first, u32 n) {
+void release_dynamic(usize key, u32 first, u32 n) {
   std::shared_lock lock(g_shader_heaps_mu);
-  const bool there = std::ranges::any_of(
-      g_shader_heaps, [&](const Range& r) { return reinterpret_cast<usize>(r.heap) == heap; });
-  if (!there) return;
-  // Registered heaps are live (removed when dropped).
+  const auto it = std::ranges::find(g_shader_heaps, key, &Range::key);
+  if (it == g_shader_heaps.end()) return;
   const host::HostHeap* host = nullptr;
-  if (reinterpret_cast<const Heap*>(heap)->host_got(host) && host != nullptr && side().release != nullptr)
+  if (it->heap->host_got(host) && host != nullptr && side().release != nullptr)
     side().release(host, first, n);
 }
 
@@ -519,7 +525,7 @@ struct Views {
   }
 };
 struct Tables {
-  std::mutex views_mu;
+  std::shared_mutex views_mu;
   Views views;
   // Title slots (their handles) written with a view of a texture object that
   // had no host copy then, by texture. A title texture gets its host copy on
@@ -639,6 +645,15 @@ std::atomic<u64>& stripe_of(u64 handle) noexcept { return g_stripes[static_cast<
 // heaps) by 16-byte loads, each one access.
 void read_words(u64 handle, std::span<u32> words) noexcept {
   if (handle % 16 == 0) {
+    // View records occupy two complete vectors. Keep both loads inside
+    // the stripe check, without a temporary or a variable-size tail copy.
+    if (words.size() == 8) {
+      const __m128i a = _mm_load_si128(reinterpret_cast<const __m128i*>(handle));
+      const __m128i b = _mm_load_si128(reinterpret_cast<const __m128i*>(handle + 16));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(words.data()), a);
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(words.data() + 4), b);
+      return;
+    }
     for (usize k = 0; k * 4 < words.size(); ++k) {
       // Inside the slot (16 bytes at least, 32 for a view's whole record), aligned.
       const __m128i four = _mm_load_si128(reinterpret_cast<const __m128i*>(handle + 16 * k));
@@ -820,7 +835,7 @@ std::optional<View> view_at(u32 i, u32 generation) {
   switch (kind_of(generation)) {
     case 0: {
       Tables& t = tables();
-      std::lock_guard lock(t.views_mu);
+      std::shared_lock lock(t.views_mu);
       if (i >= t.views.list.size() || t.views.list[i].second != generation) return std::nullopt;
       return t.views.list[i].first;
     }
@@ -853,12 +868,39 @@ std::optional<u64> placed_address(u32 i, u32 generation) noexcept {
   return placed_bits(i, generation).bits;
 }
 
+std::array<u64, 4> capture_slot(u64 handle) noexcept {
+  // Most descriptor slots are aligned and have no writer. Check that case
+  // once and let the ordinary reader handle contention and backoff.
+  if (handle % 16 == 0) {
+    const auto& stripe = stripe_of(handle);
+    const u64 stamp = stripe.load(std::memory_order_acquire);
+    if (stamp % kStripeDone == 0) {
+      const __m128i lo = _mm_load_si128(reinterpret_cast<const __m128i*>(handle));
+      const __m128i hi = _mm_load_si128(reinterpret_cast<const __m128i*>(handle + 16));
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (stripe.load(std::memory_order_relaxed) == stamp) {
+        std::array<u64, 4> result;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(result.data()), lo);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(result.data() + 2), hi);
+        return result;
+      }
+    }
+  }
+  std::array<u32, 8> words;
+  read_record(handle, words);
+  return std::bit_cast<std::array<u64, 4>>(words);
+}
+
+std::optional<View> view_from(std::span<const u32, 8> words) {
+  if (words[0] != kViewTag) return std::nullopt;
+  return view_at(words[1], words[2]);
+}
+
 std::optional<Record> staged_record(u64 handle) {
   // (The handle is a view's descriptor slot the title passes back, 32 bytes.)
   u32 words[8];
   read_record(handle, words);
-  if (words[0] != kViewTag || kind_of(words[2]) == kConstant) return std::nullopt;
-  return Record{words[1], words[2], {words[3], words[4], words[5], words[6], words[7]}};
+  return staged_record_from(words);
 }
 
 std::optional<u64> structure_view_at(u64 handle) {
@@ -1184,7 +1226,7 @@ Hresult create_heap(This, const HeapDesc* desc_ptr, const Iid* iid, This* out) {
   const bool visible = (desc.flags & kShaderVisible) != 0 && (desc.kind == kViews || desc.kind == kSamplers);
   auto* const made = new Heap(kFunctions.data(), desc, first, std::move(memory));
   if (visible)
-    shader_heaps_change([&](std::vector<Range>& heaps) { heaps.push_back({first, first + size, made}); });
+    shader_heaps_change([&](std::vector<Range>& heaps) { heaps.push_back({first, first + size, made, made->key}); });
   return object::hand_out(object::kDescriptorHeap, made, iid, kHeapIids, out);
 }
 

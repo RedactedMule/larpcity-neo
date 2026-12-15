@@ -58,6 +58,42 @@ struct Fresh {
 
 }  // namespace
 
+TEST(gpu_host_retire_interleaved_completion_and_reentrant_drop) {
+  std::vector<u64> destroyed;
+  ho::Retirement r;
+  r.release_held = [] { return false; };
+  ho::SubmitWindow window;
+  // Stamp order deliberately crosses both the ready and retained sets.
+  for (u64 stamp : {8u, 2u, 6u, 1u, 9u, 3u}) {
+    auto on_drop = [&r, &destroyed, stamp](int* v) {
+      delete v;
+      (void)r.retired_waiting();  // Takes queue locks if work remains.
+      destroyed.push_back(stamp);
+    };
+    window.pending_release.push_back(
+        {stamp, 100 + stamp, ho::Retired(std::shared_ptr<int>(new int(0), on_drop))});
+  }
+  auto& pending = window.pending_release;
+  const auto* data = pending.data();
+  CK(window.drain_ready().second.empty());
+  CK(pending.data() == data && pending.size() == 6);
+  window.retired_contiguous = 3;
+  auto ready = window.drain_ready().second;
+  REQUIRE(ready.size() == 3 && pending.size() == 3);
+  CK(ready[0].bytes == 102 && ready[1].bytes == 101 && ready[2].bytes == 103);
+  CK(pending[0].at == 8 && pending[1].at == 6 && pending[2].at == 9);
+  CK(destroyed.empty());
+  r.stamp_ready_retirements(7, {}, std::move(ready));
+  window.retired_contiguous = 9;
+  r.stamp_ready_retirements(10, {}, window.drain_ready().second);
+  r.bury(6);
+  CK(destroyed.empty() && r.retired_waiting() == 6);
+  r.bury(7);
+  CK(destroyed.size() == 3 && r.retired_waiting() == 3);
+  r.bury(10);
+  CK(destroyed.size() == 6 && r.retired_waiting() == 0);
+}
+
 TEST(gpu_host_retire_active_guard_defers_retire_until_submission_finishes) {
   Fresh s(10, 10);
   CK(s.active() == 0);

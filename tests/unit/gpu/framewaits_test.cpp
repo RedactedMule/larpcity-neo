@@ -1,12 +1,17 @@
 // Where the title's frame stands in the layer (framewaits.rs): nothing
 // summed with the card's times off, the calls and their nesting, the fences,
 // the title's Sleep calls by place, and the lines.
+#include <memory>
+#include <numeric>
+#include <thread>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "check.h"
+#include "larp/gpu/frame.h"
 #include "larp/gpu/framewaits.h"
+#include "larp/gpu/producer_bins.h"
 
 using namespace larp;
 namespace fw = larp::gpu::framewaits;
@@ -68,6 +73,41 @@ TEST(gpu_framewaits_calls_do_not_nest) {
   fw::slept(250);
   CHECK(fw::detail::slept_sums() == (std::array<u64, 2>{1, 250}));
   use_hooks(false);
+}
+
+TEST(gpu_framewaits_count_polls_and_waits_at_the_effective_period) {
+  namespace fr = larp::gpu::frame;
+  const auto saved = fr::frame_hooks();
+  fr::set_frame_hooks({});
+  fr::detail::reset();
+  use_hooks(false);
+  constexpr u32 flip = 2;
+  CHECK(fr::set_interval(nullptr, nullptr, 2000, 1, 0) == fr::kOk);
+  CHECK(fr::wait(nullptr, flip, 0, nullptr, 0, nullptr) == fr::kTimeout);
+  CHECK(fw::detail::calls() == (std::array<std::array<u64, 3>, fw::kCalls>{}));
+
+  use_hooks(true);
+  u64 token = 0;
+  CHECK(fr::wait(nullptr, fr::kOrigin, 0, nullptr, fr::kTokenOnTimeout, &token) == fr::kTimeout);
+  CHECK(token == 1);
+  // A 1 ms timeout polls a 2 ms clock regardless of scheduler timing.
+  (void)fr::wait(nullptr, flip, 1, nullptr, 0, &token);
+  fr::set_cap(1000);
+  // The same budget now permits a whole tick. Count a longer budget too.
+  (void)fr::wait(nullptr, flip, 1, nullptr, 0, &token);
+  (void)fr::wait(nullptr, flip, 2, nullptr, 0, &token);
+  {
+    const fw::Timed outer(fw::Call::Present);
+    (void)fr::wait(nullptr, flip, 0, nullptr, 0, &token);
+  }
+  const auto calls = fw::detail::calls();
+  CHECK(calls[static_cast<usize>(fw::Call::EventPoll)][0] == 2);
+  CHECK(calls[static_cast<usize>(fw::Call::EventWait)][0] == 2);
+  CHECK(calls[static_cast<usize>(fw::Call::Present)][0] == 1);
+  CHECK(token == 1 && fr::current() == 1);
+  use_hooks(false);
+  fr::detail::reset();
+  fr::set_frame_hooks(saved);
 }
 
 TEST(gpu_framewaits_fences_reach_their_values) {
@@ -147,4 +187,57 @@ TEST(gpu_framewaits_lines) {
         "frame, 0.50 ms on average, 0.70 at most; 0xa0 1.0 a frame, 5.00 ms on average, 9.00 at most");
   const auto none = fw::detail::frame_line(calls, 0, 0, {}, 60.0);
   CHECK(none && none->ends_with("to the fence's value: none signalled"));
+}
+
+TEST(gpu_framewaits_producer_counts_fold_tail_without_losing_events) {
+  using Bins = fw::detail::ProducerBins;
+  auto bins = std::make_unique<Bins>();
+  auto& worker = bins->acquire(11);
+  for (u64 ms : {0, 15, 16, 32, 33, 46, 47, 55, 56, 63, 64, 79, 80, 95, 96, 127, 128, 500})
+    worker.add(fw::Then::Draw, ms);
+  worker.add(fw::Then::Execute, ~u64{0});
+  Bins::Histogram draws{}, executes{};
+  usize visited = 0;
+  bins->take(draws, executes, [&](usize slot, u32 id, const Bins::Parts& parts) {
+    ++visited;
+    CHECK(slot == 0 && id == 11);
+    for (const u64 n : parts[0]) CHECK(n == 2);
+    CHECK(parts[1].back() == 1);
+    CHECK(Bins::line(2, slot, id, parts).ends_with("draws=2,2,2,2,2,2,2,2,2 executes=0,0,0,0,0,0,0,0,1"));
+  });
+  CHECK(visited == 1 && draws[0] == 1 && draws[46] == 1 && draws.back() == 12 && executes.back() == 1);
+  bins->take(draws, executes, [&](usize, u32, const auto&) { ++visited; });
+  CHECK(visited == 1);
+  worker.add(fw::Then::Draw, 3);
+  bins->clear_counts();
+  CHECK(bins->total(fw::Then::Draw) == 0);
+}
+
+TEST(gpu_framewaits_producer_concurrent_reports_and_overflow) {
+  using Bins = fw::detail::ProducerBins;
+  auto bins = std::make_unique<Bins>();
+  for (usize i = 0; i < Bins::kWorkers - 2; ++i) (void)bins->acquire(static_cast<u32>(i + 1));
+  std::atomic<int> done{};
+  std::vector<std::jthread> workers;
+  for (u32 i = 1; i <= 4; ++i) {
+    workers.emplace_back([&, i] {
+      auto& row = bins->acquire(i + 100);
+      for (usize j = 0; j < 16000; ++j) row.add(j % 4 ? fw::Then::Draw : fw::Then::Execute, j % 160);
+      ++done;
+    });
+  }
+  Bins::Histogram draws{}, executes{};
+  u64 anonymous = 0, named = 0;
+  auto count = [&](usize slot, u32 id, const Bins::Parts& parts) {
+    CHECK((slot == Bins::kWorkers) == (id == 0));
+    for (const auto& group : parts)
+      for (const u64 n : group) (id ? named : anonymous) += n;
+  };
+  while (done.load() != 4) bins->take(draws, executes, count);
+  workers.clear();
+  bins->take(draws, executes, count);
+  CHECK(anonymous == 32000 && named == 32000);
+  CHECK(std::accumulate(draws.begin(), draws.end(), u64{0}) == 48000);
+  CHECK(std::accumulate(executes.begin(), executes.end(), u64{0}) == 16000);
+  CHECK(bins->total(fw::Then::Draw) == 0 && bins->total(fw::Then::Execute) == 0);
 }

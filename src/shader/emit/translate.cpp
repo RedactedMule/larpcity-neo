@@ -431,6 +431,33 @@ Translated emit_forms(const Container& c, const NativeProgram& native, const ir:
   // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
   // on its own)
   const bool exact_only = original_what && *original_what == lower::kMaskElsewhere;
+  const auto form = [&](std::optional<ir::Program> p) -> std::unique_ptr<Form> {
+    if (!p) return nullptr;
+    auto f = std::make_unique<Form>();
+    f->p = std::move(*p);
+    auto st = structure::structure(f->p);
+    if (!st) return nullptr;
+    f->st = std::move(*st);
+    auto io = io::raise(f->p, native);
+    if (!io) return nullptr;
+    f->io = std::move(*io);
+    auto res = resource::track(f->p, native.layout, native.stage, &f->st);
+    if (!res) return nullptr;
+    f->res = std::move(*res);
+    return f;
+  };
+  // A native 64-lane wave can encounter the same EXECZ early return as
+  // two 32-lane waves. A wrapper may report NVIDIA even when the device
+  // supports 64 lanes. Keep the original refusal unless the retried form
+  // proves every lane participates and actually emits a full wave.
+  if (native.stage == HwStage::Cs && native.wave64 && original_what &&
+      *original_what == "a wave sum of 16-bit floats where not every lane runs" && !host_uses_wave32() &&
+      (host_amd() || nvidia_wave64(host_vendor(), host_max_wave()))) {
+    if (auto full = form(ir::without_early_outs(p))) {
+      Emitted again = emit_program(c, native, full->p, full->st, full->io, full->res);
+      if (again && again->second == std::optional<u32>(64)) return shader_of(std::move(again));
+    }
+  }
   if (stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32()) {
     const auto done = [](const Emitted& r) { return r && r->second != std::optional<u32>(64); };
     // A program named in by_hash: as the console runs it, two console lanes to a host
@@ -446,23 +473,6 @@ Translated emit_forms(const Container& c, const NativeProgram& native, const ir:
     // two half-tile ones).
     const auto idiom = [](const ir::Program& p, const structure::Structured& st) {
       return !lower::wave_local(p, st).has_value();
-    };
-    // The program in two other forms: without its early-outs, and without any branch that
-    // only skips code no lane is left for.
-    const auto form = [&](std::optional<ir::Program> p) -> std::unique_ptr<Form> {
-      if (!p) return nullptr;
-      auto f = std::make_unique<Form>();
-      f->p = std::move(*p);
-      auto st = structure::structure(f->p);
-      if (!st) return nullptr;
-      f->st = std::move(*st);
-      auto io = io::raise(f->p, native);
-      if (!io) return nullptr;
-      f->io = std::move(*io);
-      auto res = resource::track(f->p, native.layout, native.stage, &f->st);
-      if (!res) return nullptr;
-      f->res = std::move(*res);
-      return f;
     };
     // A program named in by_hash: as the console runs it. No skip is left out (a lane the
     // console keeps out of a region stays out of it), the per-lane branches around its
@@ -642,14 +652,18 @@ Translated translate_structured(const Container& c, const NativeProgram& native,
 // at the kill (`structure::without_live_quads`), as before they went on.
 Translated translate_built(const Container& c, const NativeProgram& native, const ir::Program& p) {
   fell_back.reset();
-  if (native.stage != HwStage::Ps) {
-    // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
+  const auto early = [&] {
     return structure::without_live_quads([&] { return translate_structured(c, native, p); });
-  }
+  };
+  // Whole-quad mode is a pixel program's. Explicit requests use the existing
+  // fallback directly, without touching the independent sample-mask variant.
+  if (native.stage != HwStage::Ps) return early();
+  const auto& selected = no_live_quads();
+  if (selected.all || (!selected.named.empty() && selected.takes(by_hash::hash(c)))) return early();
   Translated r = translate_structured(c, native, p);
   if (!r && !structure::live_quad_sources(p).empty()) {
     fell_back = r.error();
-    return structure::without_live_quads([&] { return translate_structured(c, native, p); });
+    return early();
   }
   return r;
 }
@@ -670,7 +684,19 @@ std::expected<HostShader, ShaderError> translate(std::span<const u8> container) 
     if (shader) return shader;
     sites::note(by_hash::hash(*c), "translated with its walks: " + shader.error().message());
   }
-  return translate_built(*c, *native, *p);
+  Translated result = translate_built(*c, *native, *p);
+  // A parked 64-bit mask split into scalar moves can force a numeric
+  // ballot in a divergent region. Retry only after the original forms
+  // refused it, with the same host policy as the native wave64 sum.
+  if (!result && unsupported_what(result) == lower::kMaskElsewhere && native->stage == HwStage::Cs &&
+      native->wave64 && !host_uses_wave32() && (host_amd() || nvidia_wave64(host_vendor(), host_max_wave()))) {
+    auto paired = spill::build(*native, true);
+    if (paired && *paired != *p) {
+      Translated retry = translate_built(*c, *native, *paired);
+      if (retry) return retry;
+    }
+  }
+  return result;
 }
 
 std::expected<HostShader, ShaderError> translate_quad_masked(std::span<const u8> container) {

@@ -60,28 +60,36 @@ std::string_view trim(std::string_view s) noexcept {
   return s;
 }
 
-// A line's key and value, if it is a `key = value` line.
-std::optional<std::pair<std::string_view, std::string_view>> entry(std::string_view line) noexcept {
+struct ParsedEntry {
+  std::string_view key, value, comment;
+};
+
+// Read the value and the comment together so a menu edit preserves the
+// same comment the reader saw. An apostrophe is an ordinary path character.
+std::optional<ParsedEntry> entry(std::string_view line) noexcept {
   const std::string_view t = trim(line);
   if (t.empty() || t.front() == ';' || t.front() == '#' || t.front() == '[') return std::nullopt;
   const usize eq = t.find('=');
   if (eq == std::string_view::npos) return std::nullopt;
-  std::string_view value = t.substr(eq + 1);
-  value = value.substr(0, value.find_first_of(";#"));
-  return std::pair<std::string_view, std::string_view>{trim(t.substr(0, eq)), trim(value)};
+  const std::string_view key = trim(t.substr(0, eq));
+  const std::string_view value = trim(t.substr(eq + 1));
+  if (value.starts_with('"')) {
+    // A closing quote must end the value or precede a comment. Quotes
+    // in the comment belong to the comment. Malformed values fall through
+    // to the original plain-value rule.
+    for (usize at = value.find('"', 1); at != std::string_view::npos; at = value.find('"', at + 1)) {
+      const std::string_view rest = trim(value.substr(at + 1));
+      if (rest.empty() || rest.front() == ';' || rest.front() == '#')
+        return ParsedEntry{key, value.substr(1, at - 1), rest};
+    }
+  }
+  const usize at = value.find_first_of(";#");
+  if (at == std::string_view::npos) return ParsedEntry{key, value, {}};
+  return ParsedEntry{key, trim(value.substr(0, at)), value.substr(at)};
 }
 
-// A `key = value` line's inline comment, from its `;` or `#` on (what `entry`
-// leaves out of the value), trailing spaces left out.
-std::optional<std::string_view> inline_comment(std::string_view line) noexcept {
-  const usize eq = line.find('=');
-  if (eq == std::string_view::npos) return std::nullopt;
-  std::string_view value = line.substr(eq + 1);
-  const usize at = value.find_first_of(";#");
-  if (at == std::string_view::npos) return std::nullopt;
-  value.remove_prefix(at);
-  for (usize n = ws_back(value); n != 0; n = ws_back(value)) value.remove_suffix(n);
-  return value;
+bool needs_quotes(std::string_view value) noexcept {
+  return value.starts_with('"') || value.find_first_of(";#") != std::string_view::npos || trim(value) != value;
 }
 
 // Rust's str::parse::<i64>: an optional sign, then decimal digits only.
@@ -135,9 +143,9 @@ File File::parse(std::string_view text) {
     file.lines_.emplace_back(line);
     // An option's old key is read, and saved again, as its current one.
     if (const auto e = entry(line)) {
-      if (const auto fresh = ::larp::game::settings::renamed_key(e->first)) {
+      if (const auto fresh = ::larp::game::settings::renamed_key(e->key)) {
         std::string& stored = file.lines_.back();
-        const std::string old(e->first);
+        const std::string old(e->key);
         stored.replace(stored.find(old), old.size(), *fresh);
       }
     }
@@ -159,24 +167,30 @@ std::vector<usize> File::strays() const {
 std::vector<Entry> File::entries() const {
   std::vector<Entry> out;
   for (usize i = 0; i < lines_.size(); ++i) {
-    if (const auto e = entry(lines_[i])) out.push_back(Entry{i + 1, e->first, e->second});
+    if (const auto e = entry(lines_[i])) out.push_back(Entry{i + 1, e->key, e->value});
   }
   return out;
 }
 
 void File::set(std::string_view key, std::string_view value, Page page) {
   std::string line;
-  line.reserve(key.size() + 3 + value.size());
+  line.reserve(key.size() + 5 + value.size());
   line += key;
   line += " = ";
-  line += value;
+  if (needs_quotes(value)) {
+    line += '"';
+    line += value;
+    line += '"';
+  } else {
+    line += value;
+  }
   for (usize i = lines_.size(); i-- > 0;) {
     const auto e = entry(lines_[i]);
-    if (e && e->first == key) {
+    if (e && e->key == key) {
       // The replaced line's inline comment stays after the new value.
-      if (const auto comment = inline_comment(lines_[i])) {
+      if (!e->comment.empty()) {
         line += ' ';
-        line += *comment;
+        line += e->comment;
       }
       lines_[i] = std::move(line);
       return;
@@ -325,8 +339,8 @@ std::string default_text() {
       "[layer]\n"
       "\n"
       "; Pipeline cache folder. Where compiled pipelines (the driver's blobs) and the lists of the title's\n"
-      "; pipelines are kept, in place of the `pipelines` folder of the cache. A path with `;` or `#` in it\n"
-      "; cannot be written here (the variable takes any).\n"
+      "; pipelines are kept, in place of the cache's pipelines folder. Enclose paths containing ; or # in\n"
+      "; double quotes, for example \"D:\\My #1 games\\cache\".\n"
       "; Values: default, a folder's path. Takes effect at the next start. LARP_PIPELINE_CACHE_DIR wins over it.\n"
       "pipeline_cache_dir = default\n"
       "\n"

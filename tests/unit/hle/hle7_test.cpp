@@ -134,6 +134,26 @@ TEST(dstorage_factory_and_unknown_interface) {
   CHECK(factory() != nullptr);
 }
 
+TEST(dstorage_factory_opens_unicode_names_and_preserves_missing_file_error) {
+  void* f = factory();
+  const auto dir = test_dir();
+  const auto path = dir / L"source-\u03a9-\u8bfb.bin";
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.put('x');
+    CHECK(out.good());
+  }
+  void* file = open_file(f, path);
+  CHECK(file != nullptr);
+  release(file);
+
+  const auto missing = dir / L"missing-\u8bfb.bin";
+  using Fn = Hresult (*)(void*, const wchar_t*, const ds::Guid*, void**);
+  void* out = nullptr;
+  CHECK(slot<Fn>(f, 4)(f, missing.c_str(), nullptr, &out) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+  CHECK(out == nullptr);
+}
+
 TEST(dstorage_reads_files_and_memory_with_zlib_in_queue_order) {
   void* f = factory();
   const auto dir = test_dir();
@@ -236,12 +256,43 @@ TEST(dstorage_unsupported_requests_fail_and_close_drops_unsubmitted) {
   CHECK(release(a2) == 0);
 }
 
+namespace {
+
+// RedactedMule's #233 repro: either test can be the first user of this
+// process's store. Check the real off -> open transition exactly once. The
+// runner supplies a fresh work directory and the two tests use distinct keys.
+struct ProcessStore {
+  const std::filesystem::path dir = test_dir() / L"store";
+  bool ready = false;
+
+  ProcessStore() {
+    namespace st = ds::store;
+    const st::FileId id{};
+    ds::Request probe{};
+    probe.options = u64{7} << 1;  // BCPack, independent of the zlib-only switch.
+    REQUIRE(!st::Wanted::of(probe, &id));
+    std::error_code ec;
+    const bool created = std::filesystem::create_directory(dir, ec);
+    REQUIRE(created);
+    st::open(dir);
+    REQUIRE(st::detail::wait_idle(5000));
+    REQUIRE(st::Wanted::of(probe, &id).has_value());
+    ready = true;
+  }
+};
+
+const ProcessStore& process_store() {
+  static const ProcessStore store;
+  return store;
+}
+
+}  // namespace
+
 TEST(dstorage_store_keys_and_round_trip) {
   namespace st = ds::store;
-  const auto dir = test_dir() / L"store";
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);  // a previous run's (its writer held the files until it ended)
-  std::filesystem::create_directories(dir, ec);
+  const auto& store = process_store();
+  REQUIRE(store.ready);
+  const auto& dir = store.dir;
   // FNV-1a and the key's layout, as the Rust's.
   CHECK(st::detail::fnv({}) == 0xcbf2'9ce4'8422'2325ull);
   const u8 a = 'a';
@@ -269,11 +320,8 @@ TEST(dstorage_store_keys_and_round_trip) {
   CHECK(sm[1] == 0);
   CHECK(st::detail::identity() == st::detail::identity());
 
-  // Before the store is open nothing is wanted; then a BCPack request from a
-  // known file is, a memory source or plain read is not.
-  CHECK(!st::Wanted::of(r, &id));
-  st::open(dir);
-  REQUIRE(st::detail::wait_idle(5000));
+  // The open store accepts a BCPack request from a known file. It rejects
+  // a memory source, an unknown file and a plain read.
   CHECK(st::Wanted::of(r, &id).has_value());
   CHECK(!st::Wanted::of(r, nullptr));
   ds::Request mem = r;
@@ -427,11 +475,9 @@ TEST(dstorage_reads_take_a_handle_of_their_own_only_where_the_drive_does_not_see
 // the next read is the store's, and the bytes are the same three times.
 TEST(dstorage_zlib_only_results_are_kept_only_when_asked_and_are_the_same_bytes) {
   namespace st = ds::store;
-  const auto dir = test_dir() / L"store";
-  std::error_code ec;
-  std::filesystem::create_directories(dir, ec);
-  st::open(dir);
-  REQUIRE(st::detail::wait_idle(5000));
+  const auto& store = process_store();
+  REQUIRE(store.ready);
+  const auto& dir = store.dir;
   // The rule alone.
   using st::detail::Interest;
   using st::detail::wanted_in;

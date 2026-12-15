@@ -231,7 +231,7 @@ int gpu_host_flights_run(int argc, char** argv) {
             const u32 pn = m.below(4);
             for (u32 p = 0; p < pn; ++p) {
               const usize k = m.below(static_cast<u32>(kNames.size()));
-              hl->pipelines.insert(std::string(kNames[k]));
+              hl->used_pipeline(kNames[k]);
             }
             lists.push_back(std::move(hl));
           }

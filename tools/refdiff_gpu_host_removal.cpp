@@ -1,3 +1,5 @@
+// The C++ fixture retains the full trace with revised diagnostics for missing DRED evidence and
+// lists without reported progress. Neither condition identifies a failing command.
 // refdiff gpu-host-removal (gpu-host-18a): host.rs's Host::removal_data, log_messages, target_views, rtv and dsv
 // (host_removal.cpp) against the Rust's lines verbatim (0104-patched host.rs 11573-11821, with TargetViews and
 // sign_extended_fault/fault_in/in_flight) on stand-ins (seed 0x4057_018a). Per case: the switch dred_on, an error
@@ -119,6 +121,7 @@ ho::RemovalCalls stand_calls() {
     return *g_dred->crumbs;
   };
   k.dred_on = [] { return g_dred_on; };
+  k.numeric_dred = [] { return false; };
   k.shadow_near = [](u64 va) {
     say(std::format("shadow near {:#x}", va));
     return std::format("; near copy of {:x}", va);
@@ -127,7 +130,9 @@ ho::RemovalCalls stand_calls() {
     say(std::format("near heaps {:#x}", va));
     return va % 3 == 0 ? std::format("; in heap at {:#x}", va & 0xffff) : std::string();
   };
-  k.list_of = [](const gp::list::HostList& l) { return obj<ID3D12GraphicsCommandList>(100 + id(&l) - kRunBase); };
+  k.lists_of = [](const gp::list::HostList& l) {
+    return ho::DredLists{obj<ID3D12GraphicsCommandList>(100 + id(&l) - kRunBase)};
+  };
   k.notes_of = [](const gp::list::HostList& l) { return g_runs[id(&l) - kRunBase].notes; };
   k.pipelines_of = [](const gp::list::HostList& l) { return g_runs[id(&l) - kRunBase].pipelines; };
   k.stored = [](void*) -> u64 {

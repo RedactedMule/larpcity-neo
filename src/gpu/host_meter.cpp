@@ -2,15 +2,18 @@
 #include "larp/gpu/host_meter.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <iterator>
 #include <string_view>
 #include <format>
 #include <limits>
+#include <mutex>
 #include <utility>
 
 #include "larp/gpu/host_report.h"
+#include "larp/gpu/host_scratch.h"
 
 namespace larp::gpu::host {
 
@@ -167,24 +170,103 @@ Meter Meter::make() {
   return m;
 }
 
-void Meter::intervals_line() {
+namespace {
+bool trace_intervals() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("LARP_FRAME_INTERVALS");
+    return value && std::string_view(value) == "1";
+  }();
+  return enabled;
+}
+
+struct ReturnTrace {
+  std::mutex mu;
+  std::atomic<bool> missed{false};
+  detail::PresentReturns data;
+};
+ReturnTrace& present_return_trace() {
+  static ReturnTrace trace;
+  return trace;
+}
+
+void raw_intervals(std::string line, const std::vector<u32>& times) {
+  if (times.empty()) return;
+  line.reserve(line.size() + times.size() * 8);
+  for (const u32 us : times) std::format_to(std::back_inserter(line), " {}", us);
+  say(Level::Info, line);
+}
+
+void trace_returns() {
+  auto& trace = present_return_trace();
+  std::vector<u32> times;
+  times.reserve(detail::PresentReturns::kCapacity);
+  bool complete = false;
+  {
+    const std::unique_lock lock(trace.mu, std::try_to_lock);
+    if (lock)
+      complete = trace.data.take(times, trace.missed.exchange(false));
+    else
+      trace.missed.store(true);
+  }
+  if (complete)
+    raw_intervals("DXGI Present return intervals us:", times);
+  else
+    say(Level::Info, "DXGI Present return intervals unavailable for this batch (incomplete)");
+}
+}  // namespace
+
+void detail::PresentReturns::note(i64 at, i32 result) noexcept {
+  if (invalid) return;
+  if (result != 0 || size == kCapacity || (last && at < *last)) {
+    invalid = true;
+    return;
+  }
+  if (last) {
+    const u64 dt = (static_cast<u64>(at) - static_cast<u64>(*last)) / 1000;
+    if (dt > std::numeric_limits<u32>::max()) {
+      invalid = true;
+      return;
+    }
+    us[size++] = static_cast<u32>(dt);
+  }
+  last = at;
+}
+
+bool detail::PresentReturns::take(std::vector<u32>& out, bool missed) {
+  out.clear();
+  const bool complete = !invalid && !missed;
+  if (complete)
+    out.assign(us.data(), us.data() + size);
+  else
+    last.reset();  // Do not bridge an unknown gap with a fabricated long frame.
+  size = 0;
+  invalid = false;
+  return complete;
+}
+
+void detail::note_present_return(i32 result) {
+  if (!trace_intervals()) return;
+  const i64 at = now_ns();
+  auto& trace = present_return_trace();
+  const std::unique_lock lock(trace.mu, std::try_to_lock);
+  if (lock)
+    trace.data.note(at, result);
+  else
+    trace.missed.store(true);
+}
+
+void Meter::intervals_line(bool trace) {
   std::vector<u32> times = std::exchange(intervals, {});
+  if (trace) {
+    trace_returns();
+    // An isolated hitch can be the only interval in a report.
+    raw_intervals("present intervals us:", times);
+  }
   if (times.size() >= 2) {
     std::vector<u32> steps;
     steps.reserve(times.size() - 1);
     for (usize i = 0; i + 1 < times.size(); ++i)
       steps.push_back(times[i] > times[i + 1] ? times[i] - times[i + 1] : times[i + 1] - times[i]);
-    // Batch the original intervals once per report, outside the per-frame path.
-    static const bool trace_intervals = [] {
-      const char* value = std::getenv("LARP_FRAME_INTERVALS");
-      return value && std::string_view(value) == "1";
-    }();
-    if (trace_intervals) {
-      std::string line = "present intervals us:";
-      line.reserve(line.size() + times.size() * 8);
-      for (const u32 us : times) std::format_to(std::back_inserter(line), " {}", us);
-      say(Level::Info, line);
-    }
     std::sort(times.begin(), times.end());
     std::sort(steps.begin(), steps.end());
     const auto at = [](const std::vector<u32>& sorted, f64 share) {
@@ -334,7 +416,7 @@ void Meter::frame_at(void* hwnd, i64 now) {
   if (elapsed_ns(now, logged) >= 5'000'000'000) {
     logged = now;
     const f64 lf = static_cast<f64>(std::exchange(line_frames, 0));
-    intervals_line();
+    intervals_line(trace_intervals());
     {
       const f64 t0 = static_cast<f64>(take(Gauge::Small1)) / lf;
       const f64 t1 = static_cast<f64>(take(Gauge::Small2)) / lf;
@@ -395,8 +477,20 @@ void Meter::frame_at(void* hwnd, i64 now) {
                       h.fps, h.ms, f[0], f[2], f[3], f[1], f[4], f[5], f[6], f[7], load(Gauge::Making), f[8],
                       busy_text(h.busy)));
     }
-    if (table().video_memory_groups)
-      if (const auto groups = table().video_memory_groups()) say(Level::Info, card_memory_line(*groups));
+    if (table().video_memory_groups) {
+      if (const auto groups = table().video_memory_groups()) {
+        say(Level::Info, card_memory_line(*groups));
+        static const bool trim = [] {
+          const char* v = std::getenv("LARP_COLD_SCRATCH");
+          return v && std::string_view(v) == "1";
+        }();
+        if (trim) {
+          const auto& local = (*groups)[0];
+          if (const u64 bytes = trim_cold_scratch(local[0], local[1]))
+            say(Level::Info, std::format("cold GPU scratch released under budget pressure: {} KiB", bytes >> 10));
+        }
+      }
+    }
     side(Side::ReflexLine, 0);
     // (upstream-open/0207)
     side(Side::RecordPriorityLine, 0);

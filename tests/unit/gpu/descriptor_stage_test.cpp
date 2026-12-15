@@ -4,12 +4,19 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include <array>
+#include <atomic>
+#include <barrier>
 #include <cstdio>
+#include <memory>
+#include <optional>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "check.h"
 #include "larp/gpu/descriptor_stage.h"
+#include "larp/gpu/frame.h"
 
 using namespace larp;
 namespace ds = larp::gpu::descriptor;
@@ -42,6 +49,212 @@ bool host_device() {
   if (create == nullptr) return false;
   return SUCCEEDED(create(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(&g_device))) &&
          g_device != nullptr;
+}
+
+// Exercise both retirement paths on a real buffer. Stamp the old and new shifts
+// separately. A slot stays populated until the last list that could see it
+// has ended, even when lists finish out of order.
+void check_retired_views(const dh::Shifts* shifts, const u32* card) {
+  static ID3D12Resource* g_buffer = nullptr;
+  const D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN,
+                                    1, 1};
+  D3D12_RESOURCE_DESC rd{};
+  rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  rd.Width = 4096;
+  rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
+  rd.SampleDesc.Count = 1;
+  rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  RQ(SUCCEEDED(g_device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                 __uuidof(ID3D12Resource), reinterpret_cast<void**>(&g_buffer))));
+  const dh::Kept owner = dh::Kept::adopt(g_buffer);
+  dh::HostHooks host_hooks;
+  host_hooks.device = [] { return g_device; };
+  // Every title address is found in the one copy, at its start.
+  static const int copy = 0;
+  host_hooks.shadow_found = host_hooks.shadow_find = [](u64, u64) { return dh::Shadow(&copy, [](const void*) {}); };
+  host_hooks.shadow_buffer = [](const void*) { return g_buffer; };
+  host_hooks.shadow_host_shape = [](const void*, u64* width, u32* flags) { *width = 4096, *flags = 0; };
+  dh::set_host_hooks(host_hooks);
+  static std::atomic<u64> told{1};
+  st::StageHooks hooks;
+  hooks.host_retire_release = [](dh::Kept) { ++g_retired; };
+  hooks.regions_told = [] { return ++told; };
+  // Views of memory in here are per-frame sets' views, others kept ones.
+  hooks.regions_graphics_heap = [] { return std::vector<std::pair<u64, u64>>{{0x5100'0000, 0x5200'0000}}; };
+  st::set_stage_hooks(hooks);
+
+  // The record of a structured view of a buffer the title placed at `address`, as a slot of the title's holds it.
+  const auto record_at = [](u32 address, bool unordered = false, u32 first = 0) {
+    ds::Placed placed;
+    placed.resource[0] = 1;
+    placed.resource[4] = 0x1000;
+    placed.desc[1] = 1;
+    placed.unordered = unordered;
+    if (!unordered) placed.desc[2] = 0x1688;
+    const usize start = unordered ? 2 : 4;
+    placed.desc[start] = first;
+    placed.desc[start + 2] = 4;
+    placed.desc[start + 3] = 16;
+    placed.desc[10] = address;
+    alignas(32) std::array<u32, 8> slot{};
+    ds::write_mip_view(reinterpret_cast<u64>(slot.data()), placed);
+    return ds::staged_record(reinterpret_cast<u64>(slot.data())).value_or(ds::Record{});
+  };
+  for (const bool by_frame : {false, true}) {
+    const u32 address = by_frame ? 0x5100'1000 : 0x5000'0000;
+    const ds::Record record = record_at(address);
+    st::Live earlier, later;
+    earlier.begin();
+    const st::Got first = st::take(record, earlier);
+    RQ(first.taken && first.kind == st::Got::Kind::Staged);
+    const u32 old = first.taken->index();
+    dh::write_shift(shifts, old, 12);
+    later.begin();
+    if (by_frame) {
+      const u64 frame = gpu::frame::current();
+      u64 token = 0;
+      for (int tries = 0; tries < 3 && gpu::frame::current() == frame; ++tries)
+        (void)gpu::frame::wait(nullptr, gpu::frame::kOrigin, 100, nullptr, 0, &token);
+      RQ(gpu::frame::current() != frame);
+    } else {
+      st::changed(address, address + 64);
+    }
+    const st::Got next = st::take(record, later);
+    RQ(next.taken && next.kind == st::Got::Kind::Staged && next.taken->index() != old);
+    const u32 fresh = next.taken->index();
+    dh::write_shift(shifts, fresh, 4);
+    const usize back = st::detail::slots_now().back;
+    const u32 count = g_retired;
+    later.end();
+    CK(card[old] == 12 && card[fresh] == 4);
+    CK(g_retired == count && st::detail::slots_now().back == back);
+    earlier.end();
+    CK(card[old] == 0 && card[fresh] == 4);
+    CK(g_retired == count + 1 && st::detail::slots_now().back == back + 1);
+    dh::write_shift(shifts, fresh, 0);
+  }
+
+  // Force the shared fallback by removing the carried entry and using an
+  // address outside the per-frame heap. All readers must see one replacement.
+  {
+    constexpr u32 address = 0x5000'9000;
+    const auto original = record_at(address);
+    const ds::Record record{original.i, original.generation, {}};
+    RQ(!st::detail::carried_entry(record));
+    st::Live live;
+    live.begin();
+    const auto first = st::take(record, live);
+    RQ(first.taken && first.kind == st::Got::Kind::Staged);
+    const u32 old = first.taken->index();
+    dh::write_shift(shifts, old, 8);
+    std::array<std::thread, 4> readers;
+    std::array<std::optional<u32>, 4> next{};
+    std::atomic<bool> valid{true};
+    std::barrier sync(5);
+    for (usize i = 0; i < readers.size(); ++i) {
+      readers[i] = std::thread([&, i] {
+        for (int j = 0; j < 64; ++j) {
+          const auto hit = st::find(record, live);
+          if (!hit || hit->index() != old) valid.store(false);
+        }
+        sync.arrive_and_wait();
+        sync.arrive_and_wait();
+        const auto made = st::take(record, live);
+        if (made.taken) next[i] = made.taken->index();
+        for (int j = 0; j < 64; ++j) {
+          const auto hit = st::find(record, live);
+          if (!hit || hit->index() != next[i]) valid.store(false);
+        }
+      });
+    }
+    sync.arrive_and_wait();
+    st::changed(address, address + 64);
+    sync.arrive_and_wait();
+    for (auto& reader : readers) reader.join();
+    CK(valid.load());
+    for (const auto& index : next) CK(index && *index != old && index == next[0]);
+    CK(card[old] == 8);
+    live.end();
+    CK(card[old] == 0);
+  }
+
+  // A short-lived worker can take a whole block for one view. Its spare
+  // slots must return even if a live list still protects that view.
+  const auto outstanding = [] {
+    const auto s = st::detail::slots_now();
+    return s.taken - s.back;
+  };
+  st::detail::sweep_again();
+  st::sweep();
+  const auto baseline = outstanding();
+  for (u32 i = 0; i < 4; ++i) {
+    const ds::Record record = record_at(0x5100'8000 + i * 0x1000);
+    st::Live live;
+    live.begin();
+    std::optional<u32> slot;
+    std::thread worker([&] {
+      const auto got = st::take(record, live);
+      if (got.kind == st::Got::Kind::Staged && got.taken) slot = got.taken->index();
+    });
+    worker.join();
+    RQ(slot.has_value());
+    dh::write_shift(shifts, *slot, 12);
+    const auto before = g_retired;
+    st::detail::sweep_again();
+    st::sweep();
+    CK(outstanding() == baseline + 1 && card[*slot] == 12 && g_retired == before);
+    live.end();
+    CK(outstanding() == baseline && card[*slot] == 0 && g_retired == before + 1);
+    st::detail::sweep_again();
+    st::sweep();
+    CK(outstanding() == baseline);
+  }
+
+  // Replace the address mapping after the descriptor has selected its copy.
+  // The first bind still names that copy. A later bind must see the new one.
+  static dh::Shadow current;
+  static const void* bound = nullptr;
+  static u64 replace_at = 0;
+  auto changing = host_hooks;
+  changing.shadow_found = changing.shadow_find = [](u64, u64) { return current; };
+  changing.shadow_buffer = [](const void* shadow) {
+    bound = shadow;
+    return g_buffer;
+  };
+  changing.shadow_host_shape = [](const void*, u64* width, u32* flags) {
+    *width = 4096;
+    *flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (const u64 at = std::exchange(replace_at, 0)) {
+      current = std::make_shared<int>(2);
+      st::changed(at, at + 4096);
+    }
+  };
+  dh::set_host_hooks(changing);
+  for (const u32 address : {0x5000'3000u, 0x5100'3000u}) {
+    for (const bool unordered : {false, true}) {
+      const ds::Record record = record_at(address, unordered, 1);
+      current = std::make_shared<int>(1);
+      const std::weak_ptr<const void> original = current;
+      replace_at = address;
+      st::Live live;
+      live.begin();
+      const auto first = st::take(record, live);
+      RQ(first.taken && first.taken->answer());
+      const auto old = first.taken->answer();
+      CK(replace_at == 0 && !original.expired() && old->resolved->copy == original.lock());
+      CK(old->resolved->copy.get() == bound && old->resolved->at == address + 16 && old->resolved->len == 64);
+      CK(!st::find(record, live));
+      const auto next = st::take(record, live);
+      RQ(next.taken && next.taken->answer());
+      CK(next.taken->index() != first.taken->index());
+      CK(next.taken->answer()->resolved->copy == current && current.get() == bound && current != old->resolved->copy);
+      live.end();
+    }
+  }
+  bound = nullptr;
+  current.reset();
+  dh::set_host_hooks(host_hooks);
 }
 
 }  // namespace
@@ -250,6 +463,26 @@ TEST(gpu_stage_views_of_nothing_and_ways) {
   st::set_stage_hooks({});
 }
 
+TEST(gpu_stage_sweep_slices_cover_each_page_and_catch_up_after_gaps) {
+  using st::detail::kPageEntries;
+  using st::detail::sweep_window;
+  constexpr usize slice = kPageEntries / st::kSweepFrames;
+  CK(sweep_window(5, 5).count == 0 && sweep_window(7, 5).count == 0);
+  CK(sweep_window(st::detail::kSweepAgain, 0).count == kPageEntries);
+  std::array<u8, kPageEntries> visits{};
+  for (u64 frame = 1; frame <= st::kSweepFrames; ++frame) {
+    const auto window = sweep_window(frame - 1, frame);
+    RQ(window.count == slice);
+    for (usize i = 0; i < window.count; ++i) ++visits[window.index(i)];
+  }
+  for (const u8 count : visits) CK(count == 1);
+  const auto wrap = sweep_window(st::kSweepFrames - 1, st::kSweepFrames + 1);
+  CK(wrap.count == 2 * slice && wrap.index(0) == kPageEntries - slice);
+  CK(wrap.index(slice - 1) == kPageEntries - 1 && wrap.index(slice) == 0);
+  const auto full = sweep_window(3, 3 + 5 * st::kSweepFrames);
+  CK(full.first == 0 && full.count == kPageEntries);
+}
+
 TEST(gpu_stage_a_staged_view_on_the_host) {
   if (!host_device()) {
     std::printf("  (no host D3D12 device: staged views not tested)\n");
@@ -290,7 +523,9 @@ TEST(gpu_stage_a_staged_view_on_the_host) {
   RQ(SUCCEEDED(g_device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&heap))));
   const u32 step = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
   const u32 base = 256, slots = 768;
-  st::use_region(heap, heap->GetCPUDescriptorHandleForHeapStart().ptr, step, base, slots, nullptr);
+  static std::array<u32, base + slots> card{};
+  const auto shifts = std::make_shared<dh::Shifts>(card.data(), dh::Kept{});
+  st::use_region(heap, heap->GetCPUDescriptorHandleForHeapStart().ptr, step, base, slots, shifts);
   RQ(st::region_in(heap));
   CK(st::numbered(base) == std::optional<usize>(0) && st::numbered(base + slots - 1) == std::optional<usize>(slots - 1));
   CK(!st::numbered(base - 1) && !st::numbered(base + slots));
@@ -349,6 +584,38 @@ TEST(gpu_stage_a_staged_view_on_the_host) {
   CK(st::take(ds::Record{0, ds::kConstant << ds::kKindShift, {}}, second).kind == st::Got::Kind::Gone);
   second.end();
 
+  // One full batch and a tail. The order holds the old slots for every
+  // list that could see them. The reaper then holds them until it drops
+  // the batch. A newer list must not keep that batch in the order.
+  static std::shared_ptr<void> pending;
+  hooks.host_reap_now = [](std::shared_ptr<void> batch) { pending = std::move(batch); };
+  st::set_stage_hooks(hooks);
+  st::Live guarded;
+  guarded.begin();
+  constexpr u32 views = static_cast<u32>(st::kReapedFrom) + 1;
+  for (u32 i = 0; i < views; ++i) {
+    desc[2] = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(i % 6, (i / 6) % 6, 2, 1);
+    const auto entry = ds::detail::entry_kept(ds::Shader{0, desc}, 0);
+    const ds::Record record{entry[0], entry[1], {}};
+    RQ(st::take(record, guarded).kind == st::Got::Kind::Staged);
+    st::forgot(record.i, record.generation);
+  }
+  const auto free_before = st::detail::slots_now().back;
+  const auto queued_before = st::detail::order_now().waiting;
+  st::detail::sweep_again();
+  st::sweep();
+  CK(!pending && st::detail::slots_now().back == free_before);
+  CK(st::detail::order_now().waiting == queued_before + views);
+  st::Live newer;
+  newer.begin();
+  guarded.end();
+  CK(pending && st::detail::order_now().waiting == queued_before);
+  CK(st::detail::slots_now().back == free_before);
+  pending.reset();
+  CK(st::detail::slots_now().back == free_before + views);
+  newer.end();
+
+  check_retired_views(shifts.get(), card.data());
   heap->Release();
   st::set_stage_hooks({});
   dh::set_host_hooks({});

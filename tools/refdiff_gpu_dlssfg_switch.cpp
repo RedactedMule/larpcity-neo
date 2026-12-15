@@ -9,6 +9,9 @@
 // the time asked, half, none) and ends it once its budget is spent; a wait without a time ends it at once. Every call
 // the module makes outside itself (DlssfgCalls) says itself where the Rust's stand-in does; nothing in the stand-ins
 // draws but the pacer's wait. Never two draws of the Mix in one expression.
+// The fixture follows the Rust reference up to a two-second fence timeout. In the 64 affected cases,
+// the C++ trace then retains the presenter and its submitted resources until confirmed completion or
+// fixture teardown. See dlssfg_inflight_resize_and_switch_off_retain_resources_after_the_wait_limit.
 #include <d3d12.h>
 
 #include <algorithm>
@@ -205,11 +208,11 @@ void set_calls() {
     said(" lR{}:{}", id_of(l), id_of(a));
     return ok_or(kFailLreset);
   };
-  c.run_own = [](ID3D12GraphicsCommandList* l, void* fence, u64 value) -> std::expected<void, std::string> {
+  c.run_own = [](ID3D12GraphicsCommandList* l, void* fence, u64 value) -> fg::RunResult {
     said(" run{}:{}={}", id_of(l), id_of(fence), value);
-    if (std::expected<void, std::string> f = ok_or(kFailRun); !f) return f;
+    if (auto f = ok_or(kFailRun); !f) return {fg::Submission::NotSubmitted, f.error()};
     g_sig = value;
-    return {};
+    return {fg::Submission::Tracked, {}};
   };
   c.back_buffer = [](void*) -> std::expected<ID3D12Resource*, std::string> {
     const u32 k = g_back;
@@ -576,11 +579,9 @@ void run(u32 n) {
   set_calls();
   for (u32 c = 0; c < n; ++c) {
     g_mix.s = 0x5eed'f3d1ull ^ (u64{c} << 20);
-    fg::detail::PresentingState& s = fg::detail::presenting_state();
-    s.presented.store(0);
-    s.late.store(0);
-    s.dropped.store(0);
-    s.pacer_started.store(false);
+    // Every case models a new swap chain and device. A pending fence or
+    // removal in the previous case must not disable this generator.
+    fg::detail::reset_presenting_for_tests();
     fg::detail::State& st = fg::detail::state();
     st.generated_each.store(0);
     st.running.store(0);

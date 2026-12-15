@@ -4,7 +4,14 @@
 
 #include <dxgi1_6.h>
 #include <winioctl.h>
+#include <psapi.h>
+#include <powerbase.h>
+#if __has_include(<d3dkmthk.h>)
+#include <winternl.h>
+#include <d3dkmthk.h>
+#endif
 
+#include <algorithm>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +29,7 @@
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "powrprof.lib")
 
 extern "C" __declspec(dllimport) LONG __stdcall RtlGetVersion(OSVERSIONINFOW* info);
 #pragma comment(lib, "ntdll.lib")
@@ -62,43 +70,116 @@ std::wstring reg_text(HKEY root, const wchar_t* key, const wchar_t* value) {
   return std::wstring(data, wcsnlen(data, std::size(data)));
 }
 
+// Adapted from jfm1894's Neo #295 and #291. Ask WDDM about the exact preferred adapter.
+// A driver may lack either query. Leave that answer unknown. No device or settings change here.
+void probe_wddm(Profile& pc, u64 luid) {
+#if __has_include(<d3dkmthk.h>) && defined(DXGKDDI_INTERFACE_VERSION_WDDM2_0) && \
+    DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_0
+  if (luid == 0) return;
+  const HMODULE gdi = LoadLibraryExW(L"gdi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (gdi == nullptr) return;
+  const auto symbol = [gdi](const char* name) { return reinterpret_cast<void*>(GetProcAddress(gdi, name)); };
+  const auto open = reinterpret_cast<PFND3DKMT_OPENADAPTERFROMLUID>(symbol("D3DKMTOpenAdapterFromLuid"));
+  const auto query = reinterpret_cast<PFND3DKMT_QUERYADAPTERINFO>(symbol("D3DKMTQueryAdapterInfo"));
+  const auto close = reinterpret_cast<PFND3DKMT_CLOSEADAPTER>(symbol("D3DKMTCloseAdapter"));
+  D3DKMT_OPENADAPTERFROMLUID opened{};
+  opened.AdapterLuid = std::bit_cast<LUID>(luid);
+  if (open && query && close && open(&opened) == 0 && opened.hAdapter != 0) {
+    const auto ask = [&](KMTQUERYADAPTERINFOTYPE type, auto& data) {
+      D3DKMT_QUERYADAPTERINFO info{};
+      info.hAdapter = opened.hAdapter;
+      info.Type = type;
+      info.pPrivateDriverData = &data;
+      info.PrivateDriverDataSize = static_cast<UINT>(sizeof(data));
+      return query(&info) == 0;
+    };
+    // A linked adapter can represent several physical GPUs. Never infer its vendor from node zero alone.
+    D3DKMT_PHYSICAL_ADAPTER_COUNT count{};
+    D3DKMT_QUERY_DEVICE_IDS ids{};
+    if (ask(KMTQAITYPE_PHYSICALADAPTERCOUNT, count) && count.Count == 1 &&
+        ask(KMTQAITYPE_PHYSICALADAPTERDEVICEIDS, ids))
+      pc.kernel_vendor = vendor_of(ids.DeviceIds.VendorID);
+#if defined(DXGKDDI_INTERFACE_VERSION_WDDM2_7) && DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7
+    D3DKMT_WDDM_2_7_CAPS caps{};
+    if (ask(KMTQAITYPE_WDDM_2_7_CAPS, caps)) pc.set_scheduling(caps.HwSchSupported != 0, caps.HwSchEnabled != 0);
+#endif
+    const D3DKMT_CLOSEADAPTER closing{opened.hAdapter};
+    (void)close(&closing);
+  }
+  FreeLibrary(gdi);
+#else
+  (void)pc;
+  (void)luid;
+#endif
+}
+
 // The card, as the start reads it for the residency rule, and beside it the count of hardware adapters
 // and the driver's version.
 void probe_card(Profile& pc) {
-  if (const std::optional<start::Card> card = start::first_card()) {
+  const auto card = start::first_card();
+  if (card) {
     pc.card = card->name;
     pc.vendor = vendor_of(card->vendor);
+    probe_wddm(pc, card->luid);
     if (card->dedicated_bytes != 0) pc.vram_mb = card->dedicated_bytes >> 20;
     if (card->budget_bytes != 0) pc.budget_mb = card->budget_bytes >> 20;
   }
   IDXGIFactory1* factory = nullptr;
   if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || factory == nullptr)
     return;
-  IDXGIAdapter1* adapter = nullptr;
-  for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
-    if (adapter == nullptr) break;
+  bool described = true, matched = false;
+  for (UINT i = 0;; ++i) {
+    IDXGIAdapter1* adapter = nullptr;
+    const HRESULT result = factory->EnumAdapters1(i, &adapter);
+    if (result == DXGI_ERROR_NOT_FOUND) {
+      pc.preferred_confirmed = described && matched;
+      break;
+    }
+    if (FAILED(result) || adapter == nullptr) break;
     DXGI_ADAPTER_DESC1 desc{};
-    if (SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+    if (FAILED(adapter->GetDesc1(&desc))) {
+      described = false;
+    } else if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
       ++pc.cards;
-      const std::string name =
-          utf8(std::wstring_view(desc.Description, wcsnlen(desc.Description, std::size(desc.Description))));
+      const bool preferred = card && card->matches_luid(std::bit_cast<u64>(desc.AdapterLuid));
+      if (preferred) matched = true;
       LARGE_INTEGER version{};
-      if (name == pc.card && pc.driver.empty() &&
+      if (preferred && pc.driver.empty() &&
           SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version))) {
         const u64 v = static_cast<u64>(version.QuadPart);
         pc.driver = std::format("{}.{}.{}.{}", (v >> 48) & 0xFFFF, (v >> 32) & 0xFFFF, (v >> 16) & 0xFFFF, v & 0xFFFF);
       }
     }
     adapter->Release();
-    adapter = nullptr;
   }
   factory->Release();
+}
+
+// Each logical processor's maximum MHz as the power manager states it
+// (PROCESSOR_POWER_INFORMATION, not in the SDK's headers); the highest, or 0.
+u32 rated_mhz() {
+  struct PowerInformation {
+    ULONG number, max_mhz, current_mhz, mhz_limit, max_idle_state, current_idle_state;
+  };
+  static_assert(sizeof(PowerInformation) == 6 * sizeof(ULONG));
+  SYSTEM_INFO info{};
+  GetSystemInfo(&info);
+  const usize count = info.dwNumberOfProcessors;
+  if (count == 0 || count > 4096) return 0;
+  const std::unique_ptr<PowerInformation[]> rows(new (std::nothrow) PowerInformation[count]{});
+  if (!rows) return 0;
+  const ULONG bytes = static_cast<ULONG>(count * sizeof(PowerInformation));
+  if (CallNtPowerInformation(ProcessorInformation, nullptr, 0, rows.get(), bytes) != 0) return 0;
+  u32 best = 0;
+  for (usize i = 0; i < count; ++i) best = std::max<u32>(best, rows[i].max_mhz);
+  return best;
 }
 
 void probe_processor(Profile& pc) {
   const wchar_t* const key = L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0";
   pc.cpu = trimmed(utf8(reg_text(HKEY_LOCAL_MACHINE, key, L"ProcessorNameString")));
   pc.mhz = reg_dword(HKEY_LOCAL_MACHINE, key, L"~MHz");
+  pc.set_rated_mhz(rated_mhz());
   DWORD size = 0;
   GetLogicalProcessorInformationEx(RelationAll, nullptr, &size);
   if (size == 0 || size > (1u << 22)) return;
@@ -142,6 +223,10 @@ void probe_processor(Profile& pc) {
 }
 
 void probe_memory(Profile& pc) {
+  // GlobalMemoryStatusEx can report a smaller, process-specific limit.
+  PERFORMANCE_INFORMATION info{};
+  if (K32GetPerformanceInfo(&info, sizeof info) != 0)
+    pc.set_commit(info.CommitTotal, info.CommitLimit, info.PageSize);
   MEMORYSTATUSEX mem{};
   mem.dwLength = sizeof mem;
   if (GlobalMemoryStatusEx(&mem) == 0) return;
@@ -193,10 +278,6 @@ void probe_windows(Profile& pc) {
   OSVERSIONINFOW version{};
   version.dwOSVersionInfoSize = sizeof version;
   if (RtlGetVersion(&version) == 0) pc.windows_build = version.dwBuildNumber;
-  // 2: on, 1: off; absent where the driver does not offer it.
-  if (const auto mode =
-          reg_dword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", L"HwSchMode"))
-    pc.hags = *mode == 2;
   // Absent: on, Windows' default.
   const std::optional<u32> game_mode =
       reg_dword(HKEY_CURRENT_USER, L"Software\\Microsoft\\GameBar", L"AutoGameModeEnabled");
@@ -269,7 +350,7 @@ Report check(const Path& game_dir, const Current& now) {
   return report;
 }
 
-void run(const Path& title_exe, bool series_s) {
+Vendor run(const Path& title_exe, bool series_s) {
   const Report report =
       check(title_exe.has_parent_path() ? title_exe.parent_path() : Path("."), current_run(series_s));
   const Profile& pc = report.pc;
@@ -296,6 +377,7 @@ void run(const Path& title_exe, bool series_s) {
                        ms, gfxmode::name(advice.mode),
                        advice.mode_why.empty() ? "nothing asks for another" : advice.mode_why, advice.items.size(),
                        advice.notes.size(), written));
+  return pc.confirmed_vendor();
 }
 
 }  // namespace larp::app::syscheck

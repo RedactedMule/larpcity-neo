@@ -2,6 +2,7 @@
 // generated (configuration, preparation and generation naming one frame number; DittoSR's first preparation) and
 // destroyed with its last copy, on stand-in runtime entry points; the calls table and ffx's api put back.
 #include <array>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -81,6 +82,28 @@ TEST(fsrfg_flags_of_inputs_and_picture) {
   CK(fg::flags(false, true, true, 28) == (fg::kMotionVectorsJittered | fg::kMotionVectorsAtOutput));
   CK(fg::flags(false, false, false, 10) == fg::kHighDynamicRange);
   CK(fg::flags(true, true, true, 10) == 0x2e);
+}
+
+TEST(fsrfg_failed_destroy_survives_an_allocation_failure_in_its_warning) {
+  const auto saved = fg::fsrfg_calls();
+  fg::FsrfgCalls c;
+  c.api = t_api;
+  c.backend = t_backend;
+  c.provider = [](fx::Library, fx::Context*) -> std::optional<std::string> { return "stand-in"; };
+  c.log = [](int, const std::string&) {
+    g_calls.emplace_back("warning");
+    throw std::bad_alloc{};
+  };
+  fg::set_fsrfg_calls(c);
+  g_calls.clear();
+  bool created = false;
+  {
+    auto made = fg::Context::make(fx::Library::Amd, {64, 64}, 28, {64, 64}, 0);
+    created = made.has_value();
+    g_calls.clear();
+  }
+  fg::set_fsrfg_calls(saved);
+  CK(created && g_calls == std::vector<std::string>{"destroy", "warning"});
 }
 
 TEST(fsrfg_context_made_generates_numbered_frames_and_is_destroyed_with_its_last_copy) {

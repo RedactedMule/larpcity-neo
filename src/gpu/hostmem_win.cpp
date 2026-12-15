@@ -11,6 +11,7 @@
 
 #include "larp/core/log.h"
 #include "larp/gpu/cardmem.h"
+#include "larp/gpu/heaps.h"
 #include "larp/gpu/mips.h"
 #include "larp/gpu/ownedslab.h"
 #include "larp/gpu/resource.h"
@@ -206,7 +207,8 @@ std::vector<std::pair<Pool, u64>> Account::largest(Place place) const {
   return out;
 }
 
-Account now() {
+namespace {
+Account account(const std::array<u64, 2>* sampled) {
   Account a;
   for (usize p = 0; p < kPools; ++p)
     for (usize i = 0; i < 2; ++i) a.pools[p][i] = g_bytes[p][i].load(std::memory_order_relaxed);
@@ -215,12 +217,16 @@ Account now() {
     const u64 in = g_in_heaps[i].load(std::memory_order_relaxed);
     a.free[i] = heaps > in ? heaps - in : 0;
   }
-  const std::array<u64, 2> streamed = texheap::bytes().value_or(std::array<u64, 2>{});
+  const auto streamed = sampled ? *sampled : texheap::bytes().value_or(std::array<u64, 2>{});
   a.streamed_free = streamed[0] > streamed[1] ? streamed[0] - streamed[1] : 0;
   a.pools[static_cast<usize>(Pool::Streamed)][static_cast<usize>(Place::Card)] += streamed[1];
   a.free[static_cast<usize>(Place::Card)] += a.streamed_free;
   return a;
 }
+
+}  // namespace
+
+Account now() { return account(nullptr); }
 
 void title_wc_heap(usize allocator) noexcept { g_title_wc_heap.store(allocator, std::memory_order_relaxed); }
 
@@ -228,15 +234,15 @@ namespace detail {
 
 u64 untagged() noexcept { return g_untagged.load(std::memory_order_relaxed); }
 
-std::string line_text(const Account& a, u64 kept, const std::optional<Groups>& groups, bool passed,
+std::string line_text(const Account& a, std::optional<u64> kept, const std::optional<Groups>& groups, bool passed,
                       const std::optional<std::array<u64, 3>>& wc_heap, const std::optional<WcDemand>& wc_demand,
                       u64 untagged, std::string_view card_line) {
   const auto list = [&](Place place) {
     std::string out;
     for (const auto& [p, b] : a.largest(place)) {
       if (!out.empty()) out += ", ";
-      if (p == Pool::Streamed)
-        out += std::format("{} {} (kept mip textures {})", name(p), mb(b), mb(kept));
+      if (p == Pool::Streamed && kept)
+        out += std::format("{} {} (kept mip textures {})", name(p), mb(b), mb(*kept));
       else
         out += std::format("{} {}", name(p), mb(b));
     }
@@ -249,10 +255,15 @@ std::string line_text(const Account& a, u64 kept, const std::optional<Groups>& g
     const auto& shared = (*groups)[1];
     system = std::format(
         "the system's count: the card's own memory in use {} of a budget of {}, the PC's shared with the card in "
-        "use {} of {}; on the card and in no pool (the runtime's and the driver's, DLSS's, the swap chain, "
-        "pipelines, descriptor heaps): {}",
-        mb(own[1]), mb(own[0]), mb(shared[1]), mb(shared[0]),
-        (static_cast<i64>(own[1]) - static_cast<i64>(card)) / (i64{1} << 20));
+        "use {} of {}",
+        mb(own[1]), mb(own[0]), mb(shared[1]), mb(shared[0]));
+    if (kept) {
+      system += std::format("; on the card and in no pool (the runtime's and the driver's, DLSS's, the swap chain, "
+                            "pipelines, descriptor heaps): {}",
+                            (static_cast<i64>(own[1]) - static_cast<i64>(card)) / (i64{1} << 20));
+    } else {
+      system += "; streamed heap counts sampled within the last second";
+    }
   }
   std::string wc;
   if (wc_heap && (*wc_heap)[1] > 0) {
@@ -280,7 +291,25 @@ std::string line_text(const Account& a, u64 kept, const std::optional<Groups>& g
 
 }  // namespace detail
 
+void report_pressure(const Groups& groups) {
+  // Debug already has a fuller account. Skip the mip handles lock, title
+  // memory reads and debug counter resets on the ordinary reporting path.
+  if (log_cap() != Level::Info) return;
+  static const auto start = std::chrono::steady_clock::now();
+  static std::atomic<u64> next_ms{0};
+  const u64 now_ms = static_cast<u64>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+  u64 next = next_ms.load(std::memory_order_relaxed);
+  if (!detail::pressure_due(groups, now_ms, next)) return;
+  const auto sampled = cardmem::sampled_streamed_bytes();
+  if (!sampled || !next_ms.compare_exchange_strong(next, now_ms + 60'000, std::memory_order_relaxed)) return;
+  log_text(Level::Info, kModule,
+           detail::line_text(account(&*sampled), std::nullopt, groups, false, std::nullopt, std::nullopt,
+                             detail::untagged(), {}));
+}
+
 void second() {
+  heaps::trim_spares();
   if (log_cap() < Level::Debug) return;
   std::call_once(g_started, [] { g_start = std::chrono::steady_clock::now(); });
   const u64 now_ms = static_cast<u64>(

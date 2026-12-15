@@ -122,14 +122,14 @@ const ByOffset* by_offset(ID3D12Device* device) {
 
 }  // namespace
 
-void srv(ID3D12Device* device, ID3D12Resource* buffer, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, u64 element,
+bool srv(ID3D12Device* device, ID3D12Resource* buffer, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, u64 element,
          usize at) {
   // The device is asked at the first call whatever the element (the Rust filters by_offset's answer).
   const ByOffset* const by = element > 0 ? by_offset(device) : (static_cast<void>(by_offset(device)), nullptr);
   const D3D12_CPU_DESCRIPTOR_HANDLE handle{at};
   if (by == nullptr) {
     device->CreateShaderResourceView(buffer, desc, handle);
-    return;
+    return true;
   }
   const BufferView view{static_cast<u32>(desc->Format),      desc->Shader4ComponentMapping,
                         desc->Buffer.FirstElement,           desc->Buffer.NumElements,
@@ -141,12 +141,14 @@ void srv(ID3D12Device* device, ID3D12Resource* buffer, const D3D12_SHADER_RESOUR
     if (!said.exchange(true)) {
       const host::WinError e = host::error_from_thread(made);
       log_text(Level::Warn, "larp_gpu::byteviews",
-               std::format("buffer view by byte offset: refused, its slot is left as it was error={} format={} "
+               std::format("buffer view by byte offset: refused, its slot cannot be used error={} format={} "
                            "offset={:#x} size={:#x} stride={} flags={}",
                            host::error_text(e), by_bytes_desc.format, by_bytes_desc.offset, by_bytes_desc.size,
                            by_bytes_desc.stride, by_bytes_desc.flags));
     }
+    return false;
   }
+  return true;
 }
 
 void fill_byteviews_hooks() noexcept {

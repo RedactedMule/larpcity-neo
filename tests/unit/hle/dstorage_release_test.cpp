@@ -597,10 +597,23 @@ TEST(dstorage_store_roundtrip_write_reload_and_read_small_and_large_entries) {
   REQUIRE(hit_small.has_value() && hit_large.has_value());
   CHECK(same(hit_small->bytes(), small));
   CHECK(same(hit_large->bytes(), large));
-  // An entry past the cap is not stored.
+  // Adapted from RedactedMule's #280. After reopening, append at a new
+  // offset and verify that a subsequent reload can still find both keys.
+  const std::vector<u8> more(2048, 0x5A);
+  const auto another = fake_request(0x4000, more.size());
+  CHECK(reloaded.append(file, another, more) == Outcome::Stored);
+  const auto added = reloaded.get(file, another);
+  REQUIRE(added.has_value());
+  CHECK(same(added->bytes(), more));
+  data_end = reloaded.data_end();
   reloaded.close_files();
   st::detail::Private tiny(dir.path, data_end + 16);
   REQUIRE(tiny.load());
+  const auto old_hit = tiny.get(file, r_small);
+  const auto new_hit = tiny.get(file, another);
+  REQUIRE(old_hit.has_value() && new_hit.has_value());
+  CHECK(same(old_hit->bytes(), small) && same(new_hit->bytes(), more));
+  // An entry past the cap is not stored.
   CHECK(tiny.append(file, fake_request(0x3000, small.size()), small) == Outcome::OverCap);
 }
 
@@ -733,4 +746,163 @@ TEST(dstorage_store_stops_adding_at_its_entry_limit) {
   REQUIRE(usual.load());
   CHECK(usual.entries() == 8);
   CHECK(usual.append(file, fake_request(0x300000, payload.size()), payload) == Outcome::Stored);
+}
+
+// Upstream #5461: a queued read holds a reference on its file object from the
+// enqueue until it has run or is dropped unrun, so the title may let go of its
+// own reference as soon as it has enqueued.
+TEST(dstorage_queued_reads_hold_their_file) {
+  const auto path = check::work_dir() / "larp-dstorage-file-refs.bin";
+  {
+    std::vector<u8> data(64, 7);
+    FILE* f = nullptr;
+    REQUIRE(_wfopen_s(&f, path.c_str(), L"wb") == 0);
+    std::fwrite(data.data(), 1, data.size(), f);
+    std::fclose(f);
+  }
+  void* file = dd::open_file_for_tests(path, false);
+  REQUIRE(file != nullptr);
+  CHECK(dd::file_refs_for_tests(file) == 1);
+  void* a = make_queue();
+  void* b = make_queue();
+  u8 out[2][16] = {};
+  ds::Request r{};
+  r.source = file;
+  r.source_size = 16;
+  r.destination = out[0];
+  r.destination_size = 16;
+  enqueue(a, r);
+  r.destination = out[1];
+  enqueue(b, r);
+  CHECK(dd::file_refs_for_tests(file) == 3);
+  // A memory source is no file: nothing is counted for it.
+  u8 memory[16] = {};
+  ds::Request m{};
+  m.options = ds::kMemorySource;
+  m.source = memory;
+  m.source_size = 16;
+  m.destination = out[1];
+  m.destination_size = 16;
+  enqueue(b, m);
+  CHECK(dd::file_refs_for_tests(file) == 3);
+  // The first queue's read starts (held: no worker has it); the second
+  // queue is closed with its read unsubmitted, which lets go of it.
+  REQUIRE(dd::submit_and_start_for_tests(a));
+  CHECK(dd::file_refs_for_tests(file) == 3);
+  close_queue(b);
+  CHECK(dd::file_refs_for_tests(file) == 2);
+  dd::finish_for_tests(std::nullopt);
+  CHECK(dd::file_refs_for_tests(file) == 1);
+  dd::release_file_for_tests(file);
+  release(a);
+  release(b);
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+}
+
+// dstorage.rs `queue_priority_preserves_all_four_console_classes` and
+// `realtime_lane_has_its_own_virtual_clock_after_high_starts` (upstream #4014).
+TEST(dstorage_realtime_priority_is_a_class_of_its_own) {
+  CHECK(dd::class_of(-1) == 0 && dd::class_of(0) == 1 && dd::class_of(1) == 2 && dd::class_of(2) == 3);
+  CHECK(dd::class_of(-100) == 0 && dd::class_of(100) == 3);
+  dd::TestLanes lanes(32 * kMiB);
+  lanes.add_lane(1, 1, 8);
+  lanes.add_lane(2, 1, 8);
+  lanes.add_lane(3, 2, 8);
+  lanes.push_read(1, 1 << 20);
+  lanes.push_read(2, 1 << 20);
+  lanes.push_read(3, 1 << 20);
+  // The first high request ties at virtual time zero and starts first. Once
+  // high's class clock has moved, real-time starts before the other high
+  // lane; with three classes the two were one.
+  const auto high = lanes.start();
+  REQUIRE(high.has_value());
+  CHECK(high->lane == 1);
+  lanes.finish(high->handle);
+  const auto realtime = lanes.start();
+  REQUIRE(realtime.has_value());
+  CHECK(realtime->lane == 3);
+  lanes.finish(realtime->handle);
+}
+
+TEST(dstorage_worker_reuses_only_complete_reads_and_bounds_retention) {
+  const auto path = check::work_dir() / "larp-worker-reads.bin";
+  FILE* f = nullptr;
+  REQUIRE(_wfopen_s(&f, path.c_str(), L"wb") == 0);
+  const u8 src[] = {1, 2, 3, 4, 5, 6, 7, 8};
+  const auto written = std::fwrite(src, 1, sizeof src, f);
+  std::fclose(f);
+  REQUIRE(written == sizeof src);
+  void* file = dd::open_file_for_tests(path, false);
+  REQUIRE(file != nullptr);
+  for (const bool transient : {false, true}) {
+    ds::Request reads[4]{};
+    u8 out[3][8]{};
+    std::vector<u8> large((1u << 20) + 1, 0);
+    Hresult results[4]{};
+    usize retained[4]{};
+    for (usize i = 0; i < 4; ++i) {
+      auto& r = reads[i];
+      r.source = file;
+      r.destination = i == 3 ? large.data() : out[i];
+      r.source_size = i == 3 ? static_cast<u32>(large.size()) : i == 1 ? 2u : 8u;
+      r.destination_size = r.source_size;
+      r.offset = i == 1 ? 4u : i == 2 ? 6u : 0u;
+    }
+    dd::run_reads_for_tests(reads, transient, results, retained);
+    CHECK(results[0] == 0 && results[1] == 0);
+    CHECK(results[2] == ds::kEndOfFile && results[3] == ds::kEndOfFile);
+    CHECK(std::memcmp(src, out[0], sizeof src) == 0);
+    CHECK(out[1][0] == 5 && out[1][1] == 6 && out[1][2] == 0);
+    if (!transient) CHECK(out[2][0] == 0 && out[2][1] == 0);
+    CHECK(retained[0] == (transient ? 0u : 8u));
+    CHECK(retained[1] == retained[0] && retained[2] == retained[0]);
+    CHECK(retained[3] == 0);
+  }
+  dd::release_file_for_tests(file);
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+}
+
+TEST(dstorage_store_leaves_its_drive_keep_free) {
+  constexpr u64 kGb = u64{1} << 30;
+  using st::detail::kKeepFree;
+  using st::detail::kLookEvery;
+  using st::detail::Room;
+  using Free = std::optional<u64>;
+  // 12 GB free with 3 GB stored: 2 GB more may go, the rest stays free.
+  Room room;
+  CHECK(room.allows(3 * kGb, kGb, [] { return Free(12 * kGb); }));
+  int looked = 0;
+  CHECK(room.allows(3 * kGb + (64 << 20), 128 << 20, [&] {
+    ++looked;
+    return Free(0);
+  }));
+  CHECK(looked == 0);
+  Room tight;
+  CHECK(!tight.allows(3 * kGb, 2 * kGb + 1, [] { return Free(12 * kGb); }));
+  // Already short of kKeepFree, or the free space unknown: nothing more.
+  Room short_of;
+  CHECK(!short_of.allows(0, 1, [] { return Free(kKeepFree - 1); }));
+  Room unknown;
+  CHECK(!unknown.allows(0, 1, [] { return Free(); }));
+  // Looked at again once kLookEvery more is stored: the drive filled from elsewhere.
+  Room again;
+  int looks = 0;
+  const auto free_gb = [&](u64 gb) {
+    ++looks;
+    return Free(gb * kGb);
+  };
+  CHECK(again.allows(0, 1 << 20, [&] { return free_gb(100); }));
+  CHECK(again.allows(kLookEvery - (1 << 20), 1 << 20, [&] { return free_gb(0); }));
+  CHECK(!again.allows(kLookEvery, 1 << 20, [&] { return free_gb(kKeepFree / kGb); }));
+  CHECK(looks == 2);
+}
+
+TEST(dstorage_store_space_check_rejects_wrapped_records) {
+  st::detail::Room room;
+  const auto plentiful = [] { return std::optional<u64>(~u64{0}); };
+  CHECK(room.allows(~u64{0} - 32, 32, plentiful));
+  CHECK(!room.allows(~u64{0} - 32, 33, plentiful));
+  CHECK(!room.allows(~u64{0}, 1, plentiful));
 }

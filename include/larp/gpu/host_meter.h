@@ -98,6 +98,22 @@ struct Headline {
   bool operator==(const Headline&) const = default;
 };
 
+namespace detail {
+// CPU return intervals of successful swap-chain Present calls. The native
+// generator and the title both report here. These are not scanout times.
+struct PresentReturns {
+  static constexpr usize kCapacity = 4096;
+  std::array<u32, kCapacity> us{};
+  std::optional<i64> last;
+  usize size = 0;
+  bool invalid = false;
+
+  void note(i64 at, i32 result) noexcept;
+  bool take(std::vector<u32>& out, bool missed);
+};
+void note_present_return(i32 result);
+}  // namespace detail
+
 struct Meter {
   i64 since = 0;
   u32 frames = 0;
@@ -111,7 +127,7 @@ struct Meter {
   Plots plots;
 
   static Meter make();
-  void intervals_line();
+  void intervals_line(bool trace = false);
   void frame(void* hwnd);
   void frame_at(void* hwnd, i64 now);
 };

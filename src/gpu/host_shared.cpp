@@ -79,13 +79,17 @@ D3D12_RESOURCE_DESC buffer_desc(u64 size, u32 flags) {
   return desc;
 }
 
+bool supports_gpu_upload(ID3D12Device* device) {
+  Options16 options{};
+  const i32 asked = buffer_calls().check_feature(device, kFeatureOptions16, &options, static_cast<u32>(sizeof options));
+  return asked >= 0 && options.gpu_upload_heap != 0;
+}
+
 // KIND's one question: GPU_UPLOAD where the device has it; else NVAPI CVV on a discrete NVIDIA card whose
 // CPU-visible video memory is over 256 MiB; else none. Each answer said and noted for the F10 menu.
 std::optional<Mapped> ask_kind(ID3D12Device* device, void* adapter) {
   const BufferCalls& calls = buffer_calls();
-  Options16 options{};
-  const i32 asked = calls.check_feature(device, kFeatureOptions16, &options, static_cast<u32>(sizeof options));
-  if (asked >= 0 && options.gpu_upload_heap != 0) {
+  if (supports_gpu_upload(device)) {
     say(Level::Info, "card memory the CPU maps supported=true way=\"GPU_UPLOAD\"");
     calls.note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
     return Mapped::GpuUpload;
@@ -113,6 +117,10 @@ std::optional<Mapped> ask_kind(ID3D12Device* device, void* adapter) {
 }
 
 }  // namespace
+
+bool native_nvidia_gpu_upload(ID3D12Device* device, void* adapter, bool wine) {
+  return !wine && device && adapter && buffer_calls().discrete_nvidia(adapter) && supports_gpu_upload(device);
+}
 
 namespace detail {
 void reset_mapped_kind() noexcept {

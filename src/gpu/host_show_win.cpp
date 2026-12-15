@@ -74,7 +74,11 @@ std::expected<ID3D12Resource*, WinError> real_back_buffer(void* swap_chain, u32 
 
 i32 real_present(void* swap_chain, u32 interval, u32 flags) {
   graphics_present(true);
-  const HRESULT result = static_cast<IDXGISwapChain3*>(swap_chain)->Present(interval, flags);
+  HRESULT result;
+  {
+    const std::lock_guard guard(graphics_queue_lock());
+    result = static_cast<IDXGISwapChain3*>(swap_chain)->Present(interval, flags);
+  }
   graphics_present(false);
   return result;
 }

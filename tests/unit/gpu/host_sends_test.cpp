@@ -367,6 +367,83 @@ TEST(gpu_host_sends_real_and_hooks) {
   ho::set_relay_calls(saved);
 }
 
+TEST(gpu_heap_scatter_partition_matches_ordered_writes_and_preserves_gaps) {
+  struct Copy {
+    u64 to, from, offset, at, len;
+  };
+  namespace sc = larp::gpu::scatter;
+  u32 seed = 913;
+  auto next = [&] {
+    seed = seed * 1664525u + 1013904223u;
+    return seed >> 8;
+  };
+  for (unsigned trial = 0; trial < 1024; ++trial) {
+    std::vector<Copy> original;
+    // Independent components, each with up to 16 overlapping intervals.
+    // Bind two distinct upload buffers and include equal starts and ends.
+    for (unsigned i = 0; i < 64; ++i) {
+      const u32 n = 1 + next() % 16;
+      for (u32 j = 0; j < n; ++j) {
+        const u64 at = 4 * (next() % 16);
+        const u64 len = 4 * (1 + next() % 16);
+        original.push_back({3, 1 + next() % 2, 128 * original.size(), i * 128 + at, len});
+      }
+    }
+    std::vector<Copy> result;
+    CK(sc::partition_uploads<Copy>(original, result));
+    std::array<u64, 2048> before{}, after{};
+    for (const auto& c : original) {
+      for (u64 j = 0; j < c.len; j += 4) before[(c.at + j) / 4] = (c.from << 32) | (c.offset + j);
+    }
+    bool valid = true;
+    for (const auto& c : result) {
+      if (c.to != 3 || !sc::fits(c.offset, c.at, c.len) || c.at + c.len > 8192) {
+        valid = false;
+        break;
+      }
+      for (u64 j = 0; j < c.len; j += 4) {
+        auto& value = after[(c.at + j) / 4];
+        if (value != 0) valid = false;
+        value = (c.from << 32) | (c.offset + j);
+      }
+    }
+    CK(valid && before == after);
+  }
+}
+
+TEST(gpu_heap_scatter_partition_rejects_unrelated_and_dense_ranges) {
+  struct Copy {
+    u64 to, from, offset, at, len;
+  };
+  namespace sc = larp::gpu::scatter;
+  std::vector<Copy> input, output;
+  for (u64 i = 0; i < 64; ++i) input.push_back({2, 1, 4 * i, 4 * i, 4});
+  const auto plan = [&] { return sc::partition_uploads<Copy>(input, output); };
+  input.back() = {2, 1, 0xfffffffc, 0xfffffffc, 4};
+  CK(plan() && output.size() == 64 && output.back().offset == 0xfffffffc);
+  output.clear();
+  input.back().offset += 4;
+  CK(!plan());
+  input.back() = {3, 1, 4, 4, 4};
+  CK(!plan());
+  input.back() = {2, 2, 4, 4, 4};
+  CK(!plan());
+  input.back() = {2, 1, 4, 5, 4};
+  CK(!plan());
+  input.back() = {2, 1, 4, 4, 4};
+  for (int i = 0; i < 17; ++i) input.push_back(input.front());
+  CK(!plan() && output.empty());
+
+  std::vector<Copy> tail{{2, 1, 1, 3, 5}, {2, 1, 5, 8, 1}};
+  CK(sc::independent_tail<Copy>(tail));
+  tail.back().at = 7;
+  CK(!sc::independent_tail<Copy>(tail));
+  tail.back().at = ~u64{0};
+  CK(!sc::independent_tail<Copy>(tail));
+  tail.back() = {2, 1, 5, 8, 0};
+  CK(!sc::independent_tail<Copy>(tail));
+}
+
 TEST(gpu_heap_scatter_byte_ranges) {
   using larp::gpu::scatter::fits;
   CK(fits(4, 8, 12));

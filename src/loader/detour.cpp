@@ -1,10 +1,13 @@
-#include <windows.h>
+// Detours (port of larp-loader detour.rs). Making code writable, restoring
+// it and flushing the instruction cache is vm::patch_code alone
+// (platform_win.cpp); the relay pages are tls::near_block's.
+#include "larp/loader/detour.h"
 
 #include <cstring>
 #include <mutex>
 #include <vector>
 
-#include "larp/loader/detour.h"
+#include "larp/core/platform.h"
 #include "larp/loader/tls.h"
 
 namespace larp::detour {
@@ -44,12 +47,11 @@ Res<std::pair<usize, uptr>> slot_near(Pages& p, uptr target) noexcept {
 
 Res<> write_ours(uptr page_of, uptr at, std::span<const u8> code) noexcept {
   void* page = reinterpret_cast<void*>(page_of & ~uptr{kPage - 1});
-  DWORD old = 0;
-  if (VirtualProtect(page, kPage, PAGE_EXECUTE_READWRITE, &old) == 0)
+  // Our relay pages start read-write; after a write they are executable.
+  if (auto r = vm::patch_code(
+          page, kPage, [&] { std::memcpy(reinterpret_cast<void*>(at), code.data(), code.size()); }, vm::Prot::RX);
+      !r)
     return std::unexpected(Error{Errc::Protect, reinterpret_cast<uptr>(page)});
-  std::memcpy(reinterpret_cast<void*>(at), code.data(), code.size());
-  VirtualProtect(page, kPage, PAGE_EXECUTE_READ, &old);
-  FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(at), code.size());
   return {};
 }
 
@@ -65,15 +67,15 @@ Res<> write_ours(uptr page_of, uptr at, std::span<const u8> code) noexcept {
 
 // The jump and traps over the rest of the last instruction.
 Res<> write_entry(uptr target, usize len, i32 jump) noexcept {
-  DWORD old = 0;
-  void* t = reinterpret_cast<void*>(target);
-  if (VirtualProtect(t, len, PAGE_EXECUTE_READWRITE, &old) == 0) return std::unexpected(Error{Errc::Protect, target});
-  u8* e = static_cast<u8*>(t);
-  e[0] = 0xE9;
-  std::memcpy(e + 1, &jump, 4);
-  std::memset(e + 5, 0xCC, len - 5);
-  VirtualProtect(t, len, old, &old);
-  FlushInstructionCache(GetCurrentProcess(), t, len);
+  u8* e = reinterpret_cast<u8*>(target);
+  if (auto r = vm::patch_code(reinterpret_cast<void*>(target), len,
+                              [&] {
+                                e[0] = 0xE9;
+                                std::memcpy(e + 1, &jump, 4);
+                                std::memset(e + 5, 0xCC, len - 5);
+                              });
+      !r)
+    return std::unexpected(Error{Errc::Protect, target});
   return {};
 }
 
@@ -134,26 +136,29 @@ Res<> detour(uptr target, std::span<const u8> displaced, std::span<const usize> 
 
   // The function's first bytes are made writable before anything is
   // written: when that fails, no relay slot is used and `original` is as it
-  // was.
+  // was. The relay is written and `original` published while the entry is
+  // still writable, and before the entry itself is patched.
   void* const entry = reinterpret_cast<void*>(target);
-  DWORD target_old = 0;
-  if (VirtualProtect(entry, len, PAGE_EXECUTE_READWRITE, &target_old) == 0)
-    return std::unexpected(Error{Errc::Protect, target});
-  if (auto w = write_ours(relay, relay, code); !w) {
-    VirtualProtect(entry, len, target_old, &target_old);
-    return std::unexpected(w.error());
-  }
-  // The slot is taken and `original` published once both protections
-  // succeeded, and before the entry is patched.
-  p.pages[index].second += kSlot;
-  original.store(copy, std::memory_order_release);
-  // The jump, and traps over what is left of the last instruction.
   u8* const e = static_cast<u8*>(entry);
-  e[0] = 0xE9;
-  std::memcpy(e + 1, &*jump, 4);
-  std::memset(e + 5, 0xCC, len - 5);
-  VirtualProtect(entry, len, target_old, &target_old);
-  FlushInstructionCache(GetCurrentProcess(), entry, len);
+  std::optional<Error> relay_error;
+  if (auto r = vm::patch_code(entry, len,
+                              [&] {
+                                if (auto w = write_ours(relay, relay, code); !w) {
+                                  relay_error = w.error();
+                                  return;
+                                }
+                                // The slot is taken and `original` published once both protections
+                                // succeeded, and before the entry is patched.
+                                p.pages[index].second += kSlot;
+                                original.store(copy, std::memory_order_release);
+                                // The jump, and traps over what is left of the last instruction.
+                                e[0] = 0xE9;
+                                std::memcpy(e + 1, &*jump, 4);
+                                std::memset(e + 5, 0xCC, len - 5);
+                              });
+      !r)
+    return std::unexpected(Error{Errc::Protect, target});
+  if (relay_error) return std::unexpected(*relay_error);
   return {};
 }
 
@@ -186,11 +191,9 @@ Res<> patch(uptr target, std::span<const u8> old, std::span<const u8> new_bytes)
   if (len == 0 || new_bytes.size() != len) return std::unexpected(Error{Errc::Length, new_bytes.size()});
   if (!same(target, old)) return std::unexpected(Error{Errc::OtherCode, target});
   void* t = reinterpret_cast<void*>(target);
-  DWORD before = 0;
-  if (VirtualProtect(t, len, PAGE_EXECUTE_READWRITE, &before) == 0) return std::unexpected(Error{Errc::Protect, target});
-  std::memcpy(t, new_bytes.data(), len);
-  VirtualProtect(t, len, before, &before);
-  FlushInstructionCache(GetCurrentProcess(), t, len);
+  const u8* bytes = new_bytes.data();
+  if (auto r = vm::patch_code(t, len, [&] { std::memcpy(t, bytes, len); }); !r)
+    return std::unexpected(Error{Errc::Protect, target});
   return {};
 }
 

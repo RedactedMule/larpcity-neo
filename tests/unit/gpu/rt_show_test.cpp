@@ -10,6 +10,7 @@
 #include "check.h"
 #include "larp/gpu/descriptor_host.h"
 #include "larp/gpu/draw.h"
+#include "larp/gpu/host_list.h"
 
 using namespace larp;
 namespace rt = larp::gpu::rt;
@@ -52,6 +53,10 @@ struct Fresh {
   static void clear() {
     g_later.clear();
     g_remade.clear();
+    g_ready = rt::Ready{};
+    g_made = false;
+    rt::with_map([](std::optional<rt::Map>& m) { m.reset(); });
+    rt::live_forget();
     const std::scoped_lock held(rt::heap_slots_lock());
     rt::heap_slots_now().reset();
   }
@@ -107,4 +112,24 @@ TEST(gpu_rt_show_install_fills_its_entries) {
   CK(larp::gpu::descriptor::host::host_hooks().rt_show != nullptr);
   larp::gpu::draw::set_draw_hooks(saved_draw);
   larp::gpu::descriptor::host::set_host_hooks(saved_host);
+}
+
+// Upstream #5507: a list that binds or keeps the host structures notes a ray-tracing read, once they are made.
+TEST(gpu_rt_show_structure_and_heap_structures_note_rt_reads) {
+  const Fresh f;
+  g_ready.copies.gpu = 0x4000;
+  g_ready.empty_gpu = 0xA000;
+  rt::ShowCalls c = rt::show_calls();
+  c.note_rt_read = rt::real_show_calls().note_rt_read;
+  rt::set_show_calls(c);
+  larp::gpu::list::HostList unmade, read, heap;
+  g_made = false;
+  (void)rt::structure(&unmade, std::nullopt, "1a", 0);
+  CK(!rt::heap_structures(&unmade, "1a"));
+  CK(!unmade.rt_read.load() && !unmade.dirty.load());
+  g_made = true;
+  (void)rt::structure(&read, std::nullopt, "1a", 0);
+  CK(read.rt_read.load() && !read.rt_write.load() && read.dirty.load());
+  (void)rt::heap_structures(&heap, "1a");
+  CK(heap.rt_read.load() && !heap.rt_write.load());
 }

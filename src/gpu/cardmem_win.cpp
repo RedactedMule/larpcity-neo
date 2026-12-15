@@ -32,13 +32,11 @@ struct Look {
   u64 frame = 0;
   std::optional<std::chrono::steady_clock::time_point> at;
   std::optional<Figures> figures;
-  u64 heaps = 0;
+  std::array<u64, 2> streamed{};  // heap and allocated bytes at the same look
+  u64 placed_since = 0;
 };
 std::mutex g_look_lock;
 Look g_look;
-
-// The bytes may_place allowed since the last look at the system.
-std::atomic<u64> g_placed_since{0};
 
 std::atomic<u64> g_count[kCounts];
 
@@ -57,13 +55,11 @@ std::atomic<u8> g_by_budget{0};
 // The figures of this frame and the streamed textures' heaps' bytes at the
 // look that gave them; the system is asked at the first call of a frame (and
 // after kHeld where none begins).
-std::pair<std::optional<Figures>, u64> look() {
-  // Before the look is kept: a later caller with a host gets its own.
-  if (g_hooks.host_initialized == nullptr || !g_hooks.host_initialized()) return {std::nullopt, 0};
+// The caller holds g_look_lock, including while charging an approved placement.
+const Look& look_locked() {
   const u64 frame = frame::current();
-  const std::lock_guard lock(g_look_lock);
   Look& l = g_look;
-  if (l.at && l.frame == frame && std::chrono::steady_clock::now() - *l.at < kHeld) return {l.figures, l.heaps};
+  if (l.at && l.frame == frame && std::chrono::steady_clock::now() - *l.at < kHeld) return l;
   const u64 asked = g_asked.load(std::memory_order_relaxed);
   l.figures.reset();
   if (std::array<u64, 4> v{}; g_hooks.host_video_memory != nullptr && g_hooks.host_video_memory(&v))
@@ -73,14 +69,38 @@ std::pair<std::optional<Figures>, u64> look() {
     neo::card::looked(l.figures->system, l.figures->target());
     neo::advisor::looked(l.figures->system, l.figures->used);
   }
-  l.heaps = 0;
-  if (const auto b = texheap::bytes()) l.heaps = (*b)[0];
-  g_placed_since.store(0, std::memory_order_relaxed);
+  l.streamed = texheap::bytes().value_or(std::array<u64, 2>{});
+  l.placed_since = 0;
   l.frame = frame;
   l.at = std::chrono::steady_clock::now();
   add(kLooks, 1);
   if (l.figures && l.figures->used > l.figures->target()) add(kLooksOver, 1);
-  return {l.figures, l.heaps};
+  return l;
+}
+
+bool initialized() { return g_hooks.host_initialized && g_hooks.host_initialized(); }
+
+Look look() {
+  // Before the look is kept, a later caller with a host gets its own.
+  if (!initialized()) return {};
+  const std::lock_guard lock(g_look_lock);
+  return look_locked();
+}
+
+Figures with_streamed(const Figures& f, u64 before, u64 live_used = 0) {
+  const auto heaps = texheap::bytes();
+  return detail::with_heap_growth(f, before, heaps ? (*heaps)[0] : before, live_used);
+}
+
+// Copies and optional whole geometry share one allowance. A new sample must
+// neither lose an approval nor charge it against a different budget.
+bool charge_locked(Figures f, u64 bytes, u64 live_used = 0) {
+  // Skip the allocator query when the sample alone rules this out.
+  if (!detail::may_place_by(f, g_look.placed_since, bytes)) return false;
+  f = with_streamed(f, g_look.streamed[0], live_used);
+  if (!detail::may_place_by(f, g_look.placed_since, bytes)) return false;
+  g_look.placed_since += bytes;
+  return true;
 }
 
 constexpr u64 mb(u64 b) noexcept { return b >> 20; }
@@ -98,7 +118,15 @@ void ask(std::optional<u64> budget) {
                          *budget >> 20));
 }
 
-std::optional<Figures> figures() { return look().first; }
+std::optional<Figures> figures() { return look().figures; }
+
+std::optional<std::array<u64, 2>> sampled_streamed_bytes() {
+  // Never wait for a placement or refresh the allocator's DXGI budget for a log line.
+  const std::unique_lock lock(g_look_lock, std::try_to_lock);
+  if (!lock || !g_look.at || std::chrono::steady_clock::now() - *g_look.at >= std::chrono::seconds(1))
+    return std::nullopt;
+  return g_look.streamed;
+}
 
 void ask_texture_drop(u32 levels) {
   levels = levels < kMostTextureDrop ? levels : kMostTextureDrop;
@@ -118,19 +146,33 @@ std::string texture_drop_status() {
 }
 
 bool may_grow(u64 bytes) {
-  const auto [f, at_look] = look();
-  if (!f) return true;
-  u64 grown = 0;
-  if (const auto b = texheap::bytes()) grown = (*b)[0] > at_look ? (*b)[0] - at_look : 0;
-  return detail::may_grow_by(*f, grown, bytes);
+  const Look l = look();
+  if (!l.figures) return true;
+  return detail::may_grow_by(with_streamed(*l.figures, l.streamed[0]), l.placed_since, bytes);
 }
 
 bool may_place(u64 bytes) {
-  const std::optional<Figures> f = figures();
-  if (!f) return true;
-  const bool may = detail::may_place_by(*f, g_placed_since.load(std::memory_order_relaxed), bytes);
-  if (may) g_placed_since.fetch_add(bytes, std::memory_order_relaxed);
-  return may;
+  if (!initialized()) return true;
+  const std::lock_guard lock(g_look_lock);
+  const auto& f = look_locked().figures;
+  return !f || charge_locked(*f, bytes);
+}
+
+bool reserve_geometry(u64 dedicated, u64 bytes) {
+  if (!detail::geometry_whole_fits(dedicated) || !bytes || !initialized()) return false;
+
+  // A frame's look can be held for 50 ms while loading. Check the actual
+  // local budget again for this large allocation. Keep the tighter limit
+  // and account for approved copies the driver might not yet report.
+  const std::lock_guard lock(g_look_lock);
+  std::array<u64, 4> live{};
+  const auto& f = look_locked().figures;
+  if (!f || !g_hooks.host_video_memory || !g_hooks.host_video_memory(&live)) return false;
+  Figures check = *f;
+  if (live[0] < check.budget) check.budget = live[0];
+  if (dedicated < check.budget) check.budget = dedicated;
+  // Prefer double counting a recent placement to spending its bytes twice.
+  return charge_locked(check, bytes, live[1]);
 }
 
 bool share_pool() {
@@ -205,7 +247,6 @@ void reset() {
     const std::lock_guard lock(g_look_lock);
     g_look = Look{};
   }
-  g_placed_since.store(0, std::memory_order_relaxed);
   g_by_budget.store(0, std::memory_order_release);
 }
 

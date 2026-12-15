@@ -4,7 +4,9 @@
 // ends at the same point, outside the locks as there.
 #include "larp/gpu/host_retire.h"
 
+#include <algorithm>
 #include <format>
+#include <iterator>
 #include <string_view>
 
 #include "larp/core/platform.h"
@@ -17,13 +19,29 @@ namespace {
 constexpr auto SC = std::memory_order_seq_cst;
 constexpr auto RX = std::memory_order_relaxed;
 
-// Rust's `partition`: those that `ready` keeps first, both in their order.
+// Completion stamps can arrive out of order. Keep both subsequences stable.
+// A poll with no completions leaves storage and owners untouched. When the
+// entire batch settles, hand its allocation to the consumer in one move.
 template <class T, class F>
-std::pair<std::vector<T>, std::vector<T>> partition(std::vector<T>&& all, F ready) {
-  std::pair<std::vector<T>, std::vector<T>> out;
-  for (T& v : all) (ready(v) ? out.first : out.second).push_back(std::move(v));
-  all.clear();
-  return out;
+std::vector<T> take_ready(std::vector<T>& all, F ready) {
+  const usize count = static_cast<usize>(std::count_if(all.begin(), all.end(), ready));
+  if (!count) return {};
+  if (count == all.size()) return std::exchange(all, std::vector<T>{});
+  std::vector<T> done;
+  done.reserve(count);
+  auto keep = all.begin();
+  for (auto it = all.begin(); it != all.end(); ++it) {
+    if (ready(*it)) {
+      done.push_back(std::move(*it));
+    } else {
+      // Only assign to an already moved-from slot. No owner can be
+      // destroyed while the caller holds a retirement lock.
+      if (keep != it) *keep = std::move(*it);
+      ++keep;
+    }
+  }
+  all.erase(keep, all.end());
+  return done;
 }
 
 // Vec::swap_remove.
@@ -119,17 +137,15 @@ std::pair<std::vector<Retired>, std::vector<ReleaseEntry>> SubmitWindow::drain_r
   const u64 settled = retired_contiguous;
   std::vector<Retired> ready_retired;
   if (!pending_retired.empty()) {
-    auto [ready, keep] =
-        partition(std::move(pending_retired), [&](const std::pair<u64, Retired>& p) { return p.first <= settled; });
-    pending_retired = std::move(keep);
+    auto ready =
+        take_ready(pending_retired, [&](const std::pair<u64, Retired>& p) { return p.first <= settled; });
     ready_retired.reserve(ready.size());
     for (auto& p : ready) ready_retired.push_back(std::move(p.second));
   }
   std::vector<ReleaseEntry> ready_release;
   if (!pending_release.empty()) {
-    auto [ready, keep] =
-        partition(std::move(pending_release), [&](const ReleaseEntry& e) { return e.at <= settled; });
-    pending_release = std::move(keep);
+    auto ready =
+        take_ready(pending_release, [&](const ReleaseEntry& e) { return e.at <= settled; });
     ready_release = std::move(ready);
   }
   return {std::move(ready_retired), std::move(ready_release)};
@@ -264,8 +280,13 @@ void Retirement::stamp_ready_retirements(u64 stamp, std::vector<Retired> ready_r
         drop_now = std::move(ready_release);
       } else {
         const usize count = ready_release.size();
-        for (ReleaseEntry& e : ready_release) retired_release.push_back({stamp, e.bytes, std::move(e.object)});
-        ready_release.clear();
+        for (ReleaseEntry& e : ready_release) e.at = stamp;
+        if (retired_release.empty()) {
+          retired_release.swap(ready_release);
+        } else {
+          retired_release.insert(retired_release.end(), std::make_move_iterator(ready_release.begin()),
+                                 std::make_move_iterator(ready_release.end()));
+        }
         retired_queued.fetch_add(count, SC);
       }
     }
@@ -412,9 +433,8 @@ void Retirement::bury(u64 fin) {
     {
       const std::scoped_lock lock(retired_lock);
       if (!retired.empty()) {
-        auto [d, keep] =
-            partition(std::move(retired), [&](const std::pair<u64, Retired>& p) { return p.first <= fin; });
-        retired = std::move(keep);
+        auto d =
+            take_ready(retired, [&](const std::pair<u64, Retired>& p) { return p.first <= fin; });
         if (!d.empty()) retired_queued.fetch_sub(d.size(), SC);
         done = std::move(d);
       }
@@ -424,8 +444,7 @@ void Retirement::bury(u64 fin) {
   {
     const std::scoped_lock lock(release_lock);
     if (retired_release.empty()) return;
-    auto [d, keep] = partition(std::move(retired_release), [&](const ReleaseEntry& e) { return e.at <= fin; });
-    retired_release = std::move(keep);
+    auto d = take_ready(retired_release, [&](const ReleaseEntry& e) { return e.at <= fin; });
     if (!d.empty()) retired_queued.fetch_sub(d.size(), SC);
     release_done = std::move(d);
   }

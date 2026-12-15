@@ -50,9 +50,9 @@ void fill_runtime_hooks(hle::GpuHooks& hooks);
 namespace switch_on_detail {
 // shader_cache.rs's build() as patched by upstream/0105 and 0106: BLAKE3 of the translator's sources (the C++
 // library's own, shader::sources(), each as its length and bytes), the loop limit, the view heap's null slot and
-// the end of the title's slots (after descriptor::host::probe_view_limit), the host's wave mode, whether the host
-// is NVIDIA's, every switch a translation reads (name, '=', value when set, 0) and the clean-up passes. No
-// package version (0106). Made once; what the TranslatorHooks entry answers.
+// the end of the title's slots (after descriptor::host::probe_view_limit), the host's wave mode and vendor,
+// the translation switches, enabled Intel forms and clean-up passes. No package version (0106).
+// Cached once per adapter vendor for the TranslatorHooks entry.
 [[nodiscard]] std::array<u8, 32> build_digest();
 }  // namespace switch_on_detail
 

@@ -1,12 +1,14 @@
 // host.rs's texture sends ahead of a submission (gpu-host-15b2; host.rs 8530-8900, 8925-8940). See host_texsends.h.
 #include "larp/gpu/host_texsends.h"
 
+#include <algorithm>
 #include <format>
 #include <mutex>
 #include <set>
 #include <string>
 #include <utility>
 
+#include "larp/core/containers/flat_map.h"
 #include "larp/gpu/host_lists.h"
 #include "larp/gpu/host_retire.h"
 #include "larp/gpu/host_sends.h"
@@ -63,12 +65,38 @@ void keep_sent(Host& host, u64 number, ListRef list, std::unique_ptr<list::HeldL
 std::mutex g_ready_mu;
 std::optional<bool> g_ready;
 
+// Elliot Mason's upload batching (#376, larp #5399). After a successful send, transfer
+// one existing reference per arena into the retirement. The common single-arena case
+// needs no hash entries. Duplicate references stay with their uploads until dropped.
+struct UploadBatch {
+  std::vector<texevents::ResourceRef> buffers;
+  FlatMap<ID3D12Resource*, u8> others;
+  usize bytes = 0;
+
+  void take(texevents::ResourceRef& ref) {
+    ID3D12Resource* const buffer = ref.get();
+    if (!buffer) return;
+    if (!buffers.empty() && (buffers.front().get() == buffer || !others.try_emplace(buffer).second)) return;
+    const u64 width = t().buffer_width ? t().buffer_width(buffer) : 0;
+    constexpr usize max_bytes = ~usize{0};
+    bytes = width > max_bytes - bytes ? max_bytes : bytes + static_cast<usize>(width);
+    buffers.push_back(std::move(ref));
+  }
+
+  void retire() {
+    if (!buffers.empty()) t().retire_buffers(std::move(buffers), bytes);
+  }
+};
+
 }  // namespace
 
 const TexSendCalls& texsend_calls() noexcept { return g_calls; }
 
 void set_texsend_calls(const TexSendCalls& calls) noexcept {
   const TexSendCalls real = real_texsend_calls();
+  // A legacy override must also work when the caller started with a copy of the real table.
+  const bool own_slots = calls.slots_showing && calls.slots_showing != real.slots_showing;
+  const bool own_retire = calls.retire_buffer && calls.retire_buffer != real.retire_buffer;
   g_calls = calls;
   auto fill = [](auto& entry, auto real_entry) {
     if (entry == nullptr) entry = real_entry;
@@ -108,6 +136,11 @@ void set_texsend_calls(const TexSendCalls& calls) noexcept {
   fill(g_calls.retire_buffer, real.retire_buffer);
   fill(g_calls.retire_host, real.retire_host);
   fill(g_calls.make_card_work, real.make_card_work);
+  if (!own_slots) fill(g_calls.slots_showing_batch, real.slots_showing_batch);
+  else if (g_calls.slots_showing_batch == real.slots_showing_batch) g_calls.slots_showing_batch = nullptr;
+  if (!own_retire) fill(g_calls.retire_buffers, real.retire_buffers);
+  else if (g_calls.retire_buffers == real.retire_buffers) g_calls.retire_buffers = nullptr;
+  if (g_calls.retire_buffers == real.retire_buffers) fill(g_calls.buffer_width, real.buffer_width);
 }
 
 void texture_send(Host& host, u64 number) {
@@ -161,7 +194,7 @@ void texture_drain(Host& host, u64 number, texevents::Drained drained) {
     std::set<const texevents::Hosted*> seen;
     std::vector<std::pair<const HostedRef*, ID3D12Resource*>> textures;
     for (const texevents::Upload& u : drained.uploads) {
-      if (!seen.insert(u.hosted.get()).second) continue;
+      if (!u.hosted || !seen.insert(u.hosted.get()).second) continue;
       if (ID3D12Resource* const texture = t().hosted_texture(u.hosted)) textures.emplace_back(&u.hosted, texture);
     }
     std::vector<Transition> to_copy;
@@ -176,8 +209,9 @@ void texture_drain(Host& host, u64 number, texevents::Drained drained) {
     auto sent = [&]() -> std::expected<void, WinError> {
       if (!to_copy.empty()) t().transitions(list.get(), to_copy);
       for (const texevents::Upload& upload : drained.uploads) {
+        if (!upload.hosted) continue;
         std::optional<std::vector<std::pair<u32, Footprint>>> copies = t().upload_copies(upload);
-        if (!copies) continue;
+        if (!copies || !upload.buffer()) continue;
         ID3D12Resource* const texture = t().hosted_made(upload.hosted);
         if (texture == nullptr) continue;
         for (const auto& [subresource, footprint] : *copies) {
@@ -195,13 +229,16 @@ void texture_drain(Host& host, u64 number, texevents::Drained drained) {
     keep_sent(host, number, std::move(list), std::move(lease));
   }
   // Until this submission has finished (it is counted started). The Rust's Upload: the texture, then the buffer.
+  UploadBatch batch;
   for (texevents::Upload& each : drained.uploads) {
     texevents::Upload upload = std::move(each);
-    if (ID3D12Resource* const buffer = upload.buffer()) t().retire_buffer(texevents::ResourceRef::share(buffer));
+    if (t().retire_buffers) batch.take(upload.from);
+    else if (ID3D12Resource* const buffer = upload.buffer()) t().retire_buffer(texevents::ResourceRef::share(buffer));
     upload.hosted.reset();
     upload.from = texevents::ResourceRef();
   }
   drained.uploads.clear();
+  batch.retire();
   for (const u64 handle : drained.mirrors) t().mirror_now(handle);
 }
 
@@ -217,14 +254,28 @@ void mips_send(Host& host, u64 number) {
     u32 state;
   };
   std::vector<Seen> seen;
+  // Keep first-use order for the final barriers and drained callbacks. Large
+  // submissions otherwise rescan every prior texture for each end of a copy.
+  constexpr usize kLinearLimit = 32;
+  FlatMap<const texevents::Hosted*, usize> positions;
   // (A texture the host had no memory for has no copy and no state.)
-  auto find = [&seen](const HostedRef& hosted) -> std::optional<usize> {
-    for (usize i = 0; i < seen.size(); ++i) {
-      if (seen[i].hosted.get() == hosted.get()) return i;
+  auto find = [&](const HostedRef& hosted) -> std::optional<usize> {
+    if (!hosted) return std::nullopt;
+    if (positions.empty()) {
+      for (usize i = 0; i < seen.size(); ++i) {
+        if (seen[i].hosted.get() == hosted.get()) return i;
+      }
+    } else if (const auto* index = positions.find(hosted.get())) {
+      return *index;
     }
     ID3D12Resource* const texture = t().hosted_texture(hosted);
     if (texture == nullptr) return std::nullopt;
     const u32 state = t().hosted_ready(hosted) ? t().hosted_rest(hosted) : kCopyDest;
+    if (seen.size() == kLinearLimit) {
+      positions.reserve(std::clamp<usize>(ops.size(), kLinearLimit + 1, 512));
+      for (usize i = 0; i < seen.size(); ++i) positions.try_emplace(seen[i].hosted.get(), i);
+    }
+    if (!positions.empty()) positions.try_emplace(hosted.get(), seen.size());
     seen.push_back(Seen{hosted, texture, state});
     return seen.size() - 1;
   };
@@ -248,12 +299,15 @@ void mips_send(Host& host, u64 number) {
   auto sent = [&]() -> std::expected<void, WinError> {
     std::vector<Transition> barriers;
     auto flush = [&] {
-      if (!barriers.empty()) t().transitions(list.get(), std::exchange(barriers, {}));
+      if (barriers.empty()) return;
+      t().transitions(list.get(), barriers);
+      barriers.clear();
     };
     for (const mips::Op& op : ops) {
       switch (op.kind) {
         case Kind::Upload: {
-          buffers.push_back(op.buffer);
+          if (!t().retire_buffers) buffers.push_back(op.buffer);
+          if (!op.buffer) continue;
           const std::optional<usize> i = find(op.into);
           if (!i) continue;
           move_to(*i, kCopyDest, barriers);
@@ -276,6 +330,7 @@ void mips_send(Host& host, u64 number) {
           break;
         }
         case Kind::Shows: {
+          if (!op.into) continue;
           (void)find(op.into);
           shows.emplace_back(op.handle, op.into);
           break;
@@ -301,8 +356,15 @@ void mips_send(Host& host, u64 number) {
   }
   keep_sent(host, number, std::move(list), std::move(lease));
   // Until this submission has finished (it is counted started).
-  for (texevents::ResourceRef& buffer : buffers) t().retire_buffer(std::move(buffer));
-  buffers.clear();
+  if (t().retire_buffers) {
+    UploadBatch batch;
+    for (mips::Op& op : ops)
+      if (op.kind == Kind::Upload) batch.take(op.buffer);
+    batch.retire();
+  } else {
+    for (texevents::ResourceRef& buffer : buffers) t().retire_buffer(std::move(buffer));
+    buffers.clear();
+  }
   // drop(seen), drop(ops): in order, each its fields in the Rust's order.
   for (Seen& each : seen) each.hosted.reset();
   seen.clear();
@@ -322,12 +384,23 @@ void mips_send(Host& host, u64 number) {
     }
   }
   ops.clear();
-  for (auto& each : shows) {
-    auto [handle, hosted] = std::move(each);
-    const std::vector<u64> slots = t().slots_showing(handle);
-    t().mips_remade(slots.size());
-    for (const u64 slot : slots) t().remake(slot);
+  if (!t().slots_showing_batch) {
+    for (auto& each : shows) {
+      auto [handle, hosted] = std::move(each);
+      const std::vector<u64> slots = t().slots_showing(handle);
+      t().mips_remade(slots.size());
+      for (const u64 slot : slots) t().remake(slot);
+    }
+    return;
   }
+  if (shows.empty()) return;
+  // Keep every shown texture alive until the last descriptor has been remade.
+  std::vector<u64> handles;
+  handles.reserve(shows.size());
+  for (const auto& each : shows) handles.push_back(each.first);
+  const std::vector<u64> slots = t().slots_showing_batch(handles);
+  t().mips_remade(slots.size());
+  for (const u64 slot : slots) t().remake(slot);
 }
 
 void object_send(Host& host, u64 number) {

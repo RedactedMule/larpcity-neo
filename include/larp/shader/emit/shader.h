@@ -245,6 +245,15 @@ inline constexpr u64 kRaytracingTier11 = u64{1} << 25;
 inline constexpr u64 kRovs = u64{1} << 18;
 inline constexpr u64 kResourceHeap = u64{1} << 30;
 inline constexpr u64 kSamplerHeap = u64{1} << 31;
+
+// DXIL validator analysis counts statically bound raw and structured
+// buffers. Heap handles and ray acceleration structures do not qualify.
+[[nodiscard]] constexpr u64 sdk_resource_flags(u64 value, std::span<const container::Binding> bindings) {
+  if (!(value & kRawBuffers)) return value;
+  for (const auto& b : bindings)
+    if (b.dxil_kind == 11 || b.dxil_kind == 12) return value;
+  return value & ~kRawBuffers;
+}
 }  // namespace flags
 
 // The types every shader uses. `void_` is the Rust's `void`.
@@ -312,6 +321,8 @@ class Shader {
   u64 flags = 0;
   // Every UAV heap handle is rasterizer ordered (`by_hash` ordered views).
   bool ordered_views = false;
+  bool heap_first_lane = false;
+  bool divergent_heap_indices = false;
   // A compute shader with this thread-group size.
   std::optional<std::array<u32, 3>> threads;
   // The wave size a compute shader requires (`WaveSize`).

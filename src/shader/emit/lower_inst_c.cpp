@@ -1,5 +1,6 @@
 // `impl Lower` of emit/lower.rs, lines 9063 to 10071: descriptor handles, what a descriptor
 // names of the tables and the view heap, and heap indices.
+#include "larp/shader/emit/dense.h"
 #include <algorithm>
 
 #include "larp/shader/spill.h"
@@ -823,8 +824,14 @@ std::optional<V> Lower::view_shift(const resource::Source& src) {
       if (const auto v = shifts_.find(key); v != shifts_.end()) {
         return v->second;
       }
-      const V at = heap_index(src.load, src.first, false);
-      const V v = listed_shift(src, at);
+      std::optional<V> packed;
+      const V at = heap_index(src.load, src.first, false, &packed);
+      const V v = [&] {
+        if (!packed) return listed_shift(src, at);
+        const auto [heap, slot, offset] = in_heap(*packed);
+        const V shift = s_.m.bin(cur_, Bin::LShr, *packed, s_.m.i32_const(resource::kBiasBit));
+        return s_.m.select(cur_, heap, offset, shift);
+      }();
       shifts_[key] = v;
       return v;
     }
@@ -887,8 +894,11 @@ V Lower::shifted(V off, V shift) {
   // For unsigned addition without carry the sum is >= both operands.
   // With carry it is < both operands. Keep the original offset in that
   // case, including for offsets that name a word before the view.
-  if (emit::shader_opt() & kOptAddress)
-    return s_.op(c, "binary.i32", Attr::ReadNone, s_.t.i32, 39, {off, biased});
+  if (emit::shader_opt() & kOptAddress) {
+    const V address = s_.op(c, "binary.i32", Attr::ReadNone, s_.t.i32, 39, {off, biased});
+    if (emit::shader_opt() & kOptReadSpans) s_.m.note_view_address(address, off, shift);
+    return address;
+  }
   const V wrapped = s_.m.cmp(c, pred::kIult, biased, shift);
   return s_.m.select(c, wrapped, off, biased);
 }
@@ -994,9 +1004,29 @@ V Lower::fetched_index(resource::Site load, u8 first, bool sampler) {
   return heap_slot(root, at, sampler);
 }
 
+// Index fixed raw buffer uses once per lowering attempt. All references to
+// a given descriptor must agree on the root word layout, including reads
+// encountered before the instruction that needs its shift.
+void Lower::index_packed_words() {
+  std::set<std::pair<u8, u32>> raw;
+  for (const auto& d : x_.res.descriptors) {
+    if (d.role != resource::Role::Resource || d.site.first >= x_.p.blocks.size()) continue;
+    const auto& block = x_.p.blocks[d.site.first];
+    if (d.site.second >= block.insts.size()) continue;
+    const auto name = block.insts[d.site.second].name();
+    if (name.starts_with("image_") || name.find("_format_") != std::string_view::npos) continue;
+    if (const auto place = table_place(d.source)) raw.insert(*place);
+  }
+  for (const auto& u : x_.native.used) {
+    if (u.root == RootType::Table && u.dwords == 4 &&
+        (u.kind == ResourceType::Srv || u.kind == ResourceType::Uav) && raw.contains({u.slot, u.table_offset_dwords}))
+      packed_words_.emplace(u.slot, u.user_data, u.table_offset_dwords);
+  }
+}
+
 // The heap index of the descriptor at dword `first` of what the scalar
 // load at `load` reads, computed in the current block.
-V Lower::heap_index(resource::Site load, u8 first, bool sampler) {
+V Lower::heap_index(resource::Site load, u8 first, bool sampler, std::optional<V>* packed) {
   const auto found = scalar_.find(load);
   if (found == scalar_.end()) fail("an untracked descriptor load");
   const resource::Address a = found->second;
@@ -1017,16 +1047,34 @@ V Lower::heap_index(resource::Site load, u8 first, bool sampler) {
           return u.root == RootType::Table && u.slot == rp.slot && u.user_data == rp.user_data &&
                  u.table_offset_dwords == word;
         })) {
+      const auto options = emit::shader_opt();
+      const bool pack = (options & kOptPackedBias) != 0 ||
+                        ((options & kOptSelectiveBias) && packed_words_.contains({rp.slot, rp.user_data, word}));
+      const u32 request = pack ? word | resource::kRequestBias : word;
+      const auto decode = [&](V v) {
+        if (!pack) return v;
+        if (packed) *packed = v;
+        // Heap offsets must retain the entire original word. Only strip
+        // the extra bits from ordinary slots, before any other consumer.
+        const V slot = s_.m.bin(cur_, Bin::And, v, s_.m.i32_const(resource::kIndexMask));
+        return s_.m.select(cur_, std::get<0>(in_heap(v)), v, slot);
+      };
       u32 count = 0;
       for (const auto& [pos, u] : user_reads_) {
         if (u.root != direct) continue;
-        if (u.slot == rp.slot && u.dword == word) return user_at(pos);
+        if (u.slot == rp.slot && u.dword == request) return decode(user_at(pos));
         ++count;
       }
       // Graphics stages share a 64-word root signature. Mesh stages
       // often carry more root views, so reserve an extra row for them.
       const u32 limit = x_.native.stage == HwStage::Cs ? 12u : x_.native.stage == HwStage::Ms ? 4u : 8u;
-      if (count < limit) return host_word(direct, rp.slot, word);
+      // Count the live input words, not the highest declared register.
+      // Leave room for later guest constants, helper bindings and the
+      // other graphics stage. The pipeline still checks the final total.
+      const bool dense = (emit::shader_opt() & kOptDense) != 0;
+      const usize ceiling = x_.native.stage == HwStage::Cs ? 48u : 28u;
+      if (dense ? user_reads_.size() < ceiling : count < limit)
+        return decode(host_word(direct, rp.slot, request));
     }
   }
   const ir::Inst& li = x_.p.blocks[load.first].insts[load.second];

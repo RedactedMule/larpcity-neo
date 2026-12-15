@@ -7,11 +7,13 @@
 #include <chrono>
 
 #include "larp/core/log.h"
+#include "larp/core/pipeline_note.h"
 #include "larp/core/prof.h"
 #include "larp/gpu/pipeline_parts.h"
 #include "larp/gpu/shader_cache.h"
 #include "larp/shader/dxbc.h"
 #include "larp/shader/emit/emit.h"
+#include "larp/shader/emit/mesh_link.h"
 #include "larp/shader/gfx10.h"
 
 namespace larp::gpu::pipeline {
@@ -50,9 +52,10 @@ bool own_stage(const shader::NativeProgram& p) {
 Translated native_half(HostShader host, std::vector<shader::NativeProgram> programs) {
   Translated t;
   t.host = std::move(host);
-  t.stores = programs.empty() || std::ranges::any_of(programs, detail::stores);
-  t.stores_by_address = programs.empty() || std::ranges::any_of(programs, detail::stores_by_address);
-  t.stores_images = programs.empty() || std::ranges::any_of(programs, detail::stores_images);
+  const auto access = detail::store_access(programs);
+  t.stores = access.buffer;
+  t.stores_by_address = access.address;
+  t.stores_images = access.image;
   for (const auto& p : programs)
     if (const auto* cs = std::get_if<shader::ComputeIo>(&p.io)) {
       t.threads = cs->threads;
@@ -157,6 +160,7 @@ const Translated* Shader::translated() const {
     const PipelineHooks& hooks = pipeline_hooks();
     std::expected<Translated, std::string> done = [&] {
       LARP_ZONE("shader translation");
+      const crash::PipelineScope translating("translate", hash);
       return translate(container_, false);
     }();
     // A program that does not translate, with a replacement whose interface
@@ -203,6 +207,10 @@ const Translated* Shader::translated() const {
       hooks.replace_untranslated(hash, stage);
     }
     if (done) {
+      if (stage == "mesh" && !done->replaced && shader::emit::translation_options().sdk_layout) {
+        const auto bytes = shader::emit::declared_mesh_bytes(done->host.dxil);
+        done->oversized_mesh = bytes && *bytes > shader::emit::container::kMeshOutputLimit;
+      }
       if (hooks.halves_translated != nullptr) hooks.halves_translated(hash, stage, done->host);
       g_kept_translations.fetch_add(1, std::memory_order_relaxed);
       g_kept_translation_bytes.fetch_add(done->host.dxil.size(), std::memory_order_relaxed);
@@ -238,6 +246,7 @@ const Translated* Shader::quad_translated() const {
     }
     auto done = [&] {
       LARP_ZONE("shader translation (quad mask variant)");
+      const crash::PipelineScope translating("translate quad", hash);
       return translate(container_, true);
     }();
     if (!done) {
@@ -284,59 +293,41 @@ std::shared_ptr<Shader> quad_mask_stage(const Shader& first) {
 
 namespace detail {
 
-// Whether a console program can store to buffer memory: it has a buffer,
-// typed-buffer, scalar-memory, flat or global store or atomic, or code that
-// is not all known (an instruction of those kinds outside our table, an
-// indirect jump, code that does not decode). Stores to textures (image
-// instructions) and to the program's own scratch memory do not count: neither
-// reaches a buffer's host copy.
-bool stores(const shader::NativeProgram& program) {
+// Cache hits also need the write flags. Decode each program once and
+// accumulate writes across all its instructions, ignoring private scratch.
+StoreAccess store_access(std::span<const shader::NativeProgram> programs) {
   using shader::gfx10::Encoding;
-  const auto code = shader::gfx10::decode(program.code);
-  if (!code) return true;
-  return std::ranges::any_of(*code, [](const shader::gfx10::Instruction& i) {
-    switch (i.encoding) {
-      case Encoding::Mubuf:
-      case Encoding::Mtbuf:
-      case Encoding::Smem:
-      case Encoding::Flat:
-      case Encoding::Global: return memory_store(i.name());
-      case Encoding::Sop1: return indirect_jump(i.name());
-      default: return false;
+  constexpr StoreAccess all{true, true, true};
+  if (programs.empty()) return all;
+  StoreAccess writes;
+  for (const auto& program : programs) {
+    const auto code = shader::gfx10::decode(program.code);
+    if (!code) return all;
+    for (const auto& i : *code) {
+      switch (i.encoding) {
+        case Encoding::Mubuf:
+        case Encoding::Mtbuf:
+          if (!writes.buffer && memory_store(i.name())) writes.buffer = true;
+          break;
+        case Encoding::Smem:
+        case Encoding::Flat:
+        case Encoding::Global:
+          if (!writes.address && memory_store(i.name())) writes.buffer = writes.address = true;
+          break;
+        case Encoding::Sop1:
+          if (indirect_jump(i.name())) writes.buffer = writes.address = true;
+          break;
+        case Encoding::Mimg: {
+          const auto name = i.name();
+          if (!name || has(*name, "store") || has(*name, "atomic")) writes.image = true;
+          break;
+        }
+        default: break;
+      }
+      if (writes.address && writes.image) return all;
     }
-  });
-}
-
-// Whether a console program can store to a texture through unordered access:
-// an image store or atomic, or code that does not decode. With `stores` these
-// are all of a program's unordered-access writes.
-bool stores_images(const shader::NativeProgram& program) {
-  const auto code = shader::gfx10::decode(program.code);
-  if (!code) return true;
-  return std::ranges::any_of(*code, [](const shader::gfx10::Instruction& i) {
-    if (i.encoding != shader::gfx10::Encoding::Mimg) return false;
-    const auto name = i.name();
-    return !name || has(*name, "store") || has(*name, "atomic");
-  });
-}
-
-// Whether a console program can store through a raw address (title memory by
-// address): a flat, global or scalar-memory store or atomic, or code that is
-// not all known. A program that reads by address and stores only through its
-// views writes no copy of title memory by address.
-bool stores_by_address(const shader::NativeProgram& program) {
-  using shader::gfx10::Encoding;
-  const auto code = shader::gfx10::decode(program.code);
-  if (!code) return true;
-  return std::ranges::any_of(*code, [](const shader::gfx10::Instruction& i) {
-    switch (i.encoding) {
-      case Encoding::Smem:
-      case Encoding::Flat:
-      case Encoding::Global: return memory_store(i.name());
-      case Encoding::Sop1: return indirect_jump(i.name());
-      default: return false;
-    }
-  });
+  }
+  return writes;
 }
 
 }  // namespace detail

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <format>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <utility>
@@ -141,7 +142,12 @@ void NgxFeature::let_go() noexcept {
   const std::unique_lock<std::mutex> held = dlss::lock();
   const u32 result = n->release(reinterpret_cast<void*>(handle));
   if (!dlss::succeeded(result)) {
-    say(2, std::format("DLSS frame generation: the feature could not be released result={}", dlss::result_text(result)));
+    try {
+      say(2, std::format("DLSS frame generation: the feature could not be released result={}",
+                         dlss::result_text(result)));
+    } catch (const std::bad_alloc&) {
+      // The parameter map still needs destruction when the warning cannot be allocated.
+    }
   }
   (void)n->destroy(reinterpret_cast<dlss::Params*>(params));
 }
@@ -216,7 +222,7 @@ std::optional<Feature> make_feature(ID3D12GraphicsCommandList* list, const Made&
 std::optional<NgxFeature> make_ngx(ID3D12GraphicsCommandList* list, PictureKey picture, std::array<u32, 2> render) {
   const dlss::Ngx* n = ngx();
   if (n == nullptr) return std::nullopt;
-  const std::unique_lock<std::mutex> held = dlss::lock();
+  std::unique_lock<std::mutex> held = dlss::lock();
   dlss::Params* params = nullptr;
   u32 result = n->allocate(&params);
   if (!dlss::succeeded(result) || params == nullptr) {
@@ -234,13 +240,23 @@ std::optional<NgxFeature> make_ngx(ID3D12GraphicsCommandList* list, PictureKey p
   map.set_u32("DLSSG.DynamicResolution", 0);
   unlock_providers();
   void* handle = nullptr;
-  result = n->create(list, kNgxFeatureFrameGeneration, params, &handle);
+  const auto attempt = dlss::detail::create_feature(n->create, list, kNgxFeatureFrameGeneration, params, &handle);
   unlock_providers();
+  attempt.report("frame_generation", say);
+  result = attempt.result;
   if (!dlss::succeeded(result) || handle == nullptr) {
     (void)n->destroy(params);
+    // The model/version diagnostics can call out to the host.
+    held.unlock();
     say(3, std::format("DLSS frame generation: the feature could not be made; the title's frames are presented as they "
                        "are result={} picture={} render={}",
                        dlss::result_text(result), picture_text(picture), render_text(render)));
+    if (unsupported_creation(result)) {
+      give_up(Generator::Dlss, std::format("NGX would not make the feature ({})", dlss::result_text(result)), [] {
+        const bool named = calls().model_folder_named && calls().model_folder_named();
+        return to_try(Generator::Dlss, named, [] { return dlssg_version(); });
+      });
+    }
     return std::nullopt;
   }
   return NgxFeature(reinterpret_cast<usize>(handle), reinterpret_cast<usize>(params));

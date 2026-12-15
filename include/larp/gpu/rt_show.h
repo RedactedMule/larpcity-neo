@@ -93,6 +93,7 @@ void walks_unbuilt(std::string_view hash);
 struct ShowCalls {
   // larp_shader::emit::sites::program(hash) (null: none).
   std::optional<usize> (*program)(u64 hash) = nullptr;
+  void (*note_rt_read)(const list::HostList* list) = nullptr;
   // HostList::keep(resource), defer_host(work).
   void (*keep)(const list::HostList* list, const HostRef& resource) = nullptr;
   void (*defer_host)(const list::HostList* list, std::move_only_function<void()> work) = nullptr;

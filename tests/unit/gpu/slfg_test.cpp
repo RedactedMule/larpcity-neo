@@ -360,6 +360,55 @@ TEST(slfg_a_present_tags_the_inputs_and_switches_frame_generation) {
   sl::set_slfg_calls(before);
 }
 
+// Generation is switched on again only after a steady run of tagged presents: a tagged present or two between
+// untagged ones (a menu or a fade over the world) no longer switches it on and off again.
+TEST(slfg_generation_comes_back_on_only_after_a_run_of_tagged_presents) {
+  using sl::detail::OnSettle;
+  using sl::detail::settled_on;
+  OnSettle s;
+  // Never on without tagged inputs; the first switch of a run is at once.
+  CK(!settled_on(s, false, false));
+  CK(settled_on(s, true, false));
+  // On: it stays on while tagged, and goes off with the first untagged present.
+  CK(settled_on(s, true, true));
+  CK(!settled_on(s, false, true));
+  // The pair seen in play: 8 tagged presents, then untagged. It stays off throughout.
+  for (int i = 0; i < 8; ++i) CK(!settled_on(s, true, false));
+  CK(!settled_on(s, false, false));
+  // A steady run: off for 11, on at the 12th and after.
+  for (int i = 0; i < 11; ++i) CK(!settled_on(s, true, false));
+  CK(settled_on(s, true, false));
+  CK(settled_on(s, true, true));
+  // A run far longer than the count does not wrap.
+  OnSettle held;
+  held.been_on = true;
+  held.tagged_run = 0xFFFFFFFFu;
+  CK(settled_on(held, true, false));
+}
+
+// Through the present: off at an untagged present, and held off for the tagged ones that follow it.
+TEST(slfg_a_present_after_a_menu_does_not_switch_generation_straight_back_on) {
+  const sl::SlfgCalls before = sl::slfg_calls();
+  sl::detail::reset_for_tests();
+  sl::set_slfg_calls(present_stand_ins());
+  live_streamline();
+  g_asked = 1;
+  g_most = 1;
+  g_refuse_above = 99;
+  sl::before_present(1, {1920, 1080});
+  CK(contains("switched on=true"));
+  g_seen.clear();
+  sl::before_present(0, {1920, 1080});
+  CK(contains("switched on=false"));
+  g_seen.clear();
+  for (u64 f = 2; f < 13; ++f) sl::before_present(f, {1920, 1080});
+  CK(!contains("switched on=true"));
+  sl::before_present(13, {1920, 1080});
+  CK(contains("switched on=true"));
+  sl::detail::reset_for_tests();
+  sl::set_slfg_calls(before);
+}
+
 // upstream/0110: the first tagged frame's line says whether the constants are of the title's camera.
 TEST(slfg_the_first_tagged_frame_says_whether_the_camera_is_the_titles) {
   const sl::SlfgCalls before = sl::slfg_calls();
@@ -394,6 +443,45 @@ TEST(slfg_f32_debug_as_rust) {
 }
 
 #ifdef _WIN32
+// The mods loader asks before the render layer has installed its global calls (#304).
+TEST(slfg_mods_look_for_streamline_without_starting_the_renderer) {
+  const auto before = sl::slfg_calls();
+  auto lookup = sl::runtime_lookup();
+  CK(lookup.env && lookup.exe_dir && lookup.is_file);
+  CK(!lookup.load_library && !lookup.model_folder && !lookup.create_queue);
+  CK(sl::slfg_calls().env == before.env && sl::slfg_calls().is_file == before.is_file);
+  CK(sl::slfg_calls().load_library == before.load_library);
+
+  // A named directory takes priority even if the default folder is complete.
+  lookup.exe_dir = []() -> std::optional<std::string> { return R"(C:\bin)"; };
+  lookup.env = [](std::string_view key) -> std::optional<std::string> {
+    if (key == "LARP_STREAMLINE_DIR") return R"(D:\custom folder)";
+    return std::nullopt;
+  };
+  lookup.is_file = [](const std::string& file) { return file.starts_with(R"(C:\bin\streamline\)"); };
+  const auto missing = sl::find_runtime(lookup);
+  CK(!missing && missing.error() == sl::MissingFile{sl::kInterposer, {R"(D:\custom folder)"}});
+  lookup.is_file = [](const std::string& file) { return file != R"(D:\custom folder\sl.reflex.dll)"; };
+  const auto partial = sl::find_runtime(lookup);
+  CK(!partial && partial.error() == sl::MissingFile{"sl.reflex.dll", {R"(D:\custom folder)"}});
+  lookup.is_file = [](const std::string&) { return true; };
+  CK(sl::find_runtime(lookup) == R"(D:\custom folder)");
+
+  lookup.env = [](std::string_view) -> std::optional<std::string> { return std::nullopt; };
+  CK(sl::find_runtime(lookup) == R"(C:\bin\streamline)");
+  lookup.is_file = [](const std::string& file) { return file.starts_with(R"(C:\bin\dlss\)"); };
+  CK(sl::find_runtime(lookup) == R"(C:\bin\dlss)");
+  lookup.is_file = [](const std::string&) { return false; };
+  const auto absent = sl::find_runtime(lookup);
+  CK(!absent && absent.error() == sl::MissingFile{sl::kInterposer, {R"(C:\bin\streamline)", R"(C:\bin\dlss)"}});
+  lookup.env = [](std::string_view key) -> std::optional<std::string> {
+    if (key == "LARP_DLSS_PATH") return R"(D:\models)";
+    return std::nullopt;
+  };
+  lookup.is_file = [](const std::string& file) { return file.starts_with(R"(D:\models\)"); };
+  CK(sl::find_runtime(lookup) == R"(D:\models)");
+}
+
 TEST(slfg_install_sets_only_its_entries_of_the_host_tables) {
   const sl::SlfgCalls calls = sl::slfg_calls();
   const larp::gpu::present::PresentHooks hooks = larp::gpu::present::present_hooks();

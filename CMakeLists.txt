@@ -13,6 +13,8 @@ option(LARP_TESTS "Build unit tests" ON)
 # vector's size) stay calls on the per-draw paths. /Ob2 lets it inline any function it judges worth it, as
 # Release builds do. LARP_INLINE_ANY=OFF keeps the flags as given.
 option(LARP_INLINE_ANY "Inline any suitable function in RelWithDebInfo (/Ob2 in place of /Ob1)" ON)
+option(LARP_GPU_LTCG "Optimize larp_gpu at link time with x64 MSVC in Release and RelWithDebInfo" OFF)
+option(LARP_AVX2 "Require an AVX2-capable CPU for x64 MSVC Release and RelWithDebInfo binaries" OFF)
 # (applied below, once C is enabled: before enable_language(C) the C flags are still empty, and the REPLACE
 # would leave C files with no optimization at all when the flags are not given on the command line)
 
@@ -146,17 +148,23 @@ larp_library(larp_loader
   src/loader/console_insn.cpp
   src/loader/relocate.cpp
   $<$<PLATFORM_ID:Windows>:src/loader/relocate_win.cpp>
+  src/loader/tls.cpp
   $<$<PLATFORM_ID:Windows>:src/loader/tls_win.cpp>
-  $<$<PLATFORM_ID:Windows>:src/loader/detour_win.cpp>
+  src/loader/detour.cpp
   src/loader/hooks.cpp
+  src/loader/thunks.cpp
   $<$<PLATFORM_ID:Windows>:src/loader/thunks_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/loader/crash_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/loader/crash_report_win.cpp>
+  src/loader/stacks.cpp
   $<$<PLATFORM_ID:Windows>:src/loader/stacks_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/loader/image_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/loader/threads_win.cpp>
+  src/loader/after.cpp
   $<$<PLATFORM_ID:Windows>:src/loader/after_win.cpp>
+  src/loader/callhook.cpp
   $<$<PLATFORM_ID:Windows>:src/loader/callhook_win.cpp>
+  src/loader/replay.cpp
   $<$<PLATFORM_ID:Windows>:src/loader/replay_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/loader/replay_thunk.asm>
   $<$<PLATFORM_ID:Windows>:src/loader/tls_watch_win.cpp>
@@ -178,6 +186,8 @@ larp_library(larp_gpu
   $<$<PLATFORM_ID:Windows>:src/gpu/heaps_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/residency_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/perf_flags_win.cpp>
+  # skinstat.rs: the peds' sun-tan textures.
+  $<$<PLATFORM_ID:Windows>:src/gpu/skinstat_win.cpp>
   src/gpu/pix.cpp
   $<$<PLATFORM_ID:Windows>:src/gpu/queue_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/list_win.cpp>
@@ -193,6 +203,7 @@ target_sources(larp_gpu PRIVATE src/gpu/shader_cache.cpp
   $<$<PLATFORM_ID:Windows>:src/gpu/pipeline_state_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/pipeline_created_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/pipeline_blobs_win.cpp>
+  $<$<PLATFORM_ID:Windows>:src/gpu/pso_pack_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/pipeline_translate_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/pipeline_host_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/pipeline_make_win.cpp>
@@ -518,56 +529,100 @@ larp_library(larp_hle
   src/hle/resolver.cpp
   src/hle/pending.cpp
   src/hle/modules/all.cpp
+  src/hle/modules/kernel.cpp
   $<$<PLATFORM_ID:Windows>:src/hle/modules/kernel_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/hle/modules/files_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/hle/modules/placement_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/hle/modules/waits_win.cpp>
+  src/hle/modules/gameinput.cpp
   $<$<PLATFORM_ID:Windows>:src/hle/modules/gameinput_win.cpp>
+  src/hle/modules/gameinput/sdl.cpp
   $<$<PLATFORM_ID:Windows>:src/hle/modules/gameinput/sdl_win.cpp>
   src/hle/modules/gameinput/script.cpp
+  src/hle/modules/dstorage.cpp
   $<$<PLATFORM_ID:Windows>:src/hle/modules/dstorage_win.cpp>
+  src/hle/modules/dstorage/store.cpp
   $<$<PLATFORM_ID:Windows>:src/hle/modules/dstorage/store_win.cpp>
   src/hle/modules/gameinput/stats.cpp
+  src/hle/modules/gameinput/mouse.cpp
   $<$<PLATFORM_ID:Windows>:src/hle/modules/gameinput/mouse_win.cpp>
   src/hle/modules/gameinput/controls.cpp
+  src/hle/modules/gameinput/actions.cpp
   src/hle/modules/gameinput/bound_keys.cpp
+  src/hle/mapmouse.cpp
   $<$<PLATFORM_ID:Windows>:src/hle/mapmouse_win.cpp>
+  src/hle/mousehook.cpp
   $<$<PLATFORM_ID:Windows>:src/hle/mousehook_win.cpp>
+  $<$<PLATFORM_ID:Windows>:src/hle/vehicle_win.cpp>
   src/hle/inputnames.cpp
   $<$<PLATFORM_ID:Windows>:src/hle/modules/media_win.cpp>
   src/hle/rainrange.cpp
   src/hle/settings_file.cpp
   src/hle/settings_menu.cpp
+  src/hle/modules/net.cpp
   $<$<PLATFORM_ID:Windows>:src/hle/modules/net_win.cpp>
+  src/hle/modules/dsp.cpp
   $<$<PLATFORM_ID:Windows>:src/hle/modules/dsp_win.cpp>
+  src/hle/modules/audio.cpp
   $<$<PLATFORM_ID:Windows>:src/hle/modules/audio_win.cpp>
-  $<$<PLATFORM_ID:Windows>:src/hle/modules/xsystem_win.cpp>
+  src/hle/modules/xsystem.cpp
   $<$<PLATFORM_ID:Windows>:src/hle/modules/xgame_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/hle/modules/lifecycle_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/hle/modules/storage_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/hle/modules/display_win.cpp>
+  src/hle/modules/xgamesave.cpp
   $<$<PLATFORM_ID:Windows>:src/hle/modules/xgamesave_win.cpp>
-  $<$<PLATFORM_ID:Windows>:src/hle/modules/xstore_win.cpp>
-  $<$<PLATFORM_ID:Windows>:src/hle/modules/xgameruntime_win.cpp>
-  $<$<PLATFORM_ID:Windows>:src/hle/modules/xasync_win.cpp>
-  $<$<PLATFORM_ID:Windows>:src/hle/modules/xuser_win.cpp>
+  src/hle/modules/xstore.cpp
+  src/hle/modules/xgameruntime.cpp
+  src/hle/modules/xasync.cpp
+  src/hle/modules/xuser.cpp
+  src/hle/modules/xgameui.cpp
   $<$<PLATFORM_ID:Windows>:src/hle/modules/xgameui_win.cpp>
-  $<$<PLATFORM_ID:Windows>:src/hle/modules/xpackage_win.cpp>
-  $<$<PLATFORM_ID:Windows>:src/hle/modules/xnetworking_win.cpp>
-  $<$<PLATFORM_ID:Windows>:src/hle/modules/speech_win.cpp>
+  src/hle/modules/xpackage.cpp
+  src/hle/modules/xnetworking.cpp
+  src/hle/modules/speech.cpp
   $<$<PLATFORM_ID:Windows>:src/hle/modules/xmem_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/hle/modules/d3d12x_win.cpp>
-  $<$<PLATFORM_ID:Windows>:src/hle/modules/xg_win.cpp>
+  src/hle/modules/xg.cpp
+  src/hle/modules/apu.cpp
   $<$<PLATFORM_ID:Windows>:src/hle/modules/apu_win.cpp>
+  src/hle/settings.cpp
   $<$<PLATFORM_ID:Windows>:src/hle/settings_win.cpp>
 )
 target_link_libraries(larp_hle PUBLIC larp_loader larp_pe larp_core larp_game larp_formats)
+
+# Keep the editable profile and the fallback embedded in the binary identical.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/config/controls.ini")
+file(READ "${PROJECT_SOURCE_DIR}/config/controls.ini" LARP_NEO_CONTROLS)
+file(CONFIGURE OUTPUT "${PROJECT_BINARY_DIR}/generated/neo_controls.inc"
+     CONTENT [=[R"NEO_INI(@LARP_NEO_CONTROLS@)NEO_INI"]=] @ONLY)
+target_include_directories(larp_hle PRIVATE "${PROJECT_BINARY_DIR}/generated")
 
 # larp: the command-line front end (`run`, `config`). apps/larp/gpu.cpp is the
 # one place the GPU layer behind the runtime is chosen.
 if(WIN32)
   add_executable(larp apps/larp/main.cpp apps/larp/cli.cpp apps/larp/run.cpp apps/larp/gpu.cpp)
   target_link_libraries(larp PRIVATE larp_hle larp_gpu larp_loader larp_game larp_core)
+  # Use the compiler target even with Ninja, where the generator platform can be empty.
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND MSVC_CXX_ARCHITECTURE_ID STREQUAL "x64")
+    set(_larp_optimized "$<CONFIG:Release,RelWithDebInfo>")
+    if(LARP_GPU_LTCG)
+      target_compile_options(larp_gpu PRIVATE "$<$<AND:$<COMPILE_LANGUAGE:CXX>,${_larp_optimized}>:/GL>")
+      set_property(TARGET larp_gpu APPEND PROPERTY STATIC_LIBRARY_OPTIONS "$<${_larp_optimized}:/LTCG>")
+      # Every consumer of the /GL objects needs the matching link mode, including test executables.
+      target_link_options(larp_gpu INTERFACE "$<${_larp_optimized}:/LTCG;/INCREMENTAL:NO>")
+      target_link_options(larp PRIVATE "$<${_larp_optimized}:/OPT:REF;/OPT:ICF>")
+    endif()
+    if(LARP_AVX2)
+      # Compiler-generated instructions can run before runtime CPU feature selection.
+      foreach(t larp_gpu larp_shader larp_formats larp_core larp)
+        target_compile_options(${t} PRIVATE "$<$<AND:$<COMPILE_LANGUAGE:CXX>,${_larp_optimized}>:/arch:AVX2>")
+      endforeach()
+    endif()
+    unset(_larp_optimized)
+  elseif(LARP_GPU_LTCG OR LARP_AVX2)
+    message(STATUS "LARP_GPU_LTCG and LARP_AVX2 apply only to x64 MSVC builds")
+  endif()
   # The title hooks of hooks.rs, pieces.rs and copyback.rs (apps/larp/hooks.h).
   target_sources(larp PRIVATE apps/larp/hooks.cpp apps/larp/pieces.cpp apps/larp/copyback.cpp)
   # The Opus decoder, the layer's options, the upscaler's and the ray-tracing builder's import hooks.
@@ -645,6 +700,8 @@ if(LARP_TESTS)
     target_link_libraries(shader_index PRIVATE larp_shader)
     add_executable(pipeline_index EXCLUDE_FROM_ALL tools/pipeline_index.cpp)
     target_link_libraries(pipeline_index PRIVATE larp_gpu larp_shader larp_hle larp_game larp_loader larp_pe larp_pipeline larp_formats larp_core Zydis)
+    add_executable(mesh_pack EXCLUDE_FROM_ALL tools/mesh_pack.cpp)
+    target_link_libraries(mesh_pack PRIVATE larp_gpu larp_shader larp_hle larp_game larp_loader larp_pe larp_pipeline larp_formats larp_core Zydis)
     find_program(LARP_DXC dxc)
     if(LARP_DXC)
       add_custom_command(OUTPUT minmax.dxil minmax.asm
@@ -697,6 +754,7 @@ if(LARP_TESTS)
     tests/unit/hle/hle6a_test.cpp
     tests/unit/hle/hle6b_test.cpp
     tests/unit/hle/input_release_test.cpp
+    tests/unit/hle/vehicle_test.cpp
     tests/unit/hle/hle7_test.cpp
     tests/unit/hle/hle8_test.cpp
     tests/unit/hle/xmem_release_test.cpp
@@ -706,6 +764,7 @@ if(LARP_TESTS)
     tests/unit/hle/settings_menu_test.cpp
     apps/larp/cli.cpp
     tests/unit/gpu/leaf_test.cpp
+    tests/unit/gpu/sampler_test.cpp
     tests/unit/gpu/frame_test.cpp
     tests/unit/gpu/object_test.cpp
     tests/unit/gpu/dxgi_test.cpp
@@ -713,9 +772,13 @@ if(LARP_TESTS)
     tests/unit/gpu/device_test.cpp
     tests/unit/gpu/fence_test.cpp
     tests/unit/gpu/heaps_test.cpp
+    tests/unit/gpu/skinstat_test.cpp
     tests/unit/gpu/residency_test.cpp
+    tests/unit/gpu/record_priority_test.cpp
     tests/unit/gpu/queue_test.cpp
+    $<$<PLATFORM_ID:Windows>:tests/unit/gpu/async_lane_test.cpp>
     tests/unit/gpu/list_test.cpp
+    tests/unit/gpu/list_guards_test.cpp
     tests/unit/gpu/pipeline_test.cpp
     tests/unit/gpu/query_test.cpp
     tests/unit/gpu/resource_test.cpp
@@ -731,6 +794,7 @@ if(LARP_TESTS)
     tests/unit/shader/structure_test.cpp
     tests/unit/shader/resource_test.cpp
     tests/unit/shader/emit_test.cpp
+    tests/unit/shader/opt_soundness_test.cpp
     tests/unit/shader/translation_options_test.cpp
     tests/unit/pe/image_test.cpp
     tests/unit/formats/bcpack_test.cpp
@@ -821,6 +885,7 @@ if(LARP_TESTS)
   target_sources(larp_unit PRIVATE tests/unit/gpu/rt_test.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/rt_memory_test.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/rt_ready_test.cpp)
+  target_sources(larp_unit PRIVATE tests/unit/gpu/rt_decode_test.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/rt_map_test.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/rt_show_test.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/rt_jobs_test.cpp)
@@ -830,6 +895,7 @@ if(LARP_TESTS)
   target_sources(larp_unit PRIVATE $<$<PLATFORM_ID:Windows>:tests/unit/gpu/pipeline_ahead_test.cpp>)
   target_sources(larp_unit PRIVATE $<$<PLATFORM_ID:Windows>:tests/unit/gpu/pipeline_async_test.cpp>)
   target_sources(larp_unit PRIVATE tests/unit/gpu/neo_blobs_test.cpp)
+  target_sources(larp_unit PRIVATE $<$<PLATFORM_ID:Windows>:tests/unit/gpu/pso_pack_test.cpp>)
   target_sources(larp_unit PRIVATE $<$<PLATFORM_ID:Windows>:tests/unit/gpu/samplers_places_test.cpp>)
   target_sources(larp_unit PRIVATE $<$<PLATFORM_ID:Windows>:tests/unit/gpu/manifest_neo_test.cpp>)
   target_sources(larp_unit PRIVATE tests/unit/gpu/neo_card_test.cpp)
@@ -858,6 +924,7 @@ if(LARP_TESTS)
     tests/unit/gpu/ffx_test.cpp
     )  # larp_unit: presentation
   target_sources(larp_unit PRIVATE tests/unit/gpu/finals_test.cpp)
+  target_sources(larp_unit PRIVATE tests/unit/gpu/streamed_test.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/pager_test.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/poolheap_test.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/heapfeed_test.cpp)
@@ -881,6 +948,8 @@ if(LARP_TESTS)
   target_sources(larp_unit PRIVATE tests/unit/hle/settings_exposure_test.cpp)
   # `larp zip-logs` on made folders.
   target_sources(larp_unit PRIVATE tests/unit/apps/ziplogs_test.cpp apps/larp/ziplogs.cpp)
+  # What agility.cpp reads from a D3D12Core.dll (not agility.cpp itself: it exports D3D12SDKVersion).
+  target_sources(larp_unit PRIVATE tests/unit/apps/agility_test.cpp apps/larp/agility_pe.cpp)
   # `larp nv-profile` on a driver of the test's own: none reaches nvapi64.dll.
   target_sources(larp_unit PRIVATE tests/unit/apps/nvprofile_test.cpp apps/larp/nvprofile.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/slotfree_test.cpp)
@@ -934,10 +1003,16 @@ if(LARP_TESTS)
     -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
   # The same 500 cases lowered as on an NVIDIA host (Neo patch upstream/0105: graphics stages add the host's zero
   # dword to their user-data rows), against the patched Rust.
-  add_test(NAME refdiff_translate_nvidia COMMAND ${CMAKE_COMMAND} -E env LARP_REFDIFF_HOST_NVIDIA=1 ${CMAKE_COMMAND}
+  # Preserve the original container layout for the Rust comparison.
+  add_test(NAME refdiff_translate_nvidia COMMAND ${CMAKE_COMMAND} -E env LARP_REFDIFF_HOST_NVIDIA=1 LARP_DXIL_LAYOUT=original ${CMAKE_COMMAND}
     -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=translate "-DARGS=\"${PROJECT_SOURCE_DIR}/tests/unit/translate_cases_500.txt\""
     -DOUT=${PROJECT_BINARY_DIR}/translate_nvidia_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/translate_nvidia_golden.txt
     -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+  # Run the same cases with the native layout policy, including the mixed 64-lane profile.
+  add_test(NAME refdiff_translate_nvidia_wave64 COMMAND ${CMAKE_COMMAND} -E env LARP_REFDIFF_HOST_NVIDIA=1 --unset=LARP_DXIL_LAYOUT ${CMAKE_COMMAND}
+    -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=translate "-DARGS=\"${PROJECT_SOURCE_DIR}/tests/unit/translate_cases_500.txt\""
+    -DOUT=${PROJECT_BINARY_DIR}/translate_nvidia_wave64_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/translate_nvidia_golden.txt
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffWave64.cmake)
   # Neo patch upstream/0101's shapes (the Rust's `refdiff translate-gen-rcp 400 1`, gpu-switch's harness): a v_rcp_f32
   # with 0-2 float operations, selects, an if or a loop, then a rounding or not, so lower's rcp_quantized and
   # rcp_rounded are reached; translated and lowered against the patched Rust.
@@ -1480,7 +1555,7 @@ if(LARP_TESTS)
   add_test(NAME refdiff_gpu_host_execute COMMAND ${CMAKE_COMMAND}
     -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-host-execute -DARGS=2000
     -DOUT=${PROJECT_BINARY_DIR}/gpu_host_execute_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_host_execute_golden.txt
-    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffPresent.cmake)
   # pix/events.rs and host.rs's PIX events on the host queues on stand-ins (tools/refdiff_gpu_host_pix.cpp), 2,000
   # of 30,000.
   target_sources(refdiff PRIVATE tools/refdiff_gpu_host_pix.cpp)
@@ -1500,7 +1575,7 @@ if(LARP_TESTS)
   add_test(NAME refdiff_gpu_host_submit COMMAND ${CMAKE_COMMAND}
     -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-host-submit -DARGS=2000
     -DOUT=${PROJECT_BINARY_DIR}/gpu_host_submit_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_host_submit_golden.txt
-    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffSubmit.cmake)
   # These four references encode two distinct host queues. Exercise the
   # shared route separately in a fresh process because routing is cached.
   set_tests_properties(refdiff_gpu_queues_slotfree refdiff_gpu_host_order refdiff_gpu_host_pix
@@ -2026,6 +2101,13 @@ if(LARP_TESTS)
   add_test(NAME refdiff_crash_pure COMMAND ${CMAKE_COMMAND}
     -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=crash-pure "-DARGS=\"${PROJECT_SOURCE_DIR}/tests/unit/loader_clwb_corpus.bin\""
     -DOUT=${PROJECT_BINARY_DIR}/clwb_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/loader_clwb_golden.txt
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+  # larp-hle vehicle.rs (the seat, the cinematic camera, the weapon, the auto-centre's hold on built memory) vs
+  # the Rust: 2,000 of 40,000 cases (tools/refdiff_input.cpp, refdiff-rs src/input_vehicle.rs).
+  target_sources(refdiff PRIVATE tools/refdiff_input.cpp)
+  add_test(NAME refdiff_input_vehicle COMMAND ${CMAKE_COMMAND}
+    -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=input-vehicle -DARGS=2000
+    -DOUT=${PROJECT_BINARY_DIR}/input_vehicle_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/input_vehicle_golden.txt
     -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
   # Every larp-game table and lookup, printed as Rust's {:?} (refdiff-rs game-dump).
   add_test(NAME refdiff_game_dump COMMAND ${CMAKE_COMMAND}

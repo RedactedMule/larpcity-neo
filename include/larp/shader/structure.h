@@ -29,6 +29,7 @@
 // reproduced here (MaskOrder in structure.cpp), so the choice is the same.
 #pragma once
 
+#include <algorithm>
 #include <compare>
 #include <expected>
 #include <map>
@@ -38,6 +39,7 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -121,6 +123,34 @@ class BoolTable {
   std::vector<Slot> slots_;
   usize used_ = 0;
 };
+// The lossy `ite` cache (the Rust's `Bools::memo`, structure.rs): direct-mapped, a result overwrites whatever its
+// slot held. It starts at kMin slots and grows 4x, keeping its results, while an eighth full, up to kMax (16 MiB).
+// A result it forgot is made again through mk, which finds the same node: only time depends on it, never a result.
+class IteCache {
+ public:
+  IteCache() : slots_(kMin, Slot{kEmpty, kEmpty, kEmpty, kEmpty}) {}
+  [[nodiscard]] std::optional<Bool> find(u32 f, u32 g, u32 h) const noexcept {
+    const Slot& e = slots_[slot(f, g, h, slots_.size())];
+    if (e.f == f && e.g == g && e.h == h) return Bool{e.r};
+    return std::nullopt;
+  }
+  void insert(u32 f, u32 g, u32 h, Bool r);
+
+ private:
+  static constexpr u32 kEmpty = 0xffff'ffffu;
+  static constexpr usize kMin = usize{1} << 8;
+  static constexpr usize kMax = usize{1} << 20;
+  struct Slot {
+    u32 f, g, h, r;
+  };
+  static_assert(sizeof(Slot) == 16);
+  [[nodiscard]] static usize slot(u32 f, u32 g, u32 h, usize len) noexcept {
+    const u64 x = ((u64{f} | u64{g} << 32) * 0x9E37'79B9'7F4A'7C15ull) ^ (u64{h} * 0xC2B2'AE3D'27D4'EB4Full);
+    return static_cast<usize>(x ^ (x >> 29)) & (len - 1);
+  }
+  std::vector<Slot> slots_;
+  usize stored_ = 0;
+};
 struct HashAtom {
   usize operator()(const Atom& a) const noexcept;
 };
@@ -129,8 +159,24 @@ using BoolMap = std::unordered_map<u32, Bool>;
 
 // What Bools::meet found out about one Bools, for its later calls: the
 // conditions no lane satisfies.
+// (a hash set, looked up by a span without making a vector: only ever probed and filled, never iterated)
+struct MeetsHash {
+  using is_transparent = void;
+  usize operator()(std::span<const u32> w) const noexcept {
+    u64 h = 0x9E37'79B9'7F4A'7C15ull ^ w.size();
+    for (const u32 x : w) h = (h ^ x) * 0xC2B2'AE3D'27D4'EB4Full, h ^= h >> 29;
+    return static_cast<usize>(h);
+  }
+  usize operator()(const std::vector<u32>& w) const noexcept { return (*this)(std::span<const u32>(w)); }
+};
+struct MeetsEq {
+  using is_transparent = void;
+  bool operator()(std::span<const u32> a, std::span<const u32> b) const noexcept {
+    return std::ranges::equal(a, b);
+  }
+};
 struct Meets {
-  std::set<std::vector<u32>> none;
+  std::unordered_set<std::vector<u32>, MeetsHash, MeetsEq> none;
 };
 
 // Reduced ordered binary decision diagrams over Atoms.
@@ -212,8 +258,11 @@ class Bools {
   static constexpr u32 kTerminal = 0xFFFF'FFFF;
 
   std::vector<Node> nodes_;  // nodes 0 and 1 are the constants
-  detail::BoolTable unique_;
-  detail::BoolTable memo_;
+  // The nodes by (variable, low, high), the Rust's `unique` (structure.rs): open addressing over 4-byte slots,
+  // each the top bits of the node's hash above its number (0: empty), remade at twice the size once half full.
+  std::vector<u32> unique_ = std::vector<u32>(usize{1} << 8, 0);
+  void remake_unique(usize slots);
+  detail::IteCache memo_;
   std::vector<Atom> atoms_;
   std::vector<usize> born_;  // reverse-postorder index of the block that defines each atom
   std::unordered_map<Atom, u32, detail::HashAtom> ids_;

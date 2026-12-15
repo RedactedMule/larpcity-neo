@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include "check.h"
+#include "../../../apps/larp/start.h"
 #include "../../../apps/larp/syscheck.h"
 
 using namespace larp;
@@ -45,7 +46,7 @@ Profile pc_with(std::string_view card, Vendor vendor, u64 vram_mb, u64 ram_mb = 
   pc.display_h = 1440;
   pc.display_hz = 144;
   pc.windows_build = 26100;
-  pc.hags = true;
+  pc.hags = Profile::Scheduling::On;
   pc.game_mode = true;
   return pc;
 }
@@ -84,6 +85,78 @@ TEST(syscheck_knows_cards_by_their_names) {
   // A name the rules do not know is unknown, not a guess.
   CHECK(!syscheck::card_kind(Vendor::Amd, "AMD Radeon(TM) Graphics").ray_tracing.has_value());
   CHECK(!syscheck::card_kind(Vendor::Unknown, "").ray_tracing.has_value());
+}
+
+TEST(syscheck_identifies_the_preferred_adapter_by_its_full_luid) {
+  app::start::Card first;
+  CHECK(!first.matches_luid(0));
+  first.luid = 0x8000'0000'feed'face;
+  CHECK(first.matches_luid(first.luid));
+  CHECK(!first.matches_luid(0x0000'0000'feed'face));
+  CHECK(!first.matches_luid(first.luid + 1));
+}
+
+TEST(syscheck_driver_profile_advice_needs_one_confirmed_adapter) {
+  Profile pc = pc_with("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12288);
+  pc.kernel_vendor = Vendor::Nvidia;
+  CHECK(pc.confirmed_vendor() == Vendor::Unknown);  // failed or incomplete enumeration
+  pc.preferred_confirmed = true;
+  CHECK(pc.confirmed_vendor() == Vendor::Nvidia);
+  for (u32 count : {0u, 2u, 3u}) {
+    pc.cards = count;
+    CHECK(pc.confirmed_vendor() == Vendor::Unknown);
+  }
+  pc.cards = 1;
+  pc.kernel_vendor = Vendor::Unknown;
+  CHECK(pc.confirmed_vendor() == Vendor::Unknown);
+  pc.kernel_vendor = Vendor::Amd;
+  CHECK(pc.confirmed_vendor() == Vendor::Unknown);
+  pc.vendor = Vendor::Amd;
+  CHECK(pc.confirmed_vendor() == Vendor::Amd);
+}
+
+TEST(syscheck_scheduling_advice_requires_support_and_an_explicit_off_state) {
+  Profile pc = pc_with("AMD Radeon RX 6800 XT", Vendor::Amd, 16368);
+  const auto check = [&](std::string_view state, bool note) {
+    const Advice advice = syscheck::recommend(pc, Current{});
+    CHECK(note_with(advice, "hardware-accelerated GPU scheduling is off") == note);
+    CHECK(syscheck::file_text(pc, Current{}, advice).find(state) != std::string::npos);
+  };
+  pc.hags = Profile::Scheduling::Unknown;
+  check("GPU scheduling unknown", false);
+  pc.set_scheduling(false, false);
+  check("GPU scheduling unsupported", false);
+  pc.set_scheduling(true, false);
+  check("GPU scheduling off", true);
+  pc.set_scheduling(true, true);
+  check("GPU scheduling on", false);
+  pc = pc_with("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12288);
+  pc.set_scheduling(false, true);  // Ignore the enabled bit if support is absent.
+  check("GPU scheduling unsupported", false);
+}
+
+TEST(syscheck_flags_a_confirmed_vendor_mismatch_without_guessing_features) {
+  Profile pc = pc_with("NVIDIA GeForce RTX 4090", Vendor::Nvidia, 8192);
+  pc.shader_heap_mb = 512;
+  Current now;
+  now.amd_flavor = true;
+  CHECK(!pc.vendor_mismatch());  // No kernel answer.
+  pc.kernel_vendor = Vendor::Nvidia;
+  CHECK(!pc.vendor_mismatch() && fix_with(syscheck::recommend(pc, now), "vendor overrides") == nullptr);
+  pc.kernel_vendor = Vendor::Amd;
+  const Advice advice = syscheck::recommend(pc, now);
+  CHECK(pc.vendor_mismatch() && fix_with(advice, "vendor overrides") != nullptr);
+  CHECK(fix_with(advice, "nv-profile") == nullptr);
+  const Item* const upscaler = item_of(advice, "upscaler");
+  CHECK(upscaler && upscaler->value == "fsr");
+  const auto text = syscheck::file_text(pc, now, advice);
+  CHECK(text.find("DXGI NVIDIA, Windows AMD") != std::string::npos);
+  CHECK(text.find("hardware ray tracing unknown") != std::string::npos);
+  CHECK(text.find("DLSS support unknown") != std::string::npos);
+  now.advisor_off = true;
+  CHECK(syscheck::advisor_lines(pc, now, advice).empty());
+  pc.vendor = Vendor::Unknown;
+  CHECK(!pc.vendor_mismatch() && fix_with(syscheck::recommend(pc, now), "vendor overrides") == nullptr);
 }
 
 TEST(syscheck_recommends_lowest_for_a_4_gb_gtx) {
@@ -273,6 +346,59 @@ TEST(syscheck_takes_a_pc_it_knows_nothing_of) {
   CHECK(fix_with(syscheck::recommend(bare, now), "turn the page file on") != nullptr);
 }
 
+TEST(syscheck_counts_the_commit_limit_and_uses_adapter_scheduling) {
+  // #75 had ample VRAM, 24 GB of physical memory and a 5.5 GB page file.
+  Profile pc = pc_with("AMD Radeon RX 6800 XT", Vendor::Amd, 16368, 24500);
+  pc.pagefile_mb = 5504;
+  pc.set_scheduling(false, false);
+  Current now;
+  now.amd_flavor = true;
+  pc.set_commit(12000, 30055, 1 << 20);
+  const Advice advice = syscheck::recommend(pc, now);
+  REQUIRE(fix_with(advice, "page file") != nullptr);
+  CHECK(fix_with(advice, "page file")->why.find("30055 MiB") != std::string::npos);
+  CHECK(!note_with(advice, "hardware-accelerated GPU scheduling"));
+  pc.set_commit(29429 * 256, 30055 * 256, 4096);
+  CHECK(pc.commit_free_mb == 626);
+  const Advice low = syscheck::recommend(pc, now);
+  REQUIRE(fix_with(low, "page file") != nullptr);
+  CHECK(fix_with(low, "page file")->why.find("626 MiB") != std::string::npos);
+  CHECK(syscheck::file_text(pc, now, low).find("626 MiB") != std::string::npos);
+  pc.set_commit(35903, 39999, 1 << 20);
+  CHECK(fix_with(syscheck::recommend(pc, now), "page file") != nullptr);
+  pc.set_commit(35904, 40000, 1 << 20);
+  CHECK(fix_with(syscheck::recommend(pc, now), "page file") == nullptr);
+  pc.set_commit(35905, 40000, 1 << 20);
+  CHECK(fix_with(syscheck::recommend(pc, now), "page file") != nullptr);
+  pc.set_commit(89999, 80000, 1 << 20);
+  CHECK(pc.commit_free_mb == 0);
+  CHECK(fix_with(syscheck::recommend(pc, now), "page file") != nullptr);
+  pc.set_commit(0, ~u64{0}, 4096);
+  CHECK(!pc.commit_limit_mb && !pc.commit_free_mb);
+  pc.set_commit(0, 1, 0);
+  CHECK(!pc.commit_limit_mb && !pc.commit_free_mb);
+  CHECK(fix_with(syscheck::recommend(pc, now), "page file") == nullptr);
+}
+
+TEST(syscheck_labels_the_rated_clock_and_registry_fallback) {
+  Profile pc = pc_with("AMD Radeon RX 6800 XT", Vendor::Amd, 16368);
+  pc.mhz = 2112;
+  const Current now;
+  const auto shows = [&](std::string_view label) {
+    for (const auto& line : syscheck::block(pc, now, syscheck::recommend(pc, now)))
+      if (line.find(label) != std::string::npos) return true;
+    return false;
+  };
+  pc.set_rated_mhz(0);
+  CHECK(shows("2112 MHz registry"));
+  pc.set_rated_mhz(3600);
+  CHECK(shows("3600 MHz rated"));
+  CHECK(!shows("2112 MHz"));
+  pc.mhz.reset();
+  pc.set_rated_mhz(3200);
+  CHECK(shows("3200 MHz rated"));
+}
+
 TEST(syscheck_asks_this_pc_quickly_and_without_failing) {
   const auto began = std::chrono::steady_clock::now();
   const Profile pc = syscheck::probe(std::filesystem::temp_directory_path());
@@ -281,6 +407,8 @@ TEST(syscheck_asks_this_pc_quickly_and_without_failing) {
   // allowance (the first loads DXGI).
   CHECK(pc.cards < 64);
   CHECK(pc.ram_mb.has_value() && pc.threads.has_value());
+  CHECK(pc.commit_free_mb.has_value() == pc.commit_limit_mb.has_value());
+  if (pc.commit_limit_mb) CHECK(pc.commit_free_mb <= pc.commit_limit_mb);
   CHECK(ms.count() < 5000);
   const auto again = std::chrono::steady_clock::now();
   (void)syscheck::probe(std::filesystem::temp_directory_path());

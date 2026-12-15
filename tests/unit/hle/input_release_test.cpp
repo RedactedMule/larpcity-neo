@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -21,6 +22,7 @@
 #include "larp/hle/inputnames.h"
 #include "larp/hle/mapmouse.h"
 #include "larp/hle/modules/gameinput.h"
+#include "larp/hle/modules/gameinput/actions.h"
 #include "larp/hle/modules/gameinput/controls.h"
 #include "larp/hle/modules/gameinput/mouse.h"
 #include "larp/hle/modules/gameinput/taps.h"
@@ -59,7 +61,9 @@ constexpr u32 kActivate = 0x0006;
 constexpr u32 kSetCursor = 0x0020;
 constexpr u32 kInput = 0x00FF;
 constexpr u32 kKeyDown = 0x0100;
+constexpr u32 kKeyUp = 0x0101;
 constexpr u32 kSysKeyDown = 0x0104;
+constexpr u32 kSysKeyUp = 0x0105;
 constexpr u32 kMouseMove = 0x0200;
 constexpr u32 kLDown = 0x0201;
 constexpr u32 kLUp = 0x0202;
@@ -373,6 +377,108 @@ TEST(mapmouse_without_the_hook) {
   CHECK(!pad.a && !pad.b && !pad.x && !pad.left_trigger && !pad.right_trigger);
 }
 
+// Upstream 9112afa7: alt_system_chords_do_not_leak_into_buttons_or_stick_drag
+TEST(mouse_alt_system_chords_do_not_leak_into_buttons_or_stick_drag) {
+  const auto with = [](std::initializer_list<std::pair<const char*, const char*>> more) {
+    controls::Entries e;
+    for (const auto& [key, value] : controls::classic_preset()) e[std::string(key)] = std::string(value);
+    for (const auto& [key, value] : more) e[key] = value;
+    return controls::build(e);
+  };
+  const mouse::Bindings cfg = with(
+      {{"dpad_up", "F4"}, {"right_stick_mouse", "ALT"}, {"left_stick_drag", "ALT"}, {"right_stick_drag", "ALT"}});
+  const std::pair<u8, u32> chords[] = {{0x0D, A}, {0x09, LEFT_SHOULDER}, {0x73, gi::UP}};
+  for (const auto& [chord_vk, alone] : chords) {
+    // Left or right Alt with Enter, Tab or F4: no pad button, no stick hold.
+    for (const u8 alt_vk : {u8{0xA4}, u8{0xA5}}) {
+      const gi::KeyState chord[] = {ks(alt_vk), ks(chord_vk)};
+      CHECK(md::eval_buttons(cfg, chord, 0, false, false, true) == 0);
+      CHECK((md::mouse_stick_holds(cfg, chord, 0, true, true, false) == md::StickHolds{}));
+    }
+    // Enter, Tab or F4 alone still give their pad button.
+    const gi::KeyState one[] = {ks(chord_vk)};
+    CHECK(md::eval_buttons(cfg, one, 0, false, false, true) == alone);
+  }
+  // Alt alone holds the right-stick mouse and the drags.
+  for (const u8 alt_vk : {u8{0xA4}, u8{0xA5}}) {
+    const gi::KeyState alt[] = {ks(alt_vk)};
+    CHECK((md::mouse_stick_holds(cfg, alt, 0, true, true, false) == md::StickHolds{true, true, true}));
+  }
+  // Drags on other keys (Mouse4, R) yield to an Alt chord too.
+  const mouse::Bindings other = with({{"left_stick_drag", "MOUSE4"}, {"right_stick_drag", "R"}});
+  const gi::KeyState r[] = {ks('R')};
+  CHECK((md::mouse_stick_holds(other, r, BUTTON_X1, true, true, false) == md::StickHolds{false, true, true}));
+  for (const u8 chord_vk : {u8{0x0D}, u8{0x09}, u8{0x73}}) {
+    const gi::KeyState held[] = {ks(0xA4), ks(chord_vk), ks('R')};
+    CHECK((md::mouse_stick_holds(other, held, BUTTON_X1, true, true, false) == md::StickHolds{}));
+  }
+}
+
+TEST(mouse_alt_chords_release_each_key_before_resuming_its_binding) {
+  for (const u8 alt : {u8{0x12}, u8{0xA4}, u8{0xA5}}) {
+    for (const u8 key : {u8{0x09}, u8{0x0D}, u8{0x73}}) {
+      for (const u8 last : {alt, key}) {
+        md::AltChords chords;
+        std::vector<gi::KeyState> keys{ks(alt), ks('W'), ks(key)};
+        CHECK(chords.filter(keys));
+        CHECK(keys.size() == 1 && keys[0].virtual_key == 'W');
+        keys = {ks(last), ks('W')};
+        CHECK(!chords.filter(keys));
+        CHECK(keys.size() == 1 && keys[0].virtual_key == 'W');
+        keys.clear();
+        CHECK(!chords.filter(keys));
+        keys = {ks(last)};
+        CHECK(!chords.filter(keys));
+        CHECK(keys.size() == 1 && keys[0].virtual_key == last);
+      }
+    }
+  }
+}
+
+TEST(mouse_alt_tab_drops_an_unread_tab_until_pressed_again) {
+  const Mocked mocked(true);
+  controls::Controls cfg;
+  cfg.enabled = true;
+  cfg.keys.buttons = {{0x09, LEFT_SHOULDER}};
+  md::reset_for_test(cfg);
+  REQUIRE(mouse::set_capture(window(0x1002), true));
+  md::AltChords chords;
+  gi::taps::Taps taps;
+  u64 now = 0;
+  const auto poll = [&](std::vector<gi::KeyState> keys) {
+    const bool system_chord = chords.filter(keys);
+    gi::taps::Sample sample;
+    const auto pad = mouse::mnk_pad(keys, &sample, system_chord);
+    return taps.poll(pad, true, ++now, sample).buttons;
+  };
+  CHECK(poll({ks(0x09)}) == LEFT_SHOULDER);
+  CHECK(poll({ks(0x09), ks(0xA4)}) == 0);
+  CHECK(poll({ks(0x09)}) == 0);
+  CHECK(poll({}) == 0);
+  CHECK(poll({ks(0x09)}) == LEFT_SHOULDER);
+}
+
+TEST(mouse_discard_motion_releases_a_drag_and_forgets_its_position) {
+  const Mocked mocked(true);
+  controls::Controls cfg;
+  cfg.enabled = true;
+  cfg.keys.left_drag = {0x05};
+  md::reset_for_test(cfg);
+  void* const hwnd = window(0x1002);
+  REQUIRE(mouse::set_capture(hwnd, true));
+  md::mock_os(true, true, std::pair<i32, i32>{200, 0});
+  CHECK(!mouse::handle_window_message(hwnd, kXDown, uptr{1} << 16, 0));
+  CHECK(!mouse::handle_window_message(hwnd, kInput, 0, 0));
+  CHECK(mouse::mnk_pad({}).left_x > 0.0f);
+  CHECK(mouse::right_stick_mouse_active());
+  mouse::discard_motion();
+  CHECK(!mouse::right_stick_mouse_active());
+  // The button is still down when play resumes.
+  CHECK(mouse::mnk_pad({}).left_x == 0.0f);
+  CHECK(!mouse::handle_window_message(hwnd, kInput, 0, 0));
+  CHECK(mouse::mnk_pad({}).left_x > 0.0f);
+}
+
 // ---- modules/gameinput/taps.rs ----
 
 // a_16ms_press_reaches_a_30fps_reader_once_on_its_own_device
@@ -405,9 +511,198 @@ TEST(taps_unread_edges_expire) {
   gi::PadState second;
   second.buttons = A;
   (void)t.poll(second, true, 80'005);
-  CHECK(t.poll(rest, true, 100'005) == second);
-  CHECK(t.poll(rest, false, 105'005) == rest);
-  CHECK(t.poll(rest, true, 115'005) == rest);
+  CHECK(t.poll(rest, true, 1'000'005) == second);
+  CHECK(t.poll(rest, false, 1'005'005) == rest);
+  CHECK(t.poll(rest, true, 1'015'005) == rest);
+}
+
+namespace {
+// What the title sees reading `t` after a poll with `keys` at `now_ms`.
+gi::PadState taps_read(gi::taps::Taps& t, const gi::PadState& keys, u64 now_ms) {
+  const gi::PadState pad = t.poll(keys, true, now_ms * 1000);
+  t.read(pad);
+  return pad;
+}
+gi::PadState pad_of(u32 buttons) {
+  gi::PadState p;
+  p.buttons = buttons;
+  return p;
+}
+}  // namespace
+
+// Upstream 7b047157: a_tap_waits_out_a_hitch_and_a_long_stall_drops_it
+TEST(taps_a_tap_waits_out_a_hitch_and_a_long_stall_drops_it) {
+  const gi::PadState rest;
+  const gi::PadState jump = pad_of(A);
+  gi::taps::Taps t;
+  (void)t.poll(jump, true, 8'000);
+  // Released 8 ms later; the title's next read comes after an 800 ms frame.
+  for (u64 now = 16; now < 800; now += 8) (void)t.poll(rest, true, now * 1000);
+  CHECK(taps_read(t, rest, 808) == jump);
+  CHECK(taps_read(t, rest, 841) == rest);
+  // One the title does not read for longer than kKeep is gone.
+  (void)t.poll(jump, true, 900'000);
+  (void)t.poll(rest, true, 960'000);
+  CHECK(t.poll(rest, true, 1'890'000) == jump);
+  CHECK(taps_read(t, rest, 1'910) == rest);
+}
+
+// presses_between_two_reads_reach_the_title_one_by_one
+TEST(taps_presses_between_two_reads_reach_the_title_one_by_one) {
+  const gi::PadState rest;
+  const gi::PadState tap = pad_of(gi::LEFT);
+  gi::taps::Taps t;
+  // Three wheel notches, a press each, before the title reads once.
+  for (const u64 now : {8u, 24u, 40u}) {
+    (void)t.poll(tap, true, now * 1000);
+    (void)t.poll(rest, true, (now + 8) * 1000);
+  }
+  std::vector<bool> seen;
+  for (u64 n = 0; n < 6; ++n) seen.push_back((taps_read(t, rest, 60 + 33 * n).buttons & gi::LEFT) != 0);
+  CHECK((seen == std::vector<bool>{true, false, true, false, true, false}));
+}
+
+// a_press_after_a_read_hold_shows_a_release_first
+TEST(taps_a_press_after_a_read_hold_shows_a_release_first) {
+  const gi::PadState rest;
+  gi::PadState crouch = pad_of(B);
+  crouch.left_trigger = 1.0f;
+  gi::taps::Taps t;
+  CHECK(taps_read(t, crouch, 8) == crouch);
+  // Let go and pressed again, held, before the next read.
+  (void)t.poll(rest, true, 16'000);
+  CHECK(taps_read(t, crouch, 41) == rest);
+  CHECK(taps_read(t, crouch, 74) == crouch);
+  CHECK(taps_read(t, crouch, 107) == crouch);
+  CHECK(taps_read(t, rest, 140) == rest);
+}
+
+// unread_presses_are_capped_and_capture_changes_discard_them
+TEST(taps_unread_presses_are_capped_and_capture_changes_discard_them) {
+  const gi::PadState rest;
+  const gi::PadState tap = pad_of(A);
+  gi::taps::Taps t;
+  for (u64 n = 0; n < 10; ++n) {
+    (void)t.poll(tap, true, (8 + 16 * n) * 1000);
+    (void)t.poll(rest, true, (16 + 16 * n) * 1000);
+  }
+  usize presses = 0;
+  for (u64 n = 0; n < 30; ++n) presses += (taps_read(t, rest, 200 + 33 * n).buttons & A) != 0 ? 1 : 0;
+  CHECK(presses == gi::taps::kMost);
+  (void)t.poll(tap, true, 2'000'000);
+  CHECK(t.poll(rest, false, 2'008'000) == rest);
+  CHECK(t.poll(rest, true, 2'016'000) == rest);
+}
+
+// a_physical_pad_does_not_hide_a_queued_keyboard_release (larpcity/larp#3596)
+TEST(taps_a_physical_pad_does_not_hide_a_queued_keyboard_release) {
+  const gi::PadState neutral;
+  const gi::PadState held = pad_of(A);
+  gi::taps::Taps t;
+  (void)t.poll(held, true, 8'000);
+  t.read(t.poll(held, true, 16'000));
+  (void)t.poll(neutral, true, 24'000);
+  gi::PadState release = t.poll(neutral, true, 32'000);
+  CHECK((release.buttons & A) == 0);
+  t.read(held);  // The physical pad still holds A, so the release was not seen.
+  release = t.poll(neutral, true, 40'000);
+  CHECK((release.buttons & A) == 0);
+  t.read(release);
+}
+
+// Upstream a5be5808: a_keyboard_tap_inside_a_pad_hold_does_not_press_after_it.
+// A keyboard tap at 200 ms while a pad holds the same button until
+// pad_release_ms, the title reading every 32 ms: no read goes up -> down
+// once the pad let go.
+TEST(taps_a_keyboard_tap_inside_a_pad_hold_does_not_press_after_it) {
+  for (const u64 pad_release_ms : {400u, 700u, 1100u}) {
+    gi::taps::Taps t;
+    bool was = false;
+    bool late = false;
+    for (u64 ms = 8; ms <= pad_release_ms + 400; ms += 8) {
+      const u32 key = ms >= 200 && ms < 216 ? A : 0;
+      const gi::PadState keys = t.poll(pad_of(key), true, ms * 1000);
+      if (ms % 32 == 0) {
+        const gi::PadState merged = pad_of(keys.buttons | (ms < pad_release_ms ? A : 0));
+        t.read(merged);
+        const bool down = (merged.buttons & A) != 0;
+        late = late || (down && !was && ms >= pad_release_ms);
+        was = down;
+      }
+    }
+    CHECK(!late);
+  }
+}
+
+TEST(taps_a_new_press_does_not_extend_an_older_press_on_the_same_button) {
+  gi::taps::Taps t;
+  const gi::PadState held = pad_of(A);
+  (void)t.poll(held, true, 10);
+  (void)t.poll({}, true, 20);
+  (void)t.poll(held, true, 990'000);
+  // Only the second press is still fresh, including on repeated reads.
+  const auto recent = t.poll({}, true, gi::taps::kKeep + 10);
+  CHECK(recent == held);
+  t.read(recent);
+  t.read(recent);
+  CHECK(taps_read(t, {}, 1010) == gi::PadState{});
+  CHECK(taps_read(t, {}, 1020) == gi::PadState{});
+}
+
+TEST(taps_a_pad_hold_absorbs_a_key_even_without_an_intervening_read) {
+  gi::taps::Taps t;
+  const gi::PadState held = pad_of(A);
+  t.read(t.poll(held, false, 0));
+  (void)t.poll(held, true, 8'000, {}, gi::taps::bits(held));
+  (void)t.poll({}, true, 16'000, {}, gi::taps::bits(held));
+  CHECK(taps_read(t, {}, 800) == gi::PadState{});
+}
+
+TEST(taps_reset_on_context_changes_and_leave_analog_motion_unlatched) {
+  gi::taps::Sample sample;
+  gi::taps::Taps t;
+  auto first = pad_of(A);
+  first.right_x = 0.75f;
+  first.left_trigger = 1.0f;
+  (void)t.poll(first, true, 0, sample);
+  auto next = t.poll({}, true, 8'000, sample);
+  CHECK(next.buttons == A && next.left_trigger == 1.0f && next.right_x == 0.0f);
+  sample.context.menu = true;
+  CHECK(t.poll({}, true, 16'000, sample) == gi::PadState{});
+  (void)t.poll(first, true, 24'000, sample);
+  ++sample.context.epoch;
+  CHECK(t.poll({}, true, 32'000, sample) == gi::PadState{});
+  (void)t.poll(first, true, 40'000, sample);
+  sample.context.flying = true;
+  CHECK(t.poll({}, true, 48'000, sample) == gi::PadState{});
+}
+
+TEST(taps_holding_a_key_across_a_menu_change_does_not_queue_it_again) {
+  gi::taps::Taps t;
+  gi::taps::Sample sample;
+  const auto held = pad_of(gi::MENU);
+  CHECK(taps_read(t, held, 8) == held);
+  sample.context.menu = true;
+  CHECK(t.poll(held, true, 16'000, sample) == held);
+  CHECK(t.poll({}, true, 24'000, sample) == gi::PadState{});
+}
+
+TEST(taps_wheel_bursts_keep_distinct_presses_and_discard_superseded_directions) {
+  gi::taps::Taps t;
+  const auto left = pad_of(gi::LEFT);
+  const auto right = pad_of(gi::RIGHT);
+  (void)t.poll(left, true, 8'000, {{}, 240});
+  (void)t.poll(left, true, 16'000, {{}, 60});
+  for (u64 i = 0; i < 8; ++i) {
+    const auto p = taps_read(t, {}, 100 + 33 * i);
+    t.read(p);  // A second current-reading request before the next poll.
+    CHECK(p.buttons == (i < 6 && i % 2 == 0 ? gi::LEFT : 0u));
+  }
+  (void)t.poll(left, true, 400'000, {{}, 360});
+  (void)t.poll(right, true, 408'000, {{}, -120});
+  CHECK(taps_read(t, {}, 416) == right);
+  CHECK(taps_read(t, {}, 424) == gi::PadState{});
+  CHECK(taps_read(t, {}, 432) == gi::PadState{});
 }
 
 // ---- modules/gameinput.rs ----
@@ -685,6 +980,27 @@ TEST(mouse_driving) {
   CHECK(buttons_of(mb_cfg, {}, BUTTON_X1, true) == A);
 }
 
+TEST(input_two_line_driving_file_preserves_classic_vehicle_controls) {
+  const auto c = controls::resolve_startup(controls::parse_ini("enabled = 1\nkeyboard_driving = 1\n"), {});
+  REQUIRE(c.enabled && c.keyboard_driving && c.profile == controls::Profile::Classic && !c.neo_default);
+  const auto& cfg = c.keys;
+  CHECK(cfg.move_left == std::vector<u8>{'A'} && cfg.move_right == std::vector<u8>{'D'});
+  CHECK(buttons_of(cfg, {ks('G')}, 0, true) == LEFT_STICK);
+  CHECK(buttons_of(cfg, {ks('Q')}, 0, true) == gi::LEFT);
+  CHECK(buttons_of(cfg, {ks('H')}, 0, true) == X);
+  CHECK(buttons_of(cfg, {ks(0x20)}, 0, true) == A);
+  CHECK(buttons_of(cfg, {ks('Q')}, 0) == RIGHT_SHOULDER);
+  const auto pedal = [&](const std::vector<gi::KeyState>& keys, float gas, float brake, float lean) {
+    u32 buttons = buttons_of(cfg, keys, 0, true);
+    float lt = 0, rt = 0, ly = 0;
+    md::apply_driving_overrides(cfg, keys, 0, false, false, buttons, lt, rt, ly);
+    CHECK(buttons == 0 && rt == gas && lt == brake && ly == lean);
+  };
+  pedal({ks('W'), ks(0xA0)}, 1, 0, 1);
+  pedal({ks('S'), ks(0xA2)}, 0, 1, -1);
+  pedal({}, 0, 0, 0);
+}
+
 // pilot_seat_keys_map_to_console_pad_flight_controls
 TEST(mouse_pilot_seat_keys) {
   const mouse::Bindings b = classic_bindings();
@@ -742,7 +1058,7 @@ TEST(mouse_flight_claims_triggers_and_ijkl) {
   using S = std::pair<float, float>;
   const auto ijkl = [&](u8 vk, bool flying) {
     const std::vector<gi::KeyState> keys = {ks(vk)};
-    return md::ijkl_right_stick(keys, flying, cfg.flight);
+    return md::keyboard_right_stick(cfg, keys, 0, false, flying);
   };
   CHECK((ijkl('I', false) == S{0.0f, 1.0f}));
   for (const u8 vk : {u8{'I'}, u8{'J'}, u8{'K'}, u8{'L'}}) CHECK((ijkl(vk, true) == S{0.0f, 0.0f}));
@@ -778,6 +1094,34 @@ TEST(mouse_puzzle_drag) {
   CHECK(!md::advance_drag(slot, false, 50.0f, 0.0f, 400.0f, false).has_value());
   CHECK(!slot.has_value());
   CHECK((md::advance_drag(slot, true, 0.0f, 0.0f, 400.0f, false) == std::optional(S{0.0f, 0.0f})));
+
+  // Upstream 25c1c2fa: with_both_drags_held_the_mouse_moves_only_the_one_pressed_last
+  md::DragSticks drags;
+  auto [l1, r1] = md::advance_drags(drags, true, false, 400.0f, 0.0f, 400.0f, false);
+  CHECK(l1.has_value() && close_to(l1->first, 1.0f) && !r1.has_value());
+  auto [l2, r2] = md::advance_drags(drags, true, true, -400.0f, 0.0f, 400.0f, false);
+  CHECK(l2.has_value() && close_to(l2->first, 1.0f));  // the left stick stays right
+  CHECK(r2.has_value() && close_to(r2->first, -1.0f));  // the right stick goes left
+  auto [l3, r3] = md::advance_drags(drags, true, true, 0.0f, -400.0f, 400.0f, false);
+  CHECK(l3.has_value() && close_to(l3->first, 1.0f));
+  CHECK(r3.has_value() && r3->second > 0.5f);  // the newest drag keeps the mouse
+  auto [l4, r4] = md::advance_drags(drags, true, false, 0.0f, 400.0f, 400.0f, false);
+  CHECK(!r4.has_value());
+  CHECK(l4.has_value() && l4->second < -0.5f);  // alone again, the left drag takes the mouse back
+
+  // A left press after a right press parks the right one, including when
+  // the right position was clamped to the unit circle.
+  md::DragSticks reverse;
+  const auto first = md::advance_drags(reverse, false, true, 400.0f, 400.0f, 400.0f, false);
+  const auto parked = reverse.right;
+  const auto both = md::advance_drags(reverse, true, true, -400.0f, 0.0f, 400.0f, false);
+  CHECK(!first.first && first.second && both.second == first.second && reverse.right == parked);
+  CHECK(both.first && close_to(both.first->first, -1.0f));
+  const auto released = md::advance_drags(reverse, false, false, 0.0f, 0.0f, 400.0f, false);
+  CHECK(!released.first && !released.second);
+  const auto together = md::advance_drags(reverse, true, true, 400.0f, 0.0f, 400.0f, false);
+  CHECK(together.first && close_to(together.first->first, 1.0f));
+  CHECK(together.second && close_to(together.second->first, 0.0f));
 
   // Classic: the side buttons are the drag's; Modern: LB and RB.
   const mouse::Bindings classic = classic_bindings();
@@ -954,6 +1298,72 @@ TEST(mouse_f10_lets_the_capture_go_and_takes_it_back) {
   CHECK(!mouse::mouse_captured());
 }
 
+TEST(mouse_f10_tap_between_polls_and_repeats_do_not_strand_capture) {
+  const Mocked mocked(true);
+  void* const hwnd = window(0x1001);
+  REQUIRE(mouse::set_capture(hwnd, true));
+  CHECK(!mouse::handle_window_message(hwnd, kSysKeyDown, 0x75, 0));  // Alt+F6
+  CHECK(mouse::mouse_captured());
+  for (const auto down : {kSysKeyDown, kKeyDown}) {
+    const u32 up = down == kSysKeyDown ? kSysKeyUp : kKeyUp;
+    // The closing F10 is still held after the input guard expires.
+    CHECK(!mouse::handle_window_message(hwnd, down, 0x79, iptr{1} << 30));
+    CHECK(mouse::mouse_captured() && md::menu_capture() == 0);
+
+    // A new press and release precede the next poll. Only this window's
+    // release can allow motion to take the capture back.
+    CHECK(!mouse::handle_window_message(hwnd, down, 0x79, 0));
+    CHECK(!mouse::handle_window_message(window(0x1002), up, 0x79, 0));
+    CHECK(!mouse::handle_window_message(hwnd, kMouseMove, 0, 0));
+    CHECK(!mouse::mouse_captured() && md::menu_capture() == 1);
+    CHECK(!mouse::handle_window_message(hwnd, up, 0x79, 0));
+    CHECK(!mouse::mouse_captured() && md::menu_capture() == 2);
+    CHECK(!mouse::handle_window_message(hwnd, kMouseMove, 0, 0));
+    CHECK(mouse::mouse_captured() && md::menu_capture() == 0);
+  }
+}
+
+TEST(mouse_a_click_between_polls_is_seen_once_and_capture_changes_drop_it) {
+  const Mocked mocked(true);
+  void* const hwnd = window(0x1002);
+  REQUIRE(mouse::set_capture(hwnd, true));
+  const auto click = [&] {
+    CHECK(!mouse::handle_window_message(hwnd, kLDown, 0, 0));
+    CHECK(!mouse::handle_window_message(hwnd, kLUp, 0, 0));
+  };
+  click();
+  CHECK(mouse::mnk_pad({}).right_trigger == 1.0f);
+  CHECK(mouse::mnk_pad({}).right_trigger == 0.0f);
+  click();
+  mouse::discard_motion();
+  CHECK(mouse::mnk_pad({}).right_trigger == 0.0f);
+  click();
+  REQUIRE(mouse::set_capture(window(0x1003), true));
+  CHECK(mouse::mnk_pad({}).right_trigger == 0.0f);
+}
+
+TEST(mouse_multi_notch_scroll_is_counted_once_and_contextual_zoom_keeps_the_whole_delta) {
+  const Mocked mocked(true);
+  controls::Controls cfg;
+  cfg.enabled = true;
+  cfg.keys = default_bindings();
+  cfg.keys.actions.wheel_zoom_hold = 'Z';
+  md::reset_for_test(cfg);
+  void* const hwnd = window(0x1002);
+  REQUIRE(mouse::set_capture(hwnd, true));
+  gi::taps::Sample sample;
+  CHECK(!mouse::handle_window_message(hwnd, kWheel, uptr{360} << 16, 0));
+  CHECK(mouse::mnk_pad({}, &sample).buttons == gi::LEFT);
+  CHECK(sample.wheel == 360);
+  CHECK(mouse::mnk_pad({}, &sample).buttons == 0);
+  CHECK(sample.wheel == 0);
+  const std::vector<gi::KeyState> keys{ks('Z')};
+  CHECK(!mouse::handle_window_message(hwnd, kWheel, uptr{360} << 16, 0));
+  CHECK(mouse::mnk_pad(keys, &sample).buttons == gi::UP);
+  CHECK(sample.wheel == 0);
+  CHECK(mouse::mnk_pad({}, &sample).buttons == 0);
+}
+
 TEST(mouse_keys_and_buttons_on_the_mock) {
   const Mocked mocked(true);
   void* const hwnd = window(0x1002);
@@ -1009,7 +1419,7 @@ TEST(mouse_keys_and_buttons_on_the_mock) {
   mouse::set_capturing_rebind(false);
 }
 
-TEST(mouse_store_and_seat_stand_in) {
+TEST(mouse_store_and_seat_before_install) {
   controls::Controls c;
   c.keys = default_bindings();
   c.sensitivity = 2.0f;
@@ -1021,16 +1431,217 @@ TEST(mouse_store_and_seat_stand_in) {
   md::mock_os(true);
   md::reset_for_test(c);
   CHECK(mouse::look_sensitivity() == 2.0f);
-  // Not aiming a weapon (the weapon read is not ported): the base's.
+  // Not aiming a weapon (nothing is installed, so none is read): the base's.
   CHECK(mouse::camera_look_sensitivity() == 2.0f);
   CHECK(mouse::look_invert_y() && mouse::wheel_invert() && mouse::live_enabled());
   CHECK(mouse::keyboard_driving_wanted() && mouse::weapon_read_wanted() && !mouse::flight_keys_wanted());
   CHECK(mouse::vehicle_auto_center_mode() == larp::hle::vehicle::AutoCenterMode::Auto && mouse::vehicle_auto_center());
   CHECK(controls::active() != nullptr && controls::active()->sensitivity == 2.0f);
-  // The seat's stand-in: on foot, weapon unknown, no auto-centre hook.
+  // Before `vehicle::install`: on foot, weapon unknown, no auto-centre hook.
   CHECK(larp::hle::vehicle::seat() == larp::hle::vehicle::Seat::None);
   CHECK(!larp::hle::vehicle::keyboard_driving() && !larp::hle::vehicle::is_unarmed().has_value());
   CHECK(!larp::hle::vehicle::auto_center_hook_active());
   md::reset_for_test(controls::Controls{});
   md::mock_os(false);
+}
+
+// Upstream #5524: driving with the radial wheel open, the on-foot mouse
+// triggers (RMB -> LT, LMB -> RT) stay as they are for cycling a slot's
+// items, LMB does not fire RB, and W / S do not latch the triggers.
+TEST(input_driving_radial_wheel_keeps_mouse_triggers_without_ws_latching) {
+  const mouse::Bindings cfg = default_bindings();
+  u32 buttons = 0;
+  float lt = 1.0f, rt = 0.0f, ly = 0.0f;
+  md::apply_driving_overrides(cfg, {}, BUTTON_RIGHT, true, false, buttons, lt, rt, ly);
+  CHECK(buttons == 0 && lt == 1.0f && rt == 0.0f);
+  buttons = 0;
+  lt = 0.0f;
+  rt = 1.0f;
+  md::apply_driving_overrides(cfg, {}, BUTTON_LEFT, true, false, buttons, lt, rt, ly);
+  CHECK(buttons == 0 && lt == 0.0f && rt == 1.0f);
+  const std::vector<gi::KeyState> ws = {ks('W'), ks('S')};
+  for (const bool cinematic : {false, true}) {
+    u32 b = 0;
+    float l = 0.0f, r = 0.0f, y = 0.0f;
+    md::apply_driving_overrides(cfg, ws, 0, true, cinematic, b, l, r, y);
+    CHECK(b == 0 && l == 0.0f && r == 0.0f);
+  }
+}
+
+// The clock and game context are explicit so these checks never poll a
+// keyboard, wait on a timer or depend on a live game session.
+namespace {
+struct NeoInput {
+  mouse::Bindings cfg = controls::build(controls::neo_defaults());
+  md::ActionState state;
+  md::ActionContext context;
+
+  NeoInput() {
+    context.on_foot = true;
+    context.lmb_melee = true;
+  }
+
+  gi::PadState poll(u64 ms, std::vector<gi::KeyState> keys = {}, u32 mb = 0, i32 wheel = 0) {
+    gi::PadState pad;
+    pad.buttons = md::eval_buttons(cfg, keys, mb, false, false, true);
+    pad.left_trigger = md::trigger_for_seat(keys, mb, cfg.left_trigger, BUTTON_RIGHT, 0x02, false, cfg.flight);
+    pad.right_trigger = md::trigger_for_seat(keys, mb, cfg.right_trigger, BUTTON_LEFT, 0x01, false, cfg.flight);
+    state.apply(cfg, keys, mb, wheel, ms, context, pad);
+    return pad;
+  }
+};
+}  // namespace
+
+TEST(neo_esc_commits_to_one_action_until_release) {
+  NeoInput input;
+  CHECK(input.poll(0, {ks(0x1B)}).buttons == gi::MENU);
+  input.context.menu = true;
+  CHECK(input.poll(50, {ks(0x1B)}).buttons == gi::MENU);
+  CHECK(input.poll(60).buttons == 0);
+  CHECK(input.poll(80, {ks(0x1B)}).buttons == B);
+  CHECK(input.poll(90, {ks(0x1B), ks('P')}).buttons == (gi::MENU | B));
+  input.context.menu = false;
+  CHECK(input.poll(120, {ks(0x1B)}).buttons == B);
+  CHECK(input.poll(130, {ks('P')}).buttons == gi::MENU);
+}
+
+TEST(neo_map_requires_the_pause_menu_and_never_confirms_twice) {
+  NeoInput input;
+  CHECK(input.poll(0, {ks('M')}).buttons == gi::MENU);
+  CHECK(input.poll(100, {ks('M')}).buttons == 0);
+  CHECK(input.poll(500).buttons == 0);
+  input.context.menu = true;
+  CHECK(input.poll(510).buttons == A);
+  CHECK(input.poll(520).buttons == 0);
+  input.context.map = true;
+  CHECK(input.poll(600, {ks('E')}).buttons == LEFT_SHOULDER);
+  CHECK(input.poll(620, {ks('M')}).buttons == 0);
+  input.context.map = input.context.menu = false;
+  CHECK(input.poll(630, {ks('E')}).buttons == gi::RIGHT);
+  CHECK(input.poll(700, {ks('M')}).buttons == gi::MENU);
+  input.context.menu = true;
+  CHECK(input.poll(1199).buttons == 0);
+  CHECK(input.poll(1200).buttons == A);
+  input.context.menu = false;
+  CHECK(input.poll(1300, {ks('M')}).buttons == gi::MENU);
+  input.context.menu = true;
+  CHECK(input.poll(3000).buttons == 0);
+  input.context.menu = false;
+  CHECK(input.poll(3100, {ks('M')}).buttons == gi::MENU);
+  input.context.menu = true;
+  CHECK(input.poll(3200, {ks(0x1B)}).buttons == B);
+  CHECK(input.poll(3900).buttons == 0);
+}
+
+TEST(neo_wheel_shortcuts_are_contextual_and_v_holds_the_camera_menu) {
+  NeoInput input;
+  CHECK(input.poll(0, {ks('1'), ks('2')}).buttons == 0);
+  CHECK(input.poll(10, {ks(0x09), ks('1')}).buttons == (LEFT_SHOULDER | X));
+  input.context.radial = true;
+  CHECK(input.poll(20, {ks('2')}).buttons == gi::Y);
+  input.context.on_foot = false;
+  CHECK(input.poll(30, {ks('1')}).buttons == 0);
+  input.context.radial = false;
+  input.context.on_foot = true;
+  CHECK(input.poll(40, {ks('V')}).buttons == gi::DOWN);
+  CHECK(input.poll(400, {ks('V'), ks('E')}).buttons == (gi::DOWN | LEFT_SHOULDER));
+  CHECK(input.poll(410, {ks('E')}).buttons == gi::RIGHT);
+  input.context.map = true;
+  CHECK(input.poll(420, {ks('M')}).buttons == 0);
+  CHECK(input.poll(430, {ks(0x08)}).buttons == B && input.poll(440, {ks(0x0D)}).buttons == A);
+}
+
+TEST(neo_scroll_zooms_only_on_request_and_forces_a_gap_after_a_long_hold) {
+  NeoInput input;
+  CHECK(input.poll(0, {}, 0, 120).buttons == gi::LEFT);
+  CHECK(input.poll(1, {}, 0, -120).buttons == gi::RIGHT);
+  CHECK(input.poll(10, {}, BUTTON_RIGHT, 120).buttons == gi::UP);
+  CHECK(input.poll(69, {}, BUTTON_RIGHT).buttons == gi::UP);
+  CHECK(input.poll(70, {}, BUTTON_RIGHT).buttons == 0);
+  // No ID is enabled by default. An explicit synthetic ID selects zoom.
+  input.context.equipped = 0x1234;
+  CHECK(input.poll(80, {}, 0, -120).buttons == gi::RIGHT);
+  input.cfg.actions.wheel_zoom_weapons = {0x1234};
+  CHECK(input.poll(100, {}, 0, -1200).buttons == gi::DOWN);
+  CHECK(input.poll(449, {}, 0, -120).buttons == gi::DOWN);
+  CHECK(input.poll(450, {}, 0, -120).buttons == 0);
+  CHECK(input.poll(480, {}, 0, -120).buttons == 0);
+  CHECK(input.poll(500, {}, 0, 120).buttons == gi::UP);
+  input.context.menu = true;
+  CHECK(input.poll(520).buttons == 0);
+  input.context.menu = false;
+  input.cfg.actions.zoom_by_hold = false;
+  for (u64 i = 0; i < 6; ++i) {
+    CHECK(input.poll(600 + i * 90, {}, 0, i == 0 ? 120 : 0).buttons == gi::UP);
+    CHECK(input.poll(640 + i * 90).buttons == 0);
+  }
+  CHECK(input.poll(1140).buttons == 0);
+}
+
+TEST(neo_short_click_long_hold_and_reload_keep_one_action_per_key) {
+  NeoInput input;
+  input.context.equipped = larp::hle::vehicle::detail::WEAPON_UNARMED_HASH;
+  CHECK(!input.poll(0, {}, BUTTON_LEFT).pressed());
+  CHECK(input.poll(100).buttons == X);
+  CHECK(!input.poll(150).pressed());
+  CHECK(!input.poll(200, {}, BUTTON_LEFT).pressed());
+  CHECK(!input.poll(449, {}, BUTTON_LEFT).pressed());
+  CHECK(input.poll(450, {}, BUTTON_LEFT).right_trigger == 1.0f);
+  CHECK(input.poll(470, {ks('F')}, BUTTON_LEFT).buttons == X);
+  CHECK(!input.poll(500).pressed());
+  input.context.equipped = 0x1234;
+  CHECK(input.poll(600, {ks('F')}).buttons == gi::Y);
+  const auto click = input.poll(660, {}, BUTTON_LEFT);
+  CHECK(click.buttons == 0 && click.right_trigger == 1.0f);
+  const auto aiming = input.poll(700, {}, BUTTON_LEFT | BUTTON_RIGHT);
+  CHECK(aiming.buttons == 0 && aiming.right_trigger == 1.0f && aiming.left_trigger == 1.0f);
+  CHECK(input.poll(720, {ks('R')}).buttons == X);
+  input.cfg.actions.reload_button = RIGHT_SHOULDER;
+  input.cfg.actions.reload_raise = true;
+  CHECK(!input.poll(730).pressed());
+  CHECK(input.poll(800, {ks('R')}).buttons == 0);
+  const auto raised = input.poll(900, {ks('R')});
+  CHECK(raised.buttons == RIGHT_SHOULDER && raised.left_trigger == 1.0f);
+}
+
+TEST(neo_pilot_and_driver_controls_leave_the_camera_still) {
+  NeoInput input;
+  const std::vector<gi::KeyState> keys{ks('I'), ks('L')};
+  using Stick = std::pair<float, float>;
+  CHECK((md::keyboard_right_stick(input.cfg, keys, 0, false, false) == Stick{0.0f, 0.0f}));
+  CHECK((md::keyboard_right_stick(input.cfg, keys, 0, false, true) == Stick{0.0f, 0.0f}));
+  CHECK(buttons_of(input.cfg, {ks('L')}, 0, true) == X);
+  CHECK(buttons_of(input.cfg, {ks(0x09)}, 0, true) == gi::LEFT);
+  CHECK(buttons_of(input.cfg, {ks('H')}, 0, true) == LEFT_STICK);
+  CHECK(fly(input.cfg, {ks('W')}, 0).rt == 1.0f && fly(input.cfg, {ks('W')}, 0).ly == 0.0f);
+  CHECK(fly(input.cfg, {ks('Q')}, 0).buttons == X && fly(input.cfg, {ks('E')}, 0).buttons == B);
+  CHECK(fly(input.cfg, {ks('L')}, 0).lx == 1.0f && fly(input.cfg, {ks('I')}, 0).ly == 1.0f);
+  CHECK(fly(input.cfg, {ks('G')}, 0).buttons == LEFT_STICK);
+  CHECK(fly(input.cfg, {ks(0x20)}, 0).buttons == RIGHT_SHOULDER);
+  auto side = input.cfg;
+  side.flight.gear = {0x05};
+  side.flight.pitch_up = {0x04};
+  side.focus = {0x04, 0x05};
+  side.left_drag.clear();
+  CHECK(fly(side, {}, BUTTON_X1).buttons == LEFT_STICK);
+  const auto pitch = fly(side, {}, md::BUTTON_MIDDLE);
+  CHECK(pitch.buttons == 0 && pitch.ly == -1.0f);
+  const auto rebound = bindings_of("right_stick_up=U\nright_stick_left=none\n");
+  const std::vector<gi::KeyState> up{ks('U'), ks('J')};
+  CHECK((md::keyboard_right_stick(rebound, up, 0, false, false) == Stick{0.0f, 1.0f}));
+}
+
+TEST(neo_profile_reaches_the_pad_and_drops_pending_inputs_on_handoff) {
+  Mocked session(true);
+  md::reset_for_test(controls::resolve_startup(std::nullopt, {}));
+  const std::vector<gi::KeyState> map{ks('M')};
+  CHECK(mouse::mnk_pad(map).buttons == gi::MENU);
+  CHECK(mouse::mnk_pad(map).buttons == 0);
+  mouse::discard_motion();
+  CHECK(mouse::mnk_pad(map).buttons == gi::MENU);
+  const std::vector<gi::KeyState> wheel{ks(0x09), ks('1')};
+  CHECK(mouse::mnk_pad(wheel).buttons == (LEFT_SHOULDER | X));
+  const std::vector<gi::KeyState> move{ks('W'), ks('G'), ks('L'), ks('I')};
+  const auto pad = mouse::mnk_pad(move);
+  CHECK(pad.left_y == controls::DEFAULT_WALK_SCALE && pad.right_x == 0.0f && pad.right_y == 0.0f);
 }

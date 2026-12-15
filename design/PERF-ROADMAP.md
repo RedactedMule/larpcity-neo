@@ -51,11 +51,12 @@ Five findings decide the ranking below.
    24-33, 1% low 17-23. In 7 of the 16 1440p runs the card's use reached or passed the lowest budget the
    system gave during the run (e.g. 6,654 MB used, budget down to 6,541 MB); the budget starts at 7,249 MB
    and falls to 6,430-6,900 MB while the run goes on.
-4. **The longest stalls are single pipeline creations from a cached blob.** Five of 32 runs have a stall of
-   1.8-8.7 s whose log line is "a draw or dispatch waited for its pipeline in play": four with
-   `made_by_this_thread=true` and `from_blob_longest_ms` 1,802-7,689 (the time is inside the driver's
-   creation call, with a valid blob; the others created in the same runs took about 9 ms each), one waiting
-   8.6 s for a worker. `created_in_play_compiled=0` in all: nothing was compiled.
+4. **Five of 32 runs logged pipeline waits of 1.8–8.7 seconds.** Four reported
+   `made_by_this_thread=true` and cumulative `from_blob_longest_ms` values of 1,802–7,689.
+   One waited 8.6 seconds for a worker. The older logs reported `created_in_play_compiled=0`
+   for the tracked title-thread scopes. A worker may still have compiled a pipeline. The
+   cumulative longest duration can belong to an earlier creation. Use per-wait callback
+   timings, where available, to isolate the cost of an accepted blob.
 5. **Other stalls over 1 s** (60 gaps in 32 runs): start-up at t+15 s (ray-tracing set-up, 1.0-1.6 s),
    world entry at t+70-120 s (1.2-2.8 s, every run), and late gaps of 1.2-10 s with no log line, all with
    the card's use within 200-700 MB of its budget (`drive1`: 8.0 s and 10.1 s at 5,549/6,499 and 5,695/6,652

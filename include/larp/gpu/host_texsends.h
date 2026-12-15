@@ -63,6 +63,8 @@ struct TexSendCalls {
   std::vector<texevents::ObjectUpload> (*take_objects)() = nullptr;
   void (*handle_sent)(u64 handle, const HostedRef& hosted) = nullptr;
   std::vector<u64> (*slots_showing)(u64 handle) = nullptr;
+  // A custom slots_showing alone retains the original per-show calls, including repeated handles.
+  std::vector<u64> (*slots_showing_batch)(std::span<const u64> handles) = nullptr;
   // ---- a registry texture (texevents::Hosted) and an upload of a drain ----
   // Hosted::texture(Maker::Drain) (null: none), made, ready, rest, drained, set_sent.
   ID3D12Resource* (*hosted_texture)(const HostedRef& hosted) = nullptr;
@@ -101,6 +103,10 @@ struct TexSendCalls {
                        u32 from_sub) = nullptr;
   // ---- held until the submission finished: host::retire ----
   void (*retire_buffer)(texevents::ResourceRef buffer) = nullptr;
+  // The production path holds distinct upload buffers in one retirement. A custom retire_buffer
+  // alone retains the original per-upload callbacks.
+  void (*retire_buffers)(std::vector<texevents::ResourceRef> unique, usize bytes) = nullptr;
+  u64 (*buffer_width)(ID3D12Resource* buffer) = nullptr;
   void (*retire_host)(std::shared_ptr<resource::HostTexture> host) = nullptr;
   // ---- card_ready ----
   // Host::make_card_work (gpu-host-16a's host_relay.h).

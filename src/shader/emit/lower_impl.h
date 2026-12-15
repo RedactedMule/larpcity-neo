@@ -19,6 +19,7 @@
 #include <string_view>
 #include <tuple>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -97,6 +98,12 @@ template <class F>
     return std::unexpected(e.why);
   }
 }
+
+// All joins rejected during one speculative pass. The caller discards
+// the entire partial module before retrying with those values marked bad.
+struct JoinRetries {
+  std::vector<std::pair<ir::Value, Why>> entries;
+};
 
 // A phi whose incoming value has no DXIL form was read: redo with it missing (Retry).
 // Branches a stripped form left out (by block) with a meeting of the group behind them: redo
@@ -201,14 +208,14 @@ struct Readers {
 };
 
 struct Fixed {
-  std::map<ir::Value, std::pair<usize, usize>> phi_at;
+  ir::ValueMap<std::pair<usize, usize>> phi_at;
   Readers readers;
-  std::map<ir::Value, std::pair<usize, u32>> params;
+  ir::ValueMap<std::pair<usize, u32>> params;
   std::map<std::pair<resource::Site, bool>, const resource::Source*> descriptors;
   std::map<resource::Site, resource::Address> scalar;
   std::map<resource::Site, const io::Export*> exports;
   std::map<resource::Site, const io::Interp*> interps;
-  std::map<ir::Value, usize> def_block;
+  ir::ValueMap<usize> def_block;
   std::vector<std::optional<u8>> round16;
   // `all_lane_blocks`, made at the first attempt that needs it (`whole_blocks`): the Rust's OnceCell.
   std::optional<std::optional<std::vector<bool>>> whole_blocks_cell;
@@ -228,7 +235,20 @@ inline constexpr usize kMaxKnown = 4;
 // is only looked up).
 template <class C>
 struct Walked {
-  std::set<std::pair<ir::Value, std::array<std::optional<C>, kMaxKnown>>> sets;
+  using Key = std::pair<ir::Value, std::array<std::optional<C>, kMaxKnown>>;
+  // (a hash set: only probed and filled, never iterated; C is a (Bool, bool) pair)
+  struct KeyHash {
+    usize operator()(const Key& k) const noexcept {
+      u64 h = static_cast<u64>(k.first.id) * 0x9E37'79B9'7F4A'7C15ull;
+      for (const std::optional<C>& c : k.second) {
+        const u64 x = c ? (static_cast<u64>(c->first.id) << 2 | (c->second ? 2u : 0u) | 1u) : 0u;
+        h = (h ^ x) * 0xC2B2'AE3D'27D4'EB4Full;
+        h ^= h >> 29;
+      }
+      return static_cast<usize>(h);
+    }
+  };
+  std::unordered_set<Key, KeyHash> sets;
 
   // Whether a walk back from join `v` knowing `known` (at most kMaxKnown conditions, as a
   // set) is new, which it records: not when every condition of a set walked from `v` before
@@ -371,23 +391,23 @@ struct Lower {
   const Parts& x_;
   // Values that turned out to have no DXIL form on an earlier attempt.
   const std::map<ir::Value, Why>& bad_;
-  std::map<ir::Value, Why> lane_fail_;
-  std::map<ir::Value, Val> vals_;
-  std::map<ir::Value, V> floats_;
+  ir::ValueMap<Why> lane_fail_;
+  ir::ValueMap<Val> vals_;
+  ir::ValueMap<V> floats_;
   std::vector<std::optional<usize>> block_;
   usize cur_ = 0;
   std::map<std::tuple<usize, bool, structure::Bool>, V> bools_;
   structure::Reordered reordered_;
   usize sift_left_ = 32;  // Cap the extra searches per lowering attempt.
-  std::map<ir::Value, V> lane_bits_;
-  const std::map<ir::Value, std::pair<usize, usize>>& phi_at_;
+  ir::ValueMap<V> lane_bits_;
+  const ir::ValueMap<std::pair<usize, usize>>& phi_at_;
   const Readers& readers_;
-  std::set<ir::Value> stale_;
-  std::map<ir::Value, V> mask_phis_;
+  ir::ValueSet stale_;
+  ir::ValueMap<V> mask_phis_;
   std::vector<std::tuple<V, usize, usize>> pending_masks_;
   std::vector<std::tuple<V, usize, usize>> data_phis_;
   std::set<ir::Value> read_phis_;
-  const std::map<ir::Value, std::pair<usize, u32>>& params_;
+  const ir::ValueMap<std::pair<usize, u32>>& params_;
   std::optional<V> user_data_;
   std::map<u32, UserData> user_reads_;
   std::set<std::pair<u8, u32>> half_views_;
@@ -399,6 +419,8 @@ struct Lower {
   std::optional<std::pair<V, V>> table_cbv(const resource::Source& src, std::optional<u32> end);
   std::set<std::pair<u8, u32>> slot_entries_;
   std::set<std::pair<u8, u32>> halves_only_;
+  std::set<std::tuple<u8, u8, u32>> packed_words_;
+  void index_packed_words();
   std::vector<std::array<u32, 4>> samplers_;
   const std::map<std::pair<resource::Site, bool>, const resource::Source*>& descriptors_;
   const std::map<resource::Site, resource::Address>& scalar_;
@@ -425,7 +447,7 @@ struct Lower {
   bool local_ = false;
   bool local_ok_ = false;
   bool local_any_ = false;
-  std::set<ir::Value> uniform_;
+  ir::ValueSet uniform_;
   // Fixed::whole_blocks_cell.
   std::optional<std::optional<std::vector<bool>>>& whole_blocks_;
   std::map<const resource::Source*, bool> joined_alike_memo_;
@@ -444,23 +466,23 @@ struct Lower {
   const std::map<u8, std::pair<bool, std::optional<u8>>>& half_outputs_;
   MaskData mask_data_ = MaskData::None;
   bool mask_ok_ = false;
-  std::map<ir::Value, std::pair<V, V>> ballots_;
-  std::set<ir::Value> balloting_;
-  const std::map<ir::Value, usize>& def_block_;
+  ir::ValueMap<std::pair<V, V>> ballots_;
+  ir::ValueSet balloting_;
+  const ir::ValueMap<usize>& def_block_;
   usize cur_ir_ = 0;
   std::pair<usize, usize> cur_site_{};
   Made made_of_;
-  std::map<ir::Value, V> made_;
+  ir::ValueMap<V> made_;
   std::vector<std::tuple<V, usize, usize>> made_phis_;
   bool unguarded_ = false;
   usize cur_inst_ = 0;
   made::Made scalars_;
-  std::map<ir::Value, V> free_;
+  ir::ValueMap<V> free_;
   bool free_on_ = false;
   std::vector<std::tuple<V, usize, usize>> free_phis_;
-  std::set<ir::Value> free_bits_;
+  ir::ValueSet free_bits_;
   std::map<usize, std::map<usize, wave::Section>> sections_;
-  std::set<ir::Value> section_out_;
+  ir::ValueSet section_out_;
   std::optional<std::tuple<V, u32, u32>> code_table_;
   std::map<usize, std::pair<V, std::vector<std::pair<V, usize>>>> counters_;
   std::optional<usize> abort_;
@@ -476,8 +498,8 @@ struct Lower {
   std::optional<u32> gone_slot_;
   std::optional<V> gone_own_;
   const std::optional<std::vector<bool>>& every_;
-  std::map<ir::Value, V> quad_live_;
-  std::set<ir::Value> quad_live_on_;
+  ir::ValueMap<V> quad_live_;
+  ir::ValueSet quad_live_on_;
   std::optional<std::optional<std::vector<bool>>> quad_whole_;
   std::optional<V> quad_pos_;
   std::optional<std::optional<std::vector<bool>>> quad_every_;

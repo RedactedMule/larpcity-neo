@@ -11,8 +11,6 @@
 #include "larp/hle/modules/xpackage.h"
 #include "larp/hle/runtime.h"
 
-#include <windows.h>
-
 namespace larp::hle::xstore {
 
 namespace {

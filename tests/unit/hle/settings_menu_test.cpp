@@ -311,6 +311,20 @@ TEST(settings_menu_closing_swallow_ignores_unrelated_keys_and_holds_a_chord) {
   CHECK(chord.active(0, kView, {}, at_1s));
   CHECK(!chord.active(0, 0, {}, at_1s + milliseconds(50)));
   CHECK(!chord.active(menu::TOGGLE, kView | kMenu, {}, t0 + SWALLOW_MAX));
+  // Upstream 9b634899 (#3646): the stick held the same way on both sides of
+  // closing does not extend the block once the digital closer is let go; a
+  // D-pad or arrow-key Left still blocks until it releases.
+  constexpr u32 kB = 0x8, kDpadLeft = 0x100;  // gameinput::B, gameinput::LEFT
+  const Swallow stick = Swallow::start(menu::BACK | menu::LEFT, kB, {}, t0);
+  CHECK(stick.active(menu::BACK | menu::LEFT, kB, {}, t1));
+  CHECK(!stick.active(menu::LEFT, 0, {}, t1));
+  const Swallow dpad = Swallow::start(menu::LEFT, kDpadLeft, {}, t0);
+  CHECK(dpad.active(menu::LEFT, kDpadLeft, {}, t1));
+  CHECK(!dpad.active(menu::LEFT, 0, {}, t1));
+  const u8 arrow_left[] = {0x25};
+  const Swallow arrow = Swallow::start(menu::LEFT, 0, arrow_left, t0);
+  CHECK(arrow.active(menu::LEFT, 0, arrow_left, t1));
+  CHECK(!arrow.active(menu::LEFT, 0, {}, t1));
   // A stuck key: over at the deadline.
   const Swallow key = Swallow::start(menu::TOGGLE, 0, f10, t0);
   CHECK(key.active(menu::TOGGLE, 0, f10, t0 + milliseconds(1000)));
@@ -360,11 +374,11 @@ TEST(settings_menu_f10_opens_the_classic_panel_on_the_picture_page) {
   CHECK(text_at(p.rows[kFirstOption], 2) == "Language");
   CHECK(text_at(p.rows[kFirstOption], 34) == "default (auto)");
   CHECK(p.rows[17].band == Band::Rule);
-  CHECK(text_at(p.rows[kAbout], 1) ==
-        "Display language for the menu, performance overlay and advisor. Takes");
-  CHECK(text_at(p.rows[kAbout + 1], 1) == "effect immediately.");
-  CHECK((p.rows[kEffect].spans == std::vector<Span>{{1, "Takes effect at once.", Tone::Now}}));
-  CHECK((p.rows[kEffect + 1].spans == std::vector<Span>{{1, "", Tone::Now}}));
+  CHECK(text_at(p.rows[kFirstOption], 60) == "unavailable");
+  CHECK(text_at(p.rows[kAbout], 1) == "The menu is available in English only.");
+  CHECK(text_at(p.rows[kAbout + 1], 1).empty());
+  CHECK((p.rows[kEffect].spans == std::vector<Span>{{1, "Saving this choice has no effect in this build.", Tone::Fixed}}));
+  CHECK((p.rows[kEffect + 1].spans == std::vector<Span>{{1, "", Tone::Fixed}}));
   CHECK(p.rows[23].band == Band::Rule);
   CHECK((p.rows[kHints].spans == std::vector<Span>{{1,
                                                     "Up/Down move   Left/Right page   A/Enter change   B/Esc close   "
@@ -385,6 +399,27 @@ TEST(settings_menu_f10_opens_the_classic_panel_on_the_picture_page) {
   CHECK(span_at(p.rows[kFirstOption + picture_index("upscaler")], 60) == nullptr);
   CHECK(text_at(p.rows[kFirstOption + picture_index("upscaler_mode")], 34) == "default (performance)");
   CHECK(text_at(p.rows[kFirstOption + picture_index("upscaler_mode")], 60) == "next start");
+}
+
+TEST(settings_menu_reports_unavailable_choices_without_discarding_them) {
+  Loaded m("language = de\nframe_generator = fsr\n");
+  (void)m.press(menu::TOGGLE);
+  REQUIRE(g_panel.has_value());
+  CHECK(text_at(g_panel->rows[kFirstOption], 34) == "Deutsch");
+  CHECK(text_at(g_panel->rows[kFirstOption], 60) == "unavailable");
+  m.presses(menu::DOWN, picture_index("frame_generator"));
+  REQUIRE(selected_row(*g_panel) != nullptr);
+  CHECK(text_at(*selected_row(*g_panel), 60) == "now");
+  (void)m.press(menu::CONFIRM);
+  (void)m.press(menu::RIGHT);  // MVFG is absent on this test layer.
+  CHECK(text_at(*selected_row(*g_panel), 60) == "unavailable");
+  CHECK(text_at(g_panel->rows[kEffect], 1) == "Saving this choice has no effect in this build.");
+  (void)m.press(menu::LEFT);
+  CHECK(text_at(*selected_row(*g_panel), 60) == "now");
+  (void)m.press(menu::RIGHT);
+  (void)m.press(menu::CONFIRM);
+  CHECK(text_at(*selected_row(*g_panel), 60) == "unavailable");
+  CHECK(read(m.path) == "language = de\nframe_generator = mvfg\n");
 }
 
 TEST(settings_menu_cursor_moves_wraps_scrolls_and_repeats) {
@@ -444,6 +479,48 @@ TEST(settings_menu_cursor_moves_wraps_scrolls_and_repeats) {
   (void)menu::detail::input_at(0, 0, {}, t0 + milliseconds(450));
   (void)menu::detail::input_at(0, 0, {}, t0 + milliseconds(2000));
   CHECK(text_at(g_panel->rows[1], 66) == std::format("4/{}", count));
+}
+
+TEST(settings_menu_does_not_replace_a_file_that_was_unreadable_at_load) {
+  constexpr std::string_view original = "; keep this comment\n[picture]\nresolution = 2560x1440\n";
+  Loaded m(original);
+  const HANDLE held = CreateFileW(m.path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  REQUIRE(held != INVALID_HANDLE_VALUE);
+  settings::load(m.path);
+  CloseHandle(held);
+  // The file can be replaced now. Neither the shortcut nor F10 should write defaults over it.
+  (void)m.press(menu::FIRST_PERSON);
+  CHECK(g_first_person && read(m.path) == original);
+  g_reflex.clear();
+  (void)m.press(menu::TOGGLE);
+  m.presses(menu::DOWN, picture_index("reflex"));
+  (void)m.press(menu::CONFIRM);
+  (void)m.press(menu::RIGHT);
+  (void)m.press(menu::CONFIRM);
+  REQUIRE(g_panel.has_value());
+  CHECK(text_at(g_panel->rows[kStatus], 1).find("unreadable at startup") != std::string::npos);
+  CHECK(read(m.path) == original);
+  CHECK(g_reflex == std::vector<u8>{0});  // A live setting still works in memory.
+  (void)m.press(menu::PREV_PAGE);
+  (void)m.press(menu::CONFIRM);
+  CHECK(text_at(g_panel->rows[kStatus], 1).find("unreadable at startup") != std::string::npos);
+  CHECK(read(m.path) == original);
+}
+
+TEST(settings_menu_reports_an_unsaved_live_change) {
+  Loaded m("reflex = default\n");
+  auto blocked = m.path;
+  blocked.replace_extension(L"ini.new");
+  REQUIRE(std::filesystem::create_directory(blocked));
+  (void)m.press(menu::TOGGLE);
+  m.presses(menu::DOWN, picture_index("reflex"));
+  (void)m.press(menu::CONFIRM);
+  (void)m.press(menu::RIGHT);
+  (void)m.press(menu::CONFIRM);
+  REQUIRE(g_panel.has_value());
+  CHECK(text_at(g_panel->rows[kStatus], 1).starts_with("Not saved."));
+  CHECK(read(m.path) == "reflex = default\n");
+  CHECK(g_reflex == std::vector<u8>{0});
 }
 
 TEST(settings_menu_a_change_is_written_to_the_file_and_given_to_the_layer) {
@@ -579,6 +656,81 @@ TEST(settings_menu_an_option_fixed_by_the_environment_is_not_changed) {
   _putenv_s("LARP_REFLEX", "");
 }
 
+TEST(settings_menu_identifies_the_builtin_neo_layout) {
+  const auto built_in = hle::gameinput::controls::resolve_startup(std::nullopt, {});
+  hle::gameinput::mouse::detail::reset_for_test(built_in);
+  Loaded m("");
+  (void)m.press(menu::TOGGLE);
+  (void)m.press(menu::NEXT_PAGE);
+  REQUIRE(g_panel.has_value() && g_panel->rows.size() == kRows);
+  CHECK(text_at(g_panel->rows[kFirstOption], 34) == "Neo (built-in)");
+  CHECK(text_at(g_panel->rows[kFirstOption], 60) == "built-in");
+  hle::gameinput::mouse::detail::reset_for_test(hle::gameinput::controls::Controls{});
+}
+
+TEST(settings_menu_driving_distinguishes_a_request_from_active_controls) {
+  namespace controls = hle::gameinput::controls;
+  namespace mouse = hle::gameinput::mouse;
+  const auto file = controls::parse_ini("enabled=1\nkeyboard_driving=1\n");
+  const auto expect_state = [](const controls::Controls& c, std::string_view value) {
+    mouse::detail::reset_for_test(c);
+    Loaded m("");
+    (void)m.press(menu::TOGGLE, {0x79});
+    (void)m.press(menu::NEXT_PAGE);
+    m.presses(menu::DOWN, 6);
+    REQUIRE(g_panel.has_value() && g_panel->rows.size() == kRows);
+    CHECK(text_at(g_panel->rows[kFirstOption + 6], 34) == value);
+    CHECK(mouse::keyboard_driving_wanted() == c.keyboard_driving);
+  };
+  controls::Env pad;
+  pad.controls = "pad";
+  pad.keyboard_driving = "0";
+  const auto disabled = controls::resolve_startup(file, pad);
+  CHECK(!disabled.enabled && disabled.keyboard_driving);
+  expect_state(disabled, "off (input disabled)");
+  // The unit test has no title or installed vehicle hooks.
+  expect_state(controls::resolve_startup(file, {}), "unavailable this run");
+  expect_state(controls::resolve_startup(controls::parse_ini("keyboard_driving=0"), {}), "off");
+  mouse::detail::reset_for_test(controls::Controls{});
+}
+
+TEST(settings_menu_shadow_action_changes_only_the_five_switches_on_confirm) {
+  constexpr std::string_view original =
+      "; keep this comment\n[picture]\nresolution = 2560x1440\n[untested]\nshadow_grass_shadows = high\n"
+      "rt_local_shadows = high\nrt_dynamic_shadows = on ; moving\n";
+  Loaded m(original);
+  (void)m.press(menu::TOGGLE);
+  (void)m.press(menu::PREV_PAGE);
+  REQUIRE(g_panel.has_value());
+  CHECK(text_at(g_panel->rows[kFirstOption], 2) == "Turn off five shadow effects");
+  CHECK(read(m.path) == original);
+  (void)m.press(menu::CONFIRM);
+  const auto changed = read(m.path);
+  for (const auto key : {"rt_lod_light_shadows", "rt_dynamic_shadows", "shadow_alpha_tinted_shadows",
+                         "shadow_long_shadows", "shadow_particle_shadows"})
+    CHECK(changed.find(std::string(key) + " = off") != std::string::npos);
+  CHECK(changed.find("; keep this comment\n[picture]\nresolution = 2560x1440") != std::string::npos);
+  CHECK(changed.find("shadow_grass_shadows = high") != std::string::npos);
+  CHECK(changed.find("rt_local_shadows = high") != std::string::npos);
+  CHECK(changed.find("rt_dynamic_shadows = off ; moving") != std::string::npos);
+  (void)m.press(menu::CONFIRM);
+  CHECK(read(m.path) == changed);
+}
+
+TEST(settings_menu_shadow_action_keeps_the_previous_file_if_the_save_fails) {
+  constexpr std::string_view original = "[untested]\nrt_dynamic_shadows = on\n";
+  Loaded m(original);
+  auto blocked = m.path;
+  blocked.replace_extension(L"ini.new");
+  REQUIRE(std::filesystem::create_directory(blocked));
+  (void)m.press(menu::TOGGLE);
+  (void)m.press(menu::PREV_PAGE);
+  (void)m.press(menu::CONFIRM);
+  REQUIRE(g_panel.has_value());
+  CHECK(text_at(g_panel->rows[kStatus], 1).starts_with("Not saved."));
+  CHECK(read(m.path) == original);
+}
+
 TEST(settings_menu_pages_and_the_controls_tab) {
   hle::gameinput::controls::Controls c;
   c.profile = hle::gameinput::controls::Profile::Custom;
@@ -615,7 +767,7 @@ TEST(settings_menu_pages_and_the_controls_tab) {
   usize untested = 0;
   for (const gs::Setting& s : gs::SETTINGS)
     if (s.page == gs::Page::Untested) ++untested;
-  CHECK(text_at(g_panel->rows[1], 66) == std::format("1/{}", untested));
+  CHECK(text_at(g_panel->rows[1], 66) == std::format("1/{}", untested + 1));
   (void)m.press(menu::NEXT_PAGE);
   CHECK(text_at(g_panel->rows[0], 39) == "[Picture]");
   (void)m.press(menu::PREV_PAGE);

@@ -150,13 +150,16 @@ enum class FormatCount : u8 { OtherFamily, Views, LeftShape, LeftNotCastable };
 // read back.
 class Shifts {
  public:
-  // Over the table mapped at `card`: kSlotStridesCount dwords of zero.
-  explicit Shifts(u32* card);
+  // The mapping holds kSlotStridesCount zeroed dwords. Null keeps just the CPU mirror.
+  Shifts(u32* card, Kept buffer);
   Shifts(const Shifts&) = delete;
   Shifts& operator=(const Shifts&) = delete;
 
  private:
+  friend class HostHeap;
   friend void write_shift(const Shifts* shifts, u32 index, u32 shift) noexcept;
+  // A stage region may retain this mapping after the host heap is gone.
+  Kept buffer_;
   u32* card_;
   // The shift each dword holds (0, 4, 8 or 12).
   std::unique_ptr<std::atomic<u8>[]> held_;
@@ -186,8 +189,8 @@ struct HostHooks {
   bool (*heapfeed_copy_holding)(u64 base, u64 width) = nullptr;  // copy_holding(..).is_some()
   Shadow (*heapfeed_copy)(u64 at, u64 len) = nullptr;            // copy_holding(..): the fed heap's copy
   bool (*heapfeed_holds)(u64 at, u64 len) = nullptr;
-  // --- byteviews.rs: srv(device, buffer, desc, bytes, at); null: by element ---
-  void (*byteviews_srv)(ID3D12Device* device, ID3D12Resource* buffer, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+  // --- byteviews.rs: false on refusal (do not use the old descriptor); null: by element ---
+  bool (*byteviews_srv)(ID3D12Device* device, ID3D12Resource* buffer, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                         u64 bytes, usize at) = nullptr;
   // --- shadow.rs ---
   Shadow (*shadow_found)(u64 address, u64 len) = nullptr;  // shadow::found
@@ -266,9 +269,11 @@ struct RawWindow {
   friend constexpr bool operator==(const RawWindow&, const RawWindow&) = default;
 };
 [[nodiscard]] std::optional<RawWindow> raw_window(u64 offset, u64 first, u32 count, u32 element) noexcept;
-// Whether the host accepts a buffer view with these fields of a buffer of
-// `width` bytes (it removes the device for one it does not).
+// Size, alignment and layout of the view. A typed view also needs buffer_support_ok.
 [[nodiscard]] bool buffer_view_ok(u32 format, u64 first, u32 count, u32 stride, bool raw, u64 width) noexcept;
+// A typed SRV needs buffer support. For typed UAVs the Windows runtime also requires typed UAV support.
+// On vkd3d-proton the latter bit describes storage images, not storage texel buffers.
+[[nodiscard]] bool buffer_support_ok(u32 support, bool uav, bool wine) noexcept;
 // How many of `count` elements of `element` bytes from `first` on lie in
 // `width` bytes; a view with no element inside keeps its count.
 [[nodiscard]] u32 elements_inside(u64 first, u32 count, u64 element, u64 width) noexcept;
@@ -574,13 +579,20 @@ enum class Channels : u8 {
 struct MadeView {
   Kept kept;
   u32 shift = 0;
+  // An explicit view's matching null, captured while the descriptor is known.
+  u8 release_kind = kNullKindOther;
 };
 // Makes the host descriptor for `view` at `at` (a CPU descriptor handle);
-// none if it cannot.
-[[nodiscard]] std::optional<MadeView> make(const View& view, usize at);
+// none if it cannot. Staging can ask for the exact buffer copy used to
+// make the descriptor. The output stays empty for other views.
+[[nodiscard]] std::optional<MadeView> make(const View& view, usize at, BufferCopy* owner = nullptr);
 // A null view of the kind `view` is, for a slot whose view the host cannot
 // make. Writes to it are dropped, reads give zeros.
 void null_for(const View& view, usize at);
+// null_for, for a staging slot whose view ended (upstream larp #5145): the
+// title object `view` names may be freed already, so whether it is a buffer is
+// asked of `resource`, the host resource the slot still holds.
+void null_for_retired(const View& view, usize at, ID3D12Resource* resource);
 // A view that reads zeros, for slots whose view the host cannot make.
 void null_view(usize at);
 
@@ -642,10 +654,16 @@ class HostHeap {
   [[nodiscard]] std::optional<u64> strides_gpu() const noexcept;
   [[nodiscard]] std::optional<u64> shifts_gpu() const noexcept;
   [[nodiscard]] ID3D12Resource* strides_buffer() const noexcept { return strides_.get(); }
-  [[nodiscard]] ID3D12Resource* shifts_buffer() const noexcept { return shifts_buffer_.get(); }
+  [[nodiscard]] ID3D12Resource* shifts_buffer() const noexcept { return shifts_ ? shifts_->buffer_.get() : nullptr; }
   // Host slot `index` now holds a view that begins `shift` bytes before the
   // console's view it was made from.
   void set_shift(u32 index, u32 shift) const noexcept;
+  // Only for the final slot of a list entry held through submission.
+  // Read its CPU mirror, never the write-combined upload allocation.
+  [[nodiscard]] u8 held_shift(u32 index) const noexcept {
+    if (!shifts_ || index >= kSlotStridesCount) return 0;
+    return shifts_->held_[index].load(std::memory_order_relaxed);
+  }
   // Makes host slot `index` (title slot `handle`) null again if it shows
   // `texture`, at the end of its linger. True if it did.
   bool unmake_shown(u32 index, u64 handle, ID3D12Resource* texture) const;
@@ -671,8 +689,8 @@ class HostHeap {
   // Makes slot `index` (as make_held) a null view of the kind `view` is.
   void make_null_for(u32 index, const View& view) const;
   // Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes of
-  // `buffer` from byte `offset` (a multiple of 16), or one that reads zeros.
-  void raw_at(u32 index, ID3D12Resource* buffer, u64 offset, u64 len) const;
+  // `buffer` from byte `offset` (a multiple of 16). False if unavailable or replaced by zeros.
+  bool raw_at(u32 index, ID3D12Resource* buffer, u64 offset, u64 len) const;
   void null_raw_at(u32 index) const;
   // The same as raw unordered access views.
   void raw_uav_at(u32 index, ID3D12Resource* buffer, u64 offset, u64 len) const;
@@ -696,6 +714,7 @@ class HostHeap {
   HostHeap() = default;
   void fill_null(i32 kind, u32 total) const;
   void unmake(u32 index) const;
+  void remember_dynamic(u32 index, u8 kind) const noexcept;
   [[nodiscard]] std::mutex& made_lock(u32 index) const noexcept;
   void note_buffer(u32 index, const View* view) const;
   [[nodiscard]] bool held_by_lists(u32 index) const noexcept { return index >= count_; }
@@ -732,6 +751,8 @@ class HostHeap {
   std::unique_ptr<std::atomic<u64>[]> made_;
   // Per slot, the null descriptor kind it holds (under the same lock), so
   // buffer views written again and again skip making the same null again.
+  // The tail [count_, count_ + dynamic_) records the null kind to restore on
+  // release. No title pointers, descriptor copies or extra allocations per slot.
   std::unique_ptr<std::atomic<u8>[]> null_kind_;
   // The host resource each slot views, held while the slot does: shaders
   // index heaps directly, so a slot the title has not rewritten since it
@@ -760,7 +781,6 @@ class HostHeap {
   u32 strides_held_count_ = 0;
   // View heaps: the bytes by which the raw buffer view at each host slot
   // begins before the console's view it was made from.
-  Kept shifts_buffer_;
   u64 shifts_gpu_ = 0;
   std::shared_ptr<Shifts> shifts_;
   // Title slots holding buffer views, and of those and of the slots that
@@ -780,6 +800,8 @@ class HostHeap {
 void install() noexcept;
 
 namespace detail {
+// Tests: the UAV null reconstructed from a dynamic slot's release kind.
+[[nodiscard]] std::optional<std::array<u32, 10>> released_uav_words(const std::array<u32, 10>& desc);
 // Tests: the limit is probed again, and the heaps' ranges forgotten.
 void reset() noexcept;
 }  // namespace detail

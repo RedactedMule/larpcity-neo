@@ -6,6 +6,9 @@
 #include <mutex>
 
 #include "larp/core/log.h"
+#include "larp/core/platform.h"
+#include "larp/gpu/perf_flags.h"
+#include "larp/gpu/producer_bins.h"
 #include "larp/gpu/fence.h"
 #include "larp/gpu/list.h"
 #include "larp/gpu/queue.h"
@@ -38,6 +41,14 @@ bool times() {
 // Draws and dispatches recorded, and ExecuteCommandLists begun, in each
 // millisecond after the title's present.
 std::array<std::array<std::atomic<u64>, kSlices>, 2> g_after_present{};
+detail::ProducerBins g_workers;
+
+// Select once per timed thread. An untimed draw takes the original return
+// path without consulting the environment or claiming a slot.
+detail::ProducerBins::Row* producer_row() {
+  thread_local auto* const row = perf_flags::producer_times() ? &g_workers.acquire(thread::current_id()) : nullptr;
+  return row;
+}
 
 // When the title's last present began, in nanoseconds since `now`'s first
 // call.
@@ -144,6 +155,10 @@ void happened(Then what) {
   const u64 at = now();
   const u64 present = g_present_at.load(kRelaxed);
   const u64 ms = (at > present ? at - present : 0) / 1'000'000;
+  if (auto* row = producer_row()) {
+    row->add(what, ms);
+    return;
+  }
   g_after_present[static_cast<usize>(what)][static_cast<usize>(std::min<u64>(ms, kSlices - 1))].fetch_add(1, kRelaxed);
 }
 
@@ -233,6 +248,27 @@ void report(f64 frames) {
   std::array<u64, kSlices> executes{};
   for (usize i = 0; i < kSlices; ++i) draws[i] = g_after_present[0][i].exchange(0, kRelaxed);
   for (usize i = 0; i < kSlices; ++i) executes[i] = g_after_present[1][i].exchange(0, kRelaxed);
+  if (g_workers.issued.load(kRelaxed)) {
+    using Bins = detail::ProducerBins;
+    // Finish collecting counters before formatting any lines. The original
+    // histogram and the per-thread breakdown come from the same exchanges.
+    struct Worker { usize slot; u32 id; Bins::Parts parts; };
+    std::vector<Worker> active;
+    active.reserve(Bins::kWorkers + 1);
+    g_workers.take(draws, executes, [&](usize slot, u32 id, const Bins::Parts& parts) {
+      active.push_back({slot, id, parts});
+    });
+    if (!active.empty()) {
+      u64 draw_total = 0, execute_total = 0;
+      for (const auto& w : active) {
+        for (const auto n : w.parts[0]) draw_total += n;
+        for (const auto n : w.parts[1]) execute_total += n;
+        log_text(Level::Info, kModule, Bins::line(frames, w.slot, w.id, w.parts));
+      }
+      log_text(Level::Info, kModule, std::format(
+          "producer totals over {:.0f} frames rows={} draws={} executes={}", frames, active.size(), draw_total, execute_total));
+    }
+  }
   if (const auto line = detail::slices_line(draws, executes, frames)) log_text(Level::Info, kModule, *line);
 
   std::array<std::array<u64, 3>, kCalls> calls{};
@@ -343,6 +379,7 @@ std::optional<std::string> frame_line(const std::array<std::array<u64, 3>, kCall
 }
 
 void reset() {
+  g_workers.clear_counts();
   for (auto& row : g_after_present)
     for (auto& c : row) c.store(0, kRelaxed);
   g_present_at.store(0, kRelaxed);
@@ -395,7 +432,7 @@ std::vector<std::pair<uptr, PlaceSums>> place_sums() {
 }
 
 u64 happened_total(Then what) noexcept {
-  u64 total = 0;
+  u64 total = g_workers.total(what);
   for (const auto& c : g_after_present[static_cast<usize>(what)]) total += c.load(kRelaxed);
   return total;
 }

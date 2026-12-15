@@ -37,6 +37,7 @@
 #include "larp/gpu/object.h"
 #include "larp/gpu/pageable.h"
 #include "larp/gpu/query.h"
+#include "larp/gpu/owner_mutex.h"
 #include "larp/gpu/queue.h"
 #include "larp/gpu/resource.h"
 
@@ -94,6 +95,40 @@ struct Barrier {
   u64 last;
 };
 static_assert(sizeof(Barrier) == 32);
+
+// What a resource of a legacy aliasing or unordered access barrier is on the host: the resource named (null: every
+// one), and what keeps it there, a depth texture's colour twin or a texture of the layer's own (neither: a title
+// texture, which enhanced barriers alone name).
+struct LegacyNamed {
+  This named = nullptr;
+  std::shared_ptr<resource::Twin> twin;
+  std::shared_ptr<resource::HostTexture> owned;
+};
+
+// The legacy aliasing (kind 1) or unordered access (kind 2) barrier `b` on host resources, or none if it names a
+// resource the host does not have. `resolve(resource, prefer_twin)` -> std::optional<LegacyNamed>;
+// `hold_twin(twin)` and `hold_owned(texture)` keep what the barrier names until the list is reset, so that a title
+// that lets go of the texture before the list runs does not free it. Both resources of an aliasing barrier are
+// resolved before either is held: a barrier that is not recorded holds nothing (upstream larp #4011).
+template <class Resolve, class HoldTwin, class HoldOwned>
+[[nodiscard]] std::optional<Barrier> legacy_barrier(const Barrier& b, Resolve&& resolve, HoldTwin&& hold_twin,
+                                                    HoldOwned&& hold_owned) {
+  if (b.kind != 1 && b.kind != 2) return std::nullopt;
+  std::optional<LegacyNamed> first;
+  std::optional<LegacyNamed> second;
+  if (b.first != nullptr && !(first = resolve(b.first, b.kind == 2))) return std::nullopt;
+  if (b.kind == 1 && b.second != 0 && !(second = resolve(reinterpret_cast<This>(static_cast<uptr>(b.second)), false)))
+    return std::nullopt;
+  const auto hold = [&](LegacyNamed& n) {
+    if (n.twin != nullptr) hold_twin(std::move(n.twin));
+    if (n.owned != nullptr) hold_owned(std::move(n.owned));
+    return n.named;
+  };
+  Barrier out = b;
+  if (first) out.first = hold(*first);
+  if (second) out.second = reinterpret_cast<u64>(hold(*second));
+  return out;
+}
 
 // A copy location as titles pass it, laid out as the host's: a resource,
 // then a subresource index (type 0) or a placed footprint (type 1).
@@ -160,7 +195,7 @@ Hresult create_list_x(This device, const ListDesc* desc, This allocator, This pi
 struct Recording {
   const HostList* host = nullptr;
   RecordState* state = nullptr;
-  std::unique_lock<std::mutex> lock;
+  std::unique_lock<OwnerMutex> lock;
 };
 // with_state: of a title list of ours, if there is a host GPU.
 [[nodiscard]] std::optional<Recording> state_of(This self);
@@ -188,8 +223,8 @@ bool copy_into_block(This self, This resource, u32 subresource, ID3D12Resource* 
 // ---- Submissions (the queue's side; QueueHooks' list entries) ----
 
 // The submission of `lists` has run: each gives its descriptor tables' slots
-// back (State::tables_done). A list cut at waits keeps them: its state goes
-// with its last part.
+// back (State::tables_done). A list cut at waits keeps them until all
+// submissions using the recording have finished or been discarded.
 void tables_done(std::span<const This> lists);
 // Whether list `self` recorded a wait for a memory value (with waits cut
 // into lists).
@@ -204,8 +239,8 @@ void tables_done(std::span<const This> lists);
 // each list a closed host list for its next reset, as detach does. What
 // comes back is in the order the queue runs it: a new entry starts at every
 // part that has waits; host lists without waits join the entry before them.
-// The list's upload memory and draw state (its dynamic descriptor slots) go
-// with its last part, which runs last.
+// Each independent submission holds the recording's upload memory and draw
+// state (its dynamic descriptor slots), even if a later part is discarded.
 // shortcut: a list the submission names a second time runs again only if it
 // has no wait and its host lists are in the entry being filled; otherwise
 // the second naming is dropped (logged once).
@@ -290,6 +325,9 @@ struct ListHooks {
   bool (*host_list_uses)(const HostList* list, This resource, const std::shared_ptr<resource::HostTexture>& copy,
                          u32 wanted) = nullptr;
   void (*host_list_keep)(const HostList* list, ID3D12Resource* object) = nullptr;
+  // HostList::holds_twin and HostList::hold: kept until the list is reset.
+  void (*host_list_holds_twin)(const HostList* list, const std::shared_ptr<resource::Twin>& twin) = nullptr;
+  void (*host_list_hold)(const HostList* list, std::shared_ptr<void> thing) = nullptr;
   void (*host_list_defer_copy)(const HostList* list, u8* dst, const u8* src, usize len, StepFrom from) = nullptr;
   void (*host_list_defer_fill)(const HostList* list, u8* dst, const u8* src, usize len, StepFrom from) = nullptr;
   // `buffer`: a reference handed to the list. `rows`: the bytes of a row, the rows, the title's pitch.
@@ -390,6 +428,12 @@ struct ListHooks {
 };
 void set_list_hooks(const ListHooks& hooks) noexcept;
 [[nodiscard]] ListHooks list_hooks() noexcept;
+// The active table is immutable. Keep the owning copy above for installers.
+// A snapshot stays valid when another thread publishes a new table.
+[[nodiscard]] const ListHooks& list_hooks_view() noexcept;
+// The standard callback and the dispatch shared by recording and drawing.
+[[nodiscard]] ID3D12GraphicsCommandList* direct_host_commands(const HostList* list);
+[[nodiscard]] ID3D12GraphicsCommandList* host_commands(const HostList* list);
 
 // Installs the lists into the queues (QueueHooks' list entries), keeping the
 // other hooks.

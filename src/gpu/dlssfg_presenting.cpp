@@ -8,6 +8,7 @@
 #include <format>
 #include <functional>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
@@ -128,6 +129,8 @@ Presenting::Presenting(Presenting&& o) noexcept
       feature(std::move(o.feature)),
       refused(o.refused),
       retiring(std::move(o.retiring)),
+      retained(std::move(o.retained)),
+      retained_back(std::exchange(o.retained_back, nullptr)),
       waiting(std::move(o.waiting)),
       last(o.last),
       interval(o.interval),
@@ -154,6 +157,8 @@ Presenting& Presenting::operator=(Presenting&& o) noexcept {
     feature = std::move(o.feature);
     refused = o.refused;
     retiring = std::move(o.retiring);
+    retained = std::move(o.retained);
+    retained_back = std::exchange(o.retained_back, nullptr);
     waiting = std::move(o.waiting);
     last = o.last;
     interval = o.interval;
@@ -172,24 +177,38 @@ Presenting& Presenting::operator=(Presenting&& o) noexcept {
 Presenting::~Presenting() { let_go(); }
 
 // The Rust's drop: the fields in their order, each vector's elements in theirs.
-void Presenting::let_go() noexcept {
-  release_object(std::exchange(swap_chain, nullptr));
-  release_object(std::exchange(fence, nullptr));
-  for (OwnList& l : lists) {
+void Presenting::let_go(std::unique_lock<std::mutex>* held) noexcept {
+  // Detach while locked. Moving the whole presenter would move its deque,
+  // which can allocate even when empty. A draining owner cannot be reused.
+  auto* const back = std::exchange(retained_back, nullptr);
+  auto capture = std::move(retained);
+  void* const chain = std::exchange(swap_chain, nullptr);
+  void* const done = std::exchange(fence, nullptr);
+  auto commands = std::move(lists);
+  auto pics = std::move(pictures);
+  auto generator = std::move(feature);
+  auto pending = std::move(retiring);
+  refused.reset();
+  waiting.clear();
+  if (held) held->unlock();
+  release(back);
+  capture.reset();
+  release_object(chain);
+  release_object(done);
+  for (OwnList& l : commands) {
     OwnList gone = std::move(l);
   }
-  lists.clear();
-  pictures.reset();
-  feature.reset();
-  refused.reset();
-  for (std::pair<u64, std::shared_ptr<void>>& r : retiring) r.second.reset();
-  retiring.clear();
-  waiting.clear();
+  commands.clear();
+  pics.reset();
+  generator.reset();
+  for (auto& r : pending) r.second.reset();
+  if (held) held->lock();
 }
 
 void Presenting::land() {
   if (!card_times()) return;
   const u64 finished = completed(fence);
+  if (calls().fence_completed && finished == ~u64{0}) return;
   std::vector<u64> sents;
   sents.reserve(lists.size());
   for (const OwnList& l : lists) sents.push_back(l.sent);
@@ -198,18 +217,28 @@ void Presenting::land() {
 
 bool Presenting::run(const char* name,
                      const std::function<void(ID3D12GraphicsCommandList*, cardzones::OwnerLanded&)>& record) {
+  auto& state = detail::presenting_state();
+  if (state.draining.load(std::memory_order_relaxed)) return false;
   const u64 finished = completed(fence);
+  if ((calls().fence_completed && finished == ~u64{0}) || (!calls().fence_completed && sent)) {
+    defer_release(DeferredReason::Fence);
+    return false;
+  }
   {
-    // retain: what is let go, in order.
-    std::vector<std::pair<u64, std::shared_ptr<void>>> kept;
-    for (std::pair<u64, std::shared_ptr<void>>& r : retiring) {
-      if (r.first > finished) {
-        kept.push_back(std::move(r));
+    // Compact in place. A growing temporary could drop retained resources
+    // on allocation failure partway through the transfer.
+    usize kept = 0;
+    for (usize i = 0; i < retiring.size(); ++i) {
+      if (retiring[i].first <= finished) {
+        retiring[i].second.reset();
       } else {
-        r.second.reset();
+        if (kept != i) retiring[kept] = std::move(retiring[i]);
+        ++kept;
       }
     }
-    retiring = std::move(kept);
+    retiring.resize(kept);
+    // Reserve before Execute for the captures and a replaced feature (or a panel).
+    retiring.reserve(kept + 2);
   }
   // (Behind the fence's reading: the list taken below has landed.)
   land();
@@ -250,6 +279,8 @@ bool Presenting::run(const char* name,
     index = lists.size() - 1;
   }
   OwnList& own = lists[*index];
+  DeferredReason uncertain = DeferredReason::None;
+  i32 signal_hr = 0;
   const std::expected<void, std::string> ran = [&]() -> std::expected<void, std::string> {
     if (std::expected<void, std::string> r = calls().reset_allocator ? calls().reset_allocator(own.allocator)
                                                                      : no_device();
@@ -267,12 +298,28 @@ bool Presenting::run(const char* name,
     if (std::expected<void, std::string> r = calls().close_list ? calls().close_list(own.list) : no_device(); !r) {
       return r;
     }
-    return calls().run_own ? calls().run_own(own.list, fence, sent + 1) : no_device();
+    if (!calls().run_own) return no_device();
+    try {
+      RunResult result = calls().run_own(own.list, fence, sent + 1);
+      if (result.clock_failed) ++state.recovery_errors;
+      if (result.state == Submission::NotSubmitted) return std::unexpected(std::move(result.error));
+      if (result.state == Submission::Uncertain) {
+        uncertain = DeferredReason::Signal;
+        signal_hr = result.signal_hr;
+      }
+    } catch (const std::bad_alloc&) {
+      // A callback can allocate after Execute but before Signal.
+      // We cannot prove this command list was never submitted.
+      uncertain = DeferredReason::Allocation;
+    }
+    return {};
   }();
   if (ran) {
-    sent += 1;
-    own.sent = sent;
-    return true;
+    own.sent = ++sent;
+    if (uncertain == DeferredReason::None) return true;
+    ++state.uncertain_submissions;
+    defer_release(uncertain, signal_hr);
+    return false;
   }
   zones_not_sent(*own.zones);
   warn(std::format("frame generation: a list of ours did not run error={}", ran.error()));
@@ -282,13 +329,15 @@ bool Presenting::run(const char* name,
 void Presenting::retire(std::shared_ptr<void> thing) { retiring.emplace_back(sent, std::move(thing)); }
 
 void Presenting::show(Shown shown) {
+  if (detail::presenting_state().draining.load(std::memory_order_relaxed)) return;
   std::shared_ptr<Pictures> pics = pictures;
   if (!pics) return;
   ID3D12Resource* source = shown.kept ? pics->kept : pics->generated[shown.generated];
   const std::expected<ID3D12Resource*, std::string> got =
       calls().back_buffer ? calls().back_buffer(swap_chain) : no_device();
   if (!got) return;
-  ID3D12Resource* back = *got;
+  std::unique_ptr<ID3D12Resource, decltype(&release)> acquired(*got, &release);
+  ID3D12Resource* const back = acquired.get();
   const std::array<u32, 2> size = window_size;
   const i32 format = window_format;
   // Copied where it has the window's size, drawn stretched where not.
@@ -320,10 +369,13 @@ void Presenting::show(Shown shown) {
     }
     to(kStatePresent);
   });
-  // Until that list has run (or at once, if it did not).
+  if (!ran && detail::presenting_state().draining.load(std::memory_order_relaxed)) {
+    retained = std::move(panel);
+    retained_back = acquired.release();
+    return;
+  }
   if (panel) retire(std::move(panel));
   if (ran) present();
-  release(back);
 }
 
 void Presenting::present() {
@@ -345,13 +397,36 @@ void Presenting::catch_up() {
   }
 }
 
-void Presenting::wait() {
+bool Presenting::wait() {
   const Instant until = now() + std::chrono::seconds(2);
-  while (completed(fence) < sent && now() < until) sleep(std::chrono::microseconds(200));
+  for (;;) {
+    const u64 value = completed(fence);
+    if (sent == 0) return true;
+    if (value == ~u64{0}) return false;
+    if (value >= sent) return true;
+    if (now() >= until) return false;
+    sleep(std::chrono::microseconds(200));
+  }
+}
+
+void Presenting::defer_release(DeferredReason why, i32 hr) noexcept {
+  // No formatting, hooks or allocation between Execute and capturing the
+  // submission's resources in show() or present(). Report at the host poll.
+  auto& s = detail::presenting_state();
+  s.reason = why;
+  s.signal_hr = hr;
+  s.retry_signal = why != DeferredReason::Fence;
+  s.dropped.fetch_add(waiting.size(), std::memory_order_relaxed);
+  waiting.clear();
+  anchor.reset();
+  detail::state().generated_each.store(0, std::memory_order_relaxed);
+  detail::state().running.store(0, std::memory_order_relaxed);
+  s.draining.store(true, std::memory_order_release);
 }
 
 std::shared_ptr<Pictures> Presenting::pictures_for(std::array<u32, 2> size, i32 format, usize count,
                                                    std::span<const PlaneOver> over) {
+  if (detail::presenting_state().draining.load(std::memory_order_relaxed)) return {};
   const PictureKey key{size[0], size[1], format};
   std::vector<D3D12_RESOURCE_DESC> over_descs;
   std::vector<TextureKey> over_for;
@@ -406,6 +481,7 @@ std::shared_ptr<Pictures> Presenting::pictures_for(std::array<u32, 2> size, i32 
   made->over = std::move(ours);
   made->made_for = key;
   made->over_for = std::move(over_for);
+  if (pictures) retiring.reserve(retiring.size() + 1);
   if (std::shared_ptr<Pictures> old = std::exchange(pictures, made)) retire(std::shared_ptr<void>(std::move(old)));
   return made;
 }
@@ -420,6 +496,11 @@ void reset_presenting_for_tests() {
   {
     std::lock_guard held(s.lock);
     s.presenting.reset();
+    s.draining.store(false, std::memory_order_relaxed);
+    s.polling = s.retry_signal = s.device_lost = false;
+    s.reason = DeferredReason::None;
+    s.signal_hr = 0;
+    s.uncertain_submissions = s.deferred_released = s.recovery_errors = 0;
   }
   s.presented.store(0, std::memory_order_relaxed);
   s.late.store(0, std::memory_order_relaxed);

@@ -38,6 +38,7 @@
 #include "larp/gpu/pipeline.h"
 #include "larp/gpu/planes.h"
 #include "larp/gpu/reflex.h"
+#include "larp/gpu/resource.h"
 #include "larp/gpu/rootsize.h"
 #include "larp/gpu/sharpen.h"
 #include "larp/gpu/slfg.h"
@@ -384,6 +385,19 @@ bool copyback_texture_buffer(uintptr_t resource, uint8_t which, uintptr_t* out, 
                              size_t* err_len) {
   using gpu::copyback::Case;
   const Case c = which < 4 ? static_cast<Case>(which) : Case::ReadMap;
+  if (c == Case::WaterTarget) {
+    // Validate before even a cache hit. Keep the object alive through the
+    // lookup, host copy and registration, without holding a table lock.
+    gpu::resource::TextureHold hold(resource);
+    if (!hold)
+      return give_address(std::unexpected("the water target resource is not a live layer texture"), out, err, cap,
+                          err_len);
+    auto result = gpu::copyback::texture_buffer(resource, c);
+    // Another setup hold alone cannot keep the returned CPU pointer valid.
+    if (!hold.release() && result)
+      result = std::unexpected("the water target resource was released during readback setup");
+    return give_address(result, out, err, cap, err_len);
+  }
   return give_address(gpu::copyback::texture_buffer(resource, c), out, err, cap, err_len);
 }
 bool copyback_card_written(uintptr_t resource) { return gpu::copyback::card_written(resource); }
@@ -504,7 +518,8 @@ uint8_t mfg_arch() { return static_cast<uint8_t>(gpu::mfg::arch()); }  // the in
 bool mfg_external_loaded() { return gpu::mfg::external_loaded(); }
 void mfg_set_external_loaded(bool loaded) { gpu::mfg::set_external_loaded(loaded); }
 size_t slfg_find_runtime(uint16_t* buf, size_t cap, bool* found) {
-  const std::expected<std::string, gpu::slfg::MissingFile> dir = gpu::slfg::find_runtime();
+  // Mods load before the GPU layer starts. Probe files without installing the renderer's hooks.
+  const auto dir = gpu::slfg::find_runtime(gpu::slfg::runtime_lookup());
   std::wstring text;
   if (dir) {
     text = wide(*dir);

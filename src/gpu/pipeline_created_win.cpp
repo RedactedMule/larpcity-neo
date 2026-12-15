@@ -37,9 +37,9 @@ std::string os_error(DWORD code) {
 
 struct File {
   HANDLE handle = INVALID_HANDLE_VALUE;
-  File(const Path& path, DWORD access, DWORD disposition)
-      : handle(CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           disposition, FILE_ATTRIBUTE_NORMAL, nullptr)) {}
+  File(const Path& path, DWORD access, DWORD disposition,
+       DWORD sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+      : handle(CreateFileW(path.c_str(), access, sharing, nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr)) {}
   File(const File&) = delete;
   File& operator=(const File&) = delete;
   ~File() {
@@ -286,15 +286,13 @@ std::expected<Keys, std::string> try_read_key_file(const Path& dir, std::string_
 }
 Keys read_key_file(const Path& dir, std::string_view file) { return try_read_key_file(dir, file).value_or(Keys()); }
 
-// Writes `bodies`, each behind its length, at `whole` of the file at `path`
+// Writes `bodies`, each behind its length, at `whole` of the locked file
 // (behind `tag` in a new file), which ends there then; the file's length
 // after. What an error leaves unwritten is rewritten by the next append, from
 // the last boundary.
-std::expected<u64, std::string> append(const Path& path, u64 whole, std::string_view tag,
+std::expected<u64, std::string> append(const File& file, u64 whole, std::string_view tag,
                                        std::span<const std::span<const u8>> bodies) {
-  const File file(path, GENERIC_WRITE, OPEN_ALWAYS);
-  if (!file.ok() || !file.seek(whole) || SetEndOfFile(file.handle) == 0)
-    return std::unexpected(os_error(GetLastError()));
+  if (!file.seek(whole) || SetEndOfFile(file.handle) == 0) return std::unexpected(os_error(GetLastError()));
   std::vector<u8> out;
   out.reserve(kCatalogBufferCapacity);
   u64 end = whole;
@@ -321,12 +319,12 @@ std::expected<u64, std::string> append(const Path& path, u64 whole, std::string_
   return end;
 }
 
-std::expected<u64, std::string> append_shaders(const Path& path, u64 whole,
+std::expected<u64, std::string> append_shaders(const File& file, u64 whole,
                                                std::span<const std::shared_ptr<Shader>> shaders) {
   std::vector<std::span<const u8>> bodies;
   bodies.reserve(shaders.size());
   for (const auto& shader : shaders) bodies.push_back(shader->container());
-  return append(path, whole, kShadersTag, bodies);
+  return append(file, whole, kShadersTag, bodies);
 }
 
 std::expected<void, std::string> append_quads(const Path& path, std::span<const std::string> keys) {
@@ -520,7 +518,7 @@ Noted& noted_of(detail::Catalog& s) {
 }
 
 std::optional<std::expected<Saved, std::string>> save_to(const Path& dir, detail::Catalog& s,
-                                                        const detail::AppendShaders& write_shaders) {
+                                                        const detail::AppendShaders* write_shaders) {
   Fresh fresh;
   Shaders fresh_shaders;
   std::vector<std::string> fresh_quads, fresh_drawn;
@@ -547,24 +545,44 @@ std::optional<std::expected<Saved, std::string>> save_to(const Path& dir, detail
   // appended off at them, or leave out what a replaced file no longer holds.
   if (s.disk && !s.disk->still_seeded(dir)) s.disk.reset();
   if (s.disk) s.disk->seed.reset();
+  const auto retry = [&](std::string why) {
+    put_back(std::move(fresh_shaders), std::move(fresh), std::move(fresh_quads), std::move(fresh_drawn));
+    return std::unexpected(std::move(why));
+  };
   if (!s.disk) {
     auto index = Disk::read(dir);
-    if (!index) {
-      put_back(std::move(fresh_shaders), std::move(fresh), std::move(fresh_quads), std::move(fresh_drawn));
-      return std::unexpected(std::move(index.error()));
-    }
+    if (!index) return retry(std::move(index.error()));
     s.disk = std::move(*index);
   }
   Disk& disk = *s.disk;
-  std::erase_if(fresh_shaders, [&](const auto& shader) { return disk.shaders.contains(shader->hash); });
-  std::erase_if(fresh, [&](const auto& e) { return disk.keys.contains(e.first); });
+  const auto known_record = [&](const auto& e) { return disk.keys.contains(e.first); };
+  const auto known_shader = [&](const auto& shader) { return disk.shaders.contains(shader->hash); };
+  std::optional<File> list_writer, shader_writer;
+  if (std::ranges::all_of(fresh, known_record) && std::ranges::all_of(fresh_shaders, known_shader)) {
+    // A duplicate-only save need not open either file for writing.
+    fresh.clear();
+    fresh_shaders.clear();
+  } else {
+    // Another instance can append between any two saves. Exclude writers from both files
+    // through revalidation and both appends, so a stale boundary cannot truncate their work.
+    list_writer.emplace(dir / kFile, GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS, FILE_SHARE_READ);
+    if (!list_writer->ok()) return retry(os_error(GetLastError()));
+    shader_writer.emplace(dir / kShadersFile, GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS, FILE_SHARE_READ);
+    if (!shader_writer->ok()) return retry(os_error(GetLastError()));
+    if (list_writer->size() != disk.whole || shader_writer->size() != disk.shaders_whole) {
+      auto current = Disk::read(dir);
+      if (!current) return retry(std::move(current.error()));
+      disk = std::move(*current);
+    }
+    std::erase_if(fresh_shaders, known_shader);
+    std::erase_if(fresh, known_record);
+  }
   std::erase_if(fresh_quads, [&](const auto& key) { return disk.quads.contains(key); });
   if (!fresh_shaders.empty()) {
-    auto whole = write_shaders(dir / kShadersFile, disk.shaders_whole, fresh_shaders);
-    if (!whole) {
-      put_back(std::move(fresh_shaders), std::move(fresh), std::move(fresh_quads), std::move(fresh_drawn));
-      return std::unexpected(std::move(whole.error()));
-    }
+    if (write_shaders) shader_writer.reset();  // An injected test appender opens the path itself.
+    auto whole = write_shaders ? (*write_shaders)(dir / kShadersFile, disk.shaders_whole, fresh_shaders)
+                               : append_shaders(*shader_writer, disk.shaders_whole, fresh_shaders);
+    if (!whole) return retry(std::move(whole.error()));
     disk.shaders_whole = *whole;
     for (const auto& shader : fresh_shaders) disk.shaders.insert(shader->hash);
   }
@@ -572,7 +590,7 @@ std::optional<std::expected<Saved, std::string>> save_to(const Path& dir, detail
     std::vector<std::span<const u8>> bodies;
     bodies.reserve(fresh.size());
     for (const auto& [_, body] : fresh) bodies.emplace_back(body);
-    auto whole = append(dir / kFile, disk.whole, kTag, bodies);
+    auto whole = append(*list_writer, disk.whole, kTag, bodies);
     if (!whole) {
       put_back({}, std::move(fresh), std::move(fresh_quads), std::move(fresh_drawn));
       return std::unexpected(std::move(whole.error()));
@@ -778,13 +796,13 @@ std::optional<std::expected<Saved, std::string>> save() {
   if (!dir) return std::nullopt;
   detail::Catalog& s = state();
   std::lock_guard disk_lock(s.disk_mu);
-  return save_to(*dir, s, append_shaders);
+  return save_to(*dir, s, nullptr);
 }
 
 std::optional<std::expected<Saved, std::string>> detail::save_in(Catalog& s, const Path& dir,
                                                                  const AppendShaders* write_shaders) {
   std::lock_guard disk_lock(s.disk_mu);
-  return save_to(dir, s, write_shaders != nullptr ? *write_shaders : AppendShaders(append_shaders));
+  return save_to(dir, s, write_shaders);
 }
 
 bool seed(ListedRead read) {

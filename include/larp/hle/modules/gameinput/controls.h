@@ -4,29 +4,13 @@
 // (capture, the window's messages, the pad the keys and mouse make) is
 // gameinput/mouse.h, which holds what `resolve` gives.
 //
-// Ported: where the file is looked for, its encoding (UTF-16 by its byte
-// order mark, else UTF-8 with any other byte replaced), its `key = value`
-// lines, the key names, every binding key with its aliases and built-in
-// default, the Classic PC preset and how a file's profile is told, and the
-// options `sensitivity`, `invert_y`, `wheel_invert`, `enabled`,
-// `keyboard_driving`, `vehicle_auto_center`, `lmb_melee`, `ads_sensitivity`,
-// `walk_scale`, `flight_mouse` and `stick_drag_range` with their environment
-// variables.
-//
-// Read, held and acted on by the engine, but without effect until the seat
-// and weapon reads of larp-hle vehicle.rs are ported (larp/hle/vehicle.h is
-// their stand-in; `not_applied` names them in the log): keyboard driving
-// (gas and brake on the move keys, handbrake, horn, radio, headlights), the
-// pilot-seat flight keys and `flight_mouse`, `lmb_melee`, `ads_sensitivity`
-// and `vehicle_auto_center`.
-//
-// Not ported: writing the file (the released build saves a filled-in
-// profile and the options its menu's Controls tab and the `[` / `]` keys
-// change: `upsert_ini_key`, `save_atomic`, `mutate_and_save`, `set_*`,
-// `rebind_control`, `clear_control`, `import_controls`, `set_profile`,
-// `reset_defaults`; the menu is not ported).
+// The Neo fallback comes from config/controls.ini only when no file is
+// found. An external file is read with its own profile and defaults. The
+// F10 menu displays the active values. Changes to bindings are made by
+// editing controls.ini outside the program and restarting.
 #pragma once
 
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <span>
@@ -75,7 +59,25 @@ struct FlightBinds {
   friend bool operator==(const FlightBinds&, const FlightBinds&) = default;
 };
 
-/// What the file binds, as the released build holds it.
+/// Bindings that take precedence only in a particular input context.
+/// Zero means unbound. Time values are in milliseconds.
+struct Actions {
+  u8 menu_back = 0, map_open = 0, map_tags = 0;
+  u8 wheel_item_1 = 0, wheel_item_2 = 0;
+  u8 grab_action = 0, reload_key = 0;
+  u8 wheel_zoom_hold = 0;
+  u32 map_open_delay_ms = 500;
+  u32 lmb_grab_hold_ms = 0;
+  u32 reload_button = X;
+  bool reload_raise = false;
+  std::vector<u32> wheel_zoom_weapons;
+  bool zoom_by_hold = true;
+  u32 wheel_zoom_taps = 1, wheel_zoom_step_ms = 60, wheel_zoom_max_hold_ms = 350;
+
+  friend bool operator==(const Actions&, const Actions&) = default;
+};
+
+/// Pad bindings and context-specific overrides for the keyboard and mouse.
 struct Keys {
   /// (virtual key, pad button bit).
   std::vector<std::pair<u8, u32>> buttons;
@@ -89,6 +91,20 @@ struct Keys {
   u8 right_stick_mouse = 0;
   std::vector<u8> walk, horn, radio, headlights, left_drag, right_drag;
   FlightBinds flight;
+  std::vector<u8> right_stick_up{'I'}, right_stick_down{'K'}, right_stick_left{'J'}, right_stick_right{'L'};
+  Actions actions;
+
+  // A directional binding owns its mouse button ahead of the implicit
+  // shoulder or right-stick click. Explicit button bindings still apply.
+  [[nodiscard]] bool claims_direction(u8 vk) const noexcept {
+    for (const auto* keys : {&move_up, &move_down, &move_left, &move_right,
+                             &right_stick_up, &right_stick_down, &right_stick_left, &right_stick_right}) {
+      for (const u8 key : *keys) {
+        if (key == vk) return true;
+      }
+    }
+    return false;
+  }
 
   friend bool operator==(const Keys&, const Keys&) = default;
 };
@@ -100,7 +116,7 @@ struct Keys {
 
 /// A set of bindings: `Modern` is the built-in layout (a file without
 /// binding keys set to it), `Classic` the classic PC action-game layout
-/// (the default), `Custom` whatever the file says.
+/// (the empty file's default), `Custom` whatever the file says.
 enum class Profile : u8 { Modern, Classic, Custom };
 [[nodiscard]] std::string_view profile_name(Profile p) noexcept;
 [[nodiscard]] std::optional<Profile> parse_profile(std::string_view text);
@@ -155,6 +171,7 @@ inline constexpr float DEFAULT_DRAG_RANGE = 400.0f;
 struct Controls {
   Keys keys;
   Profile profile = Profile::Classic;
+  bool neo_default = false;
   /// Mouse and keyboard is on (`enabled`, `LARP_CONTROLS`).
   bool enabled = true;
   float sensitivity = 1.0f;
@@ -174,11 +191,14 @@ struct Controls {
   bool flight_mouse = false;
   /// Mouse counts from the centre to a full stick in a puzzle drag (50..5000).
   float drag_range = DEFAULT_DRAG_RANGE;
-  /// What the file asks for that has no effect yet (see the header's note),
-  /// by name.
-  std::vector<std::string> not_applied;
+  /// Settings with no safe or supported equivalent in Neo.
+  std::vector<std::string> warnings;
 };
 [[nodiscard]] Controls resolve(Entries entries, const Env& env);
+
+/// The shipped Neo layout. A user file, including an empty one, replaces it.
+[[nodiscard]] Entries neo_defaults();
+[[nodiscard]] Controls resolve_startup(std::optional<Entries> file, const Env& env);
 
 /// What `controls.ini` (or, without one, the defaults) and the environment
 /// gave this run, read at the first call (gameinput/mouse.h's store);

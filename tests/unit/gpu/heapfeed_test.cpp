@@ -1,6 +1,10 @@
 // staging.rs and heapfeed.rs: their own tests, the feed over upload memory
 // that is plain memory, and the arenas over upload buffers of the host's
 // device.
+#include "larp/gpu/draw.h"
+#include "larp/gpu/host_list.h"
+#include "larp/gpu/shadow_copy.h"
+
 #include <windows.h>
 #include <d3d12.h>
 
@@ -369,6 +373,79 @@ TEST(gpu_heapfeed_cards_own_ranges_and_how_copies_lie) {
   CHECK(line.ends_with("ranges refused in the card's own memory 0.50 (0.000 MB), dropped before the card buffer was made "
                        "0.00 (0.000 MB); the feed's lock held by announcements 125 microseconds; reads of title memory "
                        "that faulted 0.00"));
+}
+
+TEST(gpu_heapfeed_draw_borrows_until_list_release_and_falls_back_after_reset) {
+  namespace dr = gpu::draw;
+  namespace sh = gpu::shadow;
+  const auto staging = st::staging_hooks();
+  const auto feed = hf::heapfeed_hooks();
+  const auto copies = sh::copy_hooks();
+  const auto draw = dr::draw_hooks();
+  hd::reset();
+  st::set_staging_hooks(plain_staging());
+  hf::set_heapfeed_hooks(plain_feed());
+  hf::hooked();
+  g_no_memory = false;
+  static int holds, fills, misses;
+  holds = fills = misses = 0;
+  sh::CopyHooks ch{};
+  ch.hold_copy = [](void* list, const sh::ShadowRef& copy) {
+    ++holds;
+    return static_cast<dr::HostList*>(list)->hold_copy(copy);
+  };
+  sh::set_copy_hooks(ch);
+  dr::DrawHooks dh{};
+  dh.shadow_find = [](u64, u64) -> sh::ShadowRef {
+    ++misses;
+    return {};
+  };
+  dh.host_list_scratch = [](const dr::HostList*, u64) -> std::optional<std::pair<u64, u8*>> {
+    static u8 scratch[4096];
+    return std::pair<u64, u8*>{0x200000, scratch};
+  };
+  dh.host_list_defer_fill = [](const dr::HostList*, u8*, u64, usize len, dr::StepFrom step) {
+    CHECK(step == dr::StepFrom::FillRoot && len == 4096 - 16);
+    ++fills;
+  };
+  dr::set_draw_hooks(dh);
+
+  std::vector<u8> bytes(4096, 0x33);
+  const usize start = reinterpret_cast<usize>(bytes.data());
+  auto shadow = sh::Shadow::make(std::make_shared<int>(1), nullptr, 0x100000, start, bytes.size());
+  shadow->owned_memory = true;
+  shadow->fed_heap = true;
+  std::weak_ptr<sh::Shadow> lifetime = shadow;
+  CHECK(!hf::card_buffer_view());
+  CHECK(hf::fill(shadow, start, bytes.size(), nullptr));
+  CHECK(!hf::card_buffer_view());  // plain staging supplies no D3D resource
+  dr::Memo memo;
+  dr::HostList list;
+  CHECK(dr::root_view(&list, memo, start, 16) == 0x100000);
+  CHECK(holds == 1 && list.holds_copy_lately(shadow.get()));
+  CHECK(dr::root_view(&list, memo, start + 256, 16) == 0x100100);
+  const auto constants = dr::table_constants(&list, nullptr, memo, start + 256, 16);
+  CHECK(constants && constants->kind == dr::Constants::Kind::At &&
+        constants->buffer == shadow->buffer && constants->offset == 256);
+  CHECK(holds == 1 && memo.filled == 0 && misses == 0);
+  CHECK(dr::root_view(&list, memo, start + 16, 16) == 0x200000);
+  CHECK(fills == 1 && misses == 0);
+  list.release();
+  CHECK(!list.holds_copy_lately(shadow.get()));
+  CHECK(dr::root_view(&list, memo, start, 16) == 0x100000 && holds == 2);
+
+  // All binding calls have ended. Only the list's own hold survives reset.
+  shadow.reset();
+  hd::reset();
+  CHECK(!hf::copy_holding(start, 1) && !hf::card_buffer_view() && !lifetime.expired());
+  CHECK(!dr::root_view(&list, memo, start, 16) && misses == 1);
+  list.release();
+  CHECK(lifetime.expired());
+  free_blocks();
+  dr::set_draw_hooks(draw);
+  sh::set_copy_hooks(copies);
+  hf::set_heapfeed_hooks(feed);
+  st::set_staging_hooks(staging);
 }
 
 // The feed over upload memory that is plain memory: the first fill, the

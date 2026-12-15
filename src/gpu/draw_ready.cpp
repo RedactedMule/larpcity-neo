@@ -10,8 +10,10 @@
 #include "larp/core/log.h"
 #include "larp/gpu/descriptor_host.h"
 #include "larp/gpu/heapfeed.h"
+#include "larp/gpu/host_list.h"
 #include "larp/gpu/pipeline.h"
 #include "larp/gpu/shadow_copy.h"
+#include "larp/gpu/skinstat.h"
 #include "larp/shader/emit/shader.h"
 
 namespace larp::gpu::draw {
@@ -29,15 +31,14 @@ void once(std::once_flag& flag, const char* text) {
   std::call_once(flag, [&] { log_text(Level::Warn, kModule, text); });
 }
 
-ShadowRef shadow_of(const descriptor::host::Shadow& s) {
-  return std::static_pointer_cast<shadow::Shadow>(std::const_pointer_cast<void>(s));
-}
+using detail::BindShadow;
 
 // What the walks ask, of the layer's modules.
 struct Real {
   const descriptor::Heap* heap = nullptr;
   const descriptor::stage::Live* live = nullptr;
   const descriptor::host::HostHeap* host = nullptr;
+  const std::array<u64, 4>* pre_record = nullptr;
 
   // half_twins
   bool in_heap(u64 handle) const { return descriptor::index_of(*heap, handle).has_value(); }
@@ -56,33 +57,36 @@ struct Real {
   }
   // bytes_word
   std::optional<std::pair<u64, u32>> carried_bytes(u64 handle) const {
-    const std::optional<descriptor::Record> r = descriptor::staged_record(handle);
+    const auto r = pre_record ? descriptor::staged_record_from(descriptor::record_words(*pre_record))
+                              : descriptor::staged_record(handle);
     return r ? descriptor::stage::carried_bytes(*r) : std::nullopt;
   }
   std::optional<u32> heap_view(u64 at, u32 len) const { return host->heap_view(at, len); }
-  ShadowRef copy_holding(u64 at, u64 len) const {
-    const heapfeed::Shadow* fed = heapfeed::copy_holding(at, len);
-    return fed != nullptr && *fed ? shadow_of(*fed) : ShadowRef{};
+  BindShadow copy_holding(u64 at, u64 len) const {
+    return BindShadow(heapfeed::copy_holding(at, len));
   }
   // readable
   std::optional<View> placed_texture(const View& view) const { return descriptor::host::placed_texture(view); }
-  std::optional<std::tuple<ShadowRef, u64, u64>> buffer_copy(const View& view) const {
+  std::optional<std::tuple<BindShadow, u64, u64>> buffer_copy(const View& view) const {
     std::optional<descriptor::host::BufferCopy> c = descriptor::host::buffer_copy_by(view);
-    if (!c) return std::nullopt;
-    return std::tuple<ShadowRef, u64, u64>{shadow_of(c->shadow), c->address, c->len};
+    if (!c || !c->shadow) return std::nullopt;
+    return std::tuple<BindShadow, u64, u64>{BindShadow(std::move(c->shadow)), c->address, c->len};
   }
-  void used_again(const ShadowRef& s) const { s->used_again(); }
-  bool writes_stay(const ShadowRef& s) const { return s->writes_stay(); }
-  bool only_held(const ShadowRef& s) const { return s->only_held(); }
-  bool uploaded(const ShadowRef& s) const { return s->is_uploaded(); }
-  bool owned_use(const ShadowRef& s, const HostList* list, u64 address, u64 len) const {
-    return shadow::Shadow::owned_use(s, as_list(list), address, len, kAsk);
+  void used_again(const BindShadow& s) const { s->used_again(); }
+  bool writes_stay(const BindShadow& s) const { return s->writes_stay(); }
+  bool only_held(const BindShadow& s) const { return s->only_held(); }
+  bool uploaded(const BindShadow& s) const { return s->is_uploaded(); }
+  bool owned_use(BindShadow& s, const HostList* list, u64 address, u64 len) const {
+    if (s->only_held() && !s->is_uploaded() && list != nullptr && list->holds_copy_lately(s.get())) return false;
+    return shadow::Shadow::owned_use(s.materialize(), as_list(list), address, len, kAsk);
   }
-  void refresh(const ShadowRef& s, const HostList* list, u64 address, u64 len) const {
-    shadow::Shadow::refresh(s, as_list(list), address, len, kAsk);
+  void refresh(BindShadow& s, const HostList* list, u64 address, u64 len) const {
+    if (s->only_held() && !s->is_uploaded() && list != nullptr && list->holds_copy_lately(s.get())) return;
+    shadow::Shadow::refresh(s.materialize(), as_list(list), address, len, kAsk);
   }
-  void gpu_writes(const ShadowRef& s, const HostList* list, u64 address, u64 len) const {
-    shadow::Shadow::gpu_writes(s, as_list(list), address, len);
+  void gpu_writes(BindShadow& s, const HostList* list, u64 address, u64 len) const {
+    if (s->writes_stay() && list != nullptr && list->holds_copy_lately(s.get())) return;
+    shadow::Shadow::gpu_writes(s.materialize(), as_list(list), address, len);
   }
   descriptor::host::TextureSide side(const View& view, bool placed) const {
     return descriptor::host::TextureSide::of(view, placed);
@@ -94,8 +98,15 @@ struct Real {
   }
   void uses(const HostList* list, usize resource, const std::shared_ptr<resource::HostTexture>& copy,
             u32 state) const {
-    const auto hook = list::list_hooks().host_list_uses;
-    if (hook != nullptr) (void)hook(list, as_this(resource), copy, state);
+    const auto hook = list::list_hooks_view().host_list_uses;
+    if (hook == nullptr) return;
+    (void)hook(list, as_this(resource), copy, state);
+#ifdef _WIN32
+    if (const u32 id = copy->skin_candidate()) {
+      if (state == kShaderRead) skinstat::read(id);
+      if (state == kUnorderedAccess) skinstat::written(id);
+    }
+#endif
   }
   void holds_twin(const HostList* list, const std::shared_ptr<resource::Twin>& twin) const {
     const auto hook = draw_hooks().host_list_holds_twin;
@@ -122,19 +133,25 @@ std::vector<HalfTwin> half_twins(const descriptor::Heap& heap, const descriptor:
 }
 
 std::optional<u32> bytes_word(const HostList* list, const descriptor::host::HostHeap& host, u64 handle) {
-  Real a{nullptr, nullptr, &host};
+  Real a{nullptr, nullptr, &host, nullptr};
   return bytes_word_by(a, list, handle, larp::shader::emit::shader::kBytesInHeap);
+}
+
+std::optional<u32> bytes_word_of(const HostList* list, const descriptor::host::HostHeap& host,
+                                 const std::array<u64, 4>& record) {
+  Real a{nullptr, nullptr, &host, &record};
+  return bytes_word_by(a, list, 0, larp::shader::emit::shader::kBytesInHeap);
 }
 
 std::optional<Steady> readable(const HostList* list, ViewKind kind, const View& view,
                                const descriptor::stage::Taken* staged) {
   Real a;
   const descriptor::host::TextureUse* kept = staged != nullptr ? staged->texture() : nullptr;
-  std::optional<std::tuple<ShadowRef, u64, u64>> answered;
+  std::optional<std::tuple<BindShadow, u64, u64>> answered;
   if (staged != nullptr) {
-    if (const std::optional<descriptor::stage::Answer> answer = staged->answer()) {
+    if (const auto answer = staged->answer(); answer && answer->resolved && answer->resolved->copy) {
       const descriptor::stage::Resolved& r = *answer->resolved;
-      answered.emplace(shadow_of(r.copy), r.at, r.len);
+      answered.emplace(BindShadow(&r.copy), r.at, r.len);
     }
   }
   return readable_by(a, list, kind, view, kept, std::move(answered));

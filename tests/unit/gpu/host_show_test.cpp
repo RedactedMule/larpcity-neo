@@ -2,6 +2,7 @@
 // test saves the tables and statics it changes and puts them back, and drops the presenter it made.
 #include "larp/gpu/host_show.h"
 
+#include <algorithm>
 #include <format>
 #include <memory>
 #include <optional>
@@ -240,4 +241,27 @@ TEST(gpu_host_show_window_gone) {
   CHECK(!g_said.empty() && g_said[0].starts_with("swap chain: its window was destroyed"));
   CHECK(std::ranges::count(g_said, std::string("swap chain")) == 1);
   ho::drop_presenter(host);
+}
+
+TEST(gpu_host_show_defers_resize_and_window_replacement_while_fg_holds_a_buffer) {
+  const Saved saved;
+  ho::set_present_calls(presenting());
+  auto c = showing();
+  c.dlssfg_before_resize = [] { return false; };
+  ho::set_show_calls(c);
+  ho::Host host;
+  const auto shown = texture();
+  const auto made = ho::present(host, *shown, {}, 1);
+  REQUIRE(made.has_value());
+  void* const original = host.presenter.value;
+  c.desc = [](ID3D12Resource*) { return ho::ShownDesc{28, 1280, 720}; };
+  ho::set_show_calls(c);
+  g_said.clear();
+  CHECK(!ho::present(host, *shown, {}, 2));
+  CHECK(host.presenter.value == original && std::ranges::count(g_said, std::string("resize 1280x720")) == 0);
+  g_alive = false;
+  CHECK(!ho::present(host, *shown, {}, 3));
+  CHECK(host.presenter.value == original && std::ranges::count(g_said, std::string("swap chain")) == 0);
+  ho::drop_presenter(host);
+  CHECK(!host.presenter.value);
 }

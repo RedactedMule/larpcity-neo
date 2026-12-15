@@ -25,6 +25,8 @@
 #include "larp/gpu/queues.h"
 #include "larp/gpu/submitzones.h"
 
+#include "larp/gpu/host.h"
+
 namespace larp::gpu::host {
 
 namespace {
@@ -65,9 +67,20 @@ ExecuteCalls real_execute_calls() noexcept {
     fence->AddRef();
     return fence;
   };
-  r.wait = [](void* queue, ID3D12Fence* fence, u64 value) { return checked(q(queue)->Wait(fence, value)); };
-  r.signal = [](void* queue, ID3D12Fence* fence, u64 value) { return checked(q(queue)->Signal(fence, value)); };
+  r.wait = [](void* queue, ID3D12Fence* fence, u64 value) {
+    return checked_queue_call(queue, [&] { return q(queue)->Wait(fence, value); }, checked);
+  };
+  r.signal = [](void* queue, ID3D12Fence* fence, u64 value) {
+    // This Signal follows an FG submission. Keep the numeric error until
+    // the owner and its captures are safe, without calling into COM for text.
+    const auto status = [](HRESULT hr) -> std::expected<void, WinError> {
+      if (FAILED(hr)) return std::unexpected(error_from_hresult(static_cast<i32>(hr)));
+      return {};
+    };
+    return checked_queue_call(queue, [&] { return q(queue)->Signal(fence, value); }, status);
+  };
   r.execute = [](void* queue, std::span<ID3D12CommandList* const> lists) {
+    const auto guard = lock_if_graphics(queue);
     q(queue)->ExecuteCommandLists(static_cast<UINT>(lists.size()), lists.data());
   };
   r.cast = [](ID3D12GraphicsCommandList* list) -> std::expected<ID3D12CommandList*, WinError> {
@@ -142,13 +155,15 @@ void fill_execute_hooks() noexcept {
   set_show_calls(show);
 
   dlssfg::DlssfgCalls fg = dlssfg::dlssfg_calls();
-  fg.run_own = [](ID3D12GraphicsCommandList* list, void* fence, u64 value) -> std::expected<void, std::string> {
+  fg.run_own = [](ID3D12GraphicsCommandList* list, void* fence, u64 value) -> dlssfg::RunResult {
     Host* h = host();
-    if (h == nullptr) return std::unexpected(std::string(dlssfg::kNoHostDevice));
-    if (auto r = run_own(*h, list, static_cast<ID3D12Fence*>(fence), value); !r) {
-      return std::unexpected(error_text(r.error()));
+    if (h == nullptr) return {dlssfg::Submission::NotSubmitted, std::string(dlssfg::kNoHostDevice)};
+    OwnProgress progress;
+    if (auto r = run_own(*h, list, static_cast<ID3D12Fence*>(fence), value, &progress); !r) {
+      if (progress.submitted) return {dlssfg::Submission::Uncertain, {}, r.error().code()};
+      return {dlssfg::Submission::NotSubmitted, error_text(r.error())};
     }
-    return {};
+    return {dlssfg::Submission::Tracked, {}, 0, progress.clock_failed};
   };
   dlssfg::set_dlssfg_calls(fg);
 

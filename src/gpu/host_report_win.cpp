@@ -40,16 +40,11 @@ std::optional<std::string> vkd3d_config_env() {
 
 namespace {
 
-// PROCESS_MEMORY_COUNTERS_EX2: cb, the page faults, six sizes (the working set's and the quotas'),
-// PagefileUsage, its peak and PrivateUsage, PrivateWorkingSetSize, SharedCommitUsage.
+// PROCESS_MEMORY_COUNTERS_EX2, including SDKs declaring only EX.
 struct Counters {
-  DWORD cb;
-  DWORD page_faults;
-  SIZE_T before[6];
-  SIZE_T pagefile;
-  SIZE_T between[2];
-  SIZE_T private_working_set;
-  ULONG64 shared_commit;
+  PROCESS_MEMORY_COUNTERS_EX process{};
+  SIZE_T private_working_set = ~SIZE_T{0};
+  ULONG64 shared_commit = ~ULONG64{0};
 };
 
 // stall::doing(Doing::Idle, 0) for as long as it lives.
@@ -75,20 +70,17 @@ u64 private_bytes() {
   return static_cast<u64>(c.PagefileUsage);
 }
 
-u64 private_resident() {
-  Counters c{};
-  c.cb = sizeof(Counters);
-  // The structure begins as the short form does and `cb` says its whole size, which is what the call may fill.
+u64 private_resident(u64* committed) {
+  Counters c;
+  c.process.cb = sizeof c;
   const bool filled =
-      K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&c), c.cb) != 0;
-  if (const std::optional<u64> resident = private_resident_from(filled, static_cast<u64>(c.private_working_set))) {
-    return *resident;
+      K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&c), sizeof c) != 0;
+  if (committed != nullptr) {
+    // PagefileUsage reports private commit even when the working set
+    // extension is missing. Only retry if the long query itself failed.
+    *committed = filled ? static_cast<u64>(c.process.PagefileUsage) : private_bytes();
   }
-  // The short form, which every system fills.
-  c = Counters{};
-  c.cb = sizeof(PROCESS_MEMORY_COUNTERS);
-  K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&c), c.cb);
-  return static_cast<u64>(c.pagefile);
+  return private_resident_from(filled, static_cast<u64>(c.private_working_set)).value_or(0);
 }
 
 void graphics_present(bool on) {

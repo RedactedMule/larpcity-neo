@@ -128,6 +128,10 @@ void second();
 // The system's two memory groups: the card's own and the PC's shared with
 // it, each {budget, use, available for reservation, reserved}.
 using Groups = std::array<std::array<u64, 4>, 2>;
+// One allocation breakdown per minute during local memory pressure, using
+// the frame line's DXGI figures and a recent texture heap sample.
+void report_pressure(const Groups& groups);
+
 // wcdemand::figures: {now, most, outside, refused} and, a frame, {commits,
 // commit ms, decommits, decommit ms}.
 struct WcDemand {
@@ -153,12 +157,17 @@ void set_hostmem_hooks(const HostmemHooks& hooks) noexcept;
 void install();
 
 namespace detail {
+[[nodiscard]] constexpr bool pressure_due(const Groups& groups, u64 now_ms, u64 next_ms) noexcept {
+  const auto& local = groups[0];
+  return local[0] != 0 && local[1] > local[0] && now_ms >= next_ms;
+}
+
 // The account's line (hostmem.rs `line`'s text): `kept` the kept mip
-// textures' bytes, `wc_heap` the title's write-combined heap as its
+// textures' bytes if sampled, `wc_heap` the title's write-combined heap as its
 // allocator counts it {handed out, size, largest allocation}, `untagged` the
 // objects that took no private data, `card_line` cardmem's part.
-[[nodiscard]] std::string line_text(const Account& a, u64 kept, const std::optional<Groups>& groups, bool passed,
-                                    const std::optional<std::array<u64, 3>>& wc_heap,
+[[nodiscard]] std::string line_text(const Account& a, std::optional<u64> kept, const std::optional<Groups>& groups,
+                                    bool passed, const std::optional<std::array<u64, 3>>& wc_heap,
                                     const std::optional<WcDemand>& wc_demand, u64 untagged, std::string_view card_line);
 // Objects that took no private data so far.
 [[nodiscard]] u64 untagged() noexcept;

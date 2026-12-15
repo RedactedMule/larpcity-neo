@@ -8,6 +8,18 @@ using namespace larp;
 namespace fs = std::filesystem;
 
 namespace {
+// Tests that change path selection must restore the host's values in any order.
+struct SavedPath {
+  const wchar_t* name;
+  std::wstring value;
+  explicit SavedPath(const wchar_t* key) : name(key) {
+    if (const wchar_t* v = _wgetenv(name)) value = v;
+  }
+  ~SavedPath() { _wputenv_s(name, value.c_str()); }
+  SavedPath(const SavedPath&) = delete;
+  SavedPath& operator=(const SavedPath&) = delete;
+};
+
 Path scratch() {
   const Path d = check::temp_dir() / "larp-unit-policy";
   std::error_code ec;
@@ -47,6 +59,9 @@ TEST(resolve_path_normalises_tail) {
 }
 
 TEST(config_env_and_subdirs) {
+  const SavedPath cache(L"LARP_CACHE_DIR"), data(L"LARP_DATA_DIR"), game(L"LARP_GAME_DIR");
+  const SavedPath local(L"LOCALAPPDATA");
+  REQUIRE(_wputenv_s(L"LOCALAPPDATA", check::temp_dir().c_str()) == 0);
   const Path d = scratch();
   _wputenv_s(L"LARP_CACHE_DIR", (d / "outside" / "cache").c_str());
   _wputenv_s(L"LARP_DATA_DIR", (d / "tree" / "data").c_str());
@@ -97,6 +112,8 @@ TEST(config_pipelines_override) {
 }
 
 TEST(config_env_path_value_is_trimmed_and_unquoted) {
+  const SavedPath cache(L"LARP_CACHE_DIR"), data(L"LARP_DATA_DIR"), local(L"LOCALAPPDATA");
+  REQUIRE(_wputenv_s(L"LOCALAPPDATA", check::temp_dir().c_str()) == 0);
   CHECK(env_path_value(L"D:\\pso") == Path(L"D:\\pso"));
   CHECK(env_path_value(L"\"D:\\my pso\"") == Path(L"D:\\my pso"));
   CHECK(env_path_value(L"\"\"") == std::nullopt);
@@ -109,6 +126,35 @@ TEST(config_env_path_value_is_trimmed_and_unquoted) {
   CHECK(c->data_dir.filename() == "data" && c->data_dir.parent_path().filename() == "larp-neo");
   _wputenv_s(L"LARP_CACHE_DIR", L"");
   _wputenv_s(L"LARP_DATA_DIR", L"");
+}
+
+TEST(config_ignores_relative_environment_defaults) {
+  const SavedPath cache(L"LARP_CACHE_DIR"), data(L"LARP_DATA_DIR");
+  const SavedPath local(L"LOCALAPPDATA"), xdg(L"XDG_CACHE_HOME"), home(L"HOME");
+  REQUIRE(_wputenv_s(L"LARP_CACHE_DIR", L"") == 0);
+  REQUIRE(_wputenv_s(L"LARP_DATA_DIR", L"") == 0);
+  REQUIRE(_wputenv_s(L"LOCALAPPDATA", L" \"D:\\my local\" ") == 0);
+  REQUIRE(_wputenv_s(L"XDG_CACHE_HOME", L"E:\\xdg") == 0);
+  REQUIRE(_wputenv_s(L"HOME", L"F:\\home") == 0);
+  const auto check_root = [](const Path& root) {
+    const auto config = Config::load();
+    REQUIRE(config.has_value());
+    CHECK(config->cache_dir == root / "larp-neo" / "cache");
+    CHECK(config->data_dir == root / "larp-neo" / "data");
+  };
+  check_root(L"D:\\my local");
+  REQUIRE(_wputenv_s(L"LOCALAPPDATA", L"D:local") == 0);
+  check_root(L"E:\\xdg");
+  REQUIRE(_wputenv_s(L"XDG_CACHE_HOME", L"\\relative-to-drive") == 0);
+  check_root(L"F:\\home\\.cache");
+  REQUIRE(_wputenv_s(L"HOME", L"..\\relative") == 0);
+  const auto missing = Config::load();
+  CHECK(!missing && missing.error().code == Errc::NotFound);
+  REQUIRE(_wputenv_s(L"LARP_CACHE_DIR", L"my-cache") == 0);
+  REQUIRE(_wputenv_s(L"LARP_DATA_DIR", L"my-data") == 0);
+  const auto explicit_paths = Config::load();
+  REQUIRE(explicit_paths.has_value());
+  CHECK(explicit_paths->cache_dir == "my-cache" && explicit_paths->data_dir == "my-data");
 }
 
 TEST(config_cache_dir_at) {

@@ -8,6 +8,8 @@
 #include "larp/gpu/draw.h"
 #include "larp/gpu/draw_bind.h"
 #include "larp/gpu/draw_rects.h"
+#include "larp/gpu/host_list.h"
+#include "larp/gpu/list.h"
 #include "larp/gpu/resource.h"
 
 namespace larp::gpu::draw {
@@ -15,8 +17,20 @@ namespace larp::gpu::draw {
 namespace {
 
 ID3D12GraphicsCommandList* commands(const HostList* list) {
-  const auto hooks = list::list_hooks();
-  return hooks.host_list_commands != nullptr ? hooks.host_list_commands(list) : nullptr;
+  return list::host_commands(list);
+}
+
+// Only the direct callback promises that the opaque pointer is a HostList.
+// Capture the callback once, including on the QueryInterface fallback.
+struct CommandInterfaces {
+  ID3D12GraphicsCommandList* base;
+  ID3D12GraphicsCommandList7* cached;
+};
+
+CommandInterfaces command_interfaces(const HostList* h) {
+  const auto f = list::list_hooks_view().host_list_commands;
+  if (f == list::direct_host_commands && h != nullptr) return {h->list, h->list != nullptr ? h->list7 : nullptr};
+  return {f != nullptr ? f(h) : nullptr, nullptr};
 }
 
 void root_argument(const HostList* list, bool compute, u32 param, Arg kind, u64 value) {
@@ -73,12 +87,14 @@ void set_stencil_ref(const HostList* list, u32 reference) {
 }
 
 void set_depth_bounds(const HostList* list, f32 min, f32 max) {
-  ID3D12GraphicsCommandList* const l = commands(list);
+  const auto [l, cached] = command_interfaces(list);
+  if (cached != nullptr) {
+    cached->OMSetDepthBounds(min, max);
+    return;
+  }
   if (l == nullptr) return;
-  // (host.rs keeps the list's ID3D12GraphicsCommandList7; asked here until
-  // it is ported.)
   ID3D12GraphicsCommandList1* l1 = nullptr;
-  if (SUCCEEDED(l->QueryInterface(IID_PPV_ARGS(&l1)))) {
+  if (SUCCEEDED(l->QueryInterface(IID_PPV_ARGS(&l1))) && l1 != nullptr) {
     l1->OMSetDepthBounds(min, max);
     l1->Release();
   }
@@ -173,7 +189,8 @@ void dispatch(const HostList* list, u32 x, u32 y, u32 z) {
 // the reference the query adds is let go at once, the host list's own
 // keeps it.
 ID3D12GraphicsCommandList6* mesh_commands(const HostList* list) {
-  ID3D12GraphicsCommandList* const l = commands(list);
+  const auto [l, cached] = command_interfaces(list);
+  if (cached != nullptr) return cached;
   if (l == nullptr) return nullptr;
   ID3D12GraphicsCommandList6* l6 = nullptr;
   if (FAILED(l->QueryInterface(IID_PPV_ARGS(&l6))) || l6 == nullptr) return nullptr;

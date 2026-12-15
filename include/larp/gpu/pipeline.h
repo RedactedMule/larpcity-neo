@@ -129,6 +129,8 @@ struct Translated {
   std::optional<std::array<u32, 3>> threads;
   // Its code is a replacement's (shader_replace), not the translation's.
   bool replaced = false;
+  // Derived once from the actual translated DXIL, including shader cache hits.
+  bool oversized_mesh = false;
 };
 
 // A shader container a title passed, shared by every pipeline with the same
@@ -241,6 +243,10 @@ struct Plan {
   // The tables whose user-data dword the stage reads or whose entries it
   // names, by root parameter in order.
   std::vector<TablePlan> tables;
+
+  // Direct compute words are the only consumers of the resolved lists.
+  // The CPU still applies table substitutions, but no GPU chunk is bound.
+  bool cpu_table_words = false;
 
   [[nodiscard]] static Plan of(const Translated& t);
   // Whether the shader adds the early bytes of root SRV `slot`'s raw view.
@@ -483,12 +489,14 @@ namespace detail {
 [[nodiscard]] std::vector<std::string> parse_skip_hashes(std::string_view value);
 // Tests: the hashes skipped, in place of the environment's (read once).
 void set_skip_hashes(std::vector<std::string> hashes);
-// Whether a console program can store to buffer memory, through a raw
-// address, and to a texture through unordered access (each true for code
-// that is not all known).
-[[nodiscard]] bool stores(const shader::NativeProgram& program);
-[[nodiscard]] bool stores_by_address(const shader::NativeProgram& program);
-[[nodiscard]] bool stores_images(const shader::NativeProgram& program);
+// Writes through a raw address also reach buffer memory.
+struct StoreAccess {
+  bool buffer = false;
+  bool address = false;
+  bool image = false;
+  friend bool operator==(const StoreAccess&, const StoreAccess&) = default;
+};
+[[nodiscard]] StoreAccess store_access(std::span<const shader::NativeProgram> programs);
 // Tests: title pipelines alive.
 [[nodiscard]] u64 alive() noexcept;
 }  // namespace detail

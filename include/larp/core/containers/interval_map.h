@@ -62,6 +62,7 @@ class IntervalMap {
   // Calls f(range) for every range overlapping [begin, end).
   template <class F>
   void overlaps(u64 begin, u64 end, F&& f) const {
+    if (begin >= end) return;
     auto it = std::lower_bound(ranges_.begin(), ranges_.end(), end,
                                [](const Range& r, u64 v) { return r.begin < v; });
     for (usize i = static_cast<usize>(it - ranges_.begin()); i-- > 0;) {

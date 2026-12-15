@@ -61,6 +61,8 @@ struct CopyShape {
   u32 mips = 1;
   bool volume = false;
   u32 depth_or_array = 1;
+  // A 1D, 2D or 3D texture (not a buffer or of unknown dimension).
+  bool texture = true;
 };
 
 // GetCopyableFootprints of one subresource: its placed footprint, rows and total bytes.
@@ -140,9 +142,9 @@ using Work = std::pair<std::shared_ptr<Kept>, std::shared_ptr<resource::HostText
 [[nodiscard]] std::expected<usize, std::string_view> texture_buffer(usize resource, Case c);
 // The title released `resource`: its buffer goes (retired).
 void forget(usize resource);
-// The buffers to copy behind a submission of `runs` (HostList::wrote of each, in order).
+// The buffers to copy behind a submission of `runs`, matching each list's live source textures.
 [[nodiscard]] std::vector<Work> written(std::span<const list::HostList* const> runs);
-// The same, of the runs' wrote() lists.
+// The same, given the resource and host texture pairs from each run.
 [[nodiscard]] std::vector<Work> written_from(
     std::span<const std::vector<std::pair<usize, std::shared_ptr<resource::HostTexture>>>> wrote);
 // Records the copies of `work` into `list` (the textures in the copy source state).
@@ -180,6 +182,19 @@ namespace detail {
 // Tests and the refdiff: lets the module's state go (in the Rust's drop order: textures' buffers by resource, the
 // owed first copies, items' blocks by address).
 void reset_buffers();
+
+// Upstream larp #5681. The subresource of an item readback at (`level`, `slice`): none for a level or slice past the
+// texture's (so it cannot alias another pair or wrap) or for a non-texture.
+[[nodiscard]] std::optional<u32> item_subresource(const CopyShape& d, u32 level, u32 slice) noexcept;
+// The bytes a read-back buffer needs for one subresource's GetCopyableFootprints output: every row whole, the
+// last's padding included. None for zeroed outputs, D3D12's UINT_MAX / UINT64_MAX failure sentinels, or a size
+// past isize max.
+[[nodiscard]] std::optional<u64> footprint_bytes(const resource::PlacedFootprint& footprint, u32 rows,
+                                                 u64 total) noexcept;
+// The item's row `pitch` put into `footprint` when the host's copy can write it (at least the host's pitch, 256-byte
+// aligned, the size in range): the new size. None leaves `footprint` as it was.
+[[nodiscard]] std::optional<u64> apply_item_pitch(resource::PlacedFootprint& footprint, u32 rows, u64 total,
+                                                  u32 pitch) noexcept;
 }  // namespace detail
 
 // readbacks.rs (copyback_readbacks.cpp): readback objects, the buffers the title makes with the readback mark and

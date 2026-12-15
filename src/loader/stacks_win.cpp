@@ -118,23 +118,6 @@ std::string name_of(HANDLE th) {
   return text;
 }
 
-// A time as Rust's f64 parse reads it (after trimming); nullopt otherwise.
-std::optional<double> parse_seconds(std::string_view s) noexcept {
-  const auto space = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
-  while (!s.empty() && space(s.front())) s.remove_prefix(1);
-  while (!s.empty() && space(s.back())) s.remove_suffix(1);
-  if (!s.empty() && s.front() == '+') {
-    s.remove_prefix(1);
-    if (s.empty() || s.front() == '+' || s.front() == '-') return std::nullopt;
-  }
-  if (s.empty()) return std::nullopt;
-  double value = 0.0;
-  const char* end = s.data() + s.size();
-  const auto [p, ec] = std::from_chars(s.data(), end, value);
-  if (ec != std::errc{} || p != end) return std::nullopt;
-  return value;
-}
-
 struct Schedule {
   std::vector<u64> times;  // nanoseconds from the start
   u64 start_ns = 0;
@@ -142,54 +125,13 @@ struct Schedule {
 
 DWORD WINAPI run_schedule(void* param) {
   Schedule* schedule = static_cast<Schedule*>(param);
-  for (const u64 at : schedule->times) {
-    for (;;) {
-      const u64 elapsed = thread::now_ns() - schedule->start_ns;
-      if (at != detail::kNever && elapsed >= at) break;
-      // kNever: sleeps for good, as the Rust thread does on Duration::MAX.
-      const u64 ms = at == detail::kNever ? 0x7fffffffu : (at - elapsed + 999'999) / 1'000'000;
-      Sleep(ms >= 0x7fffffffu ? 0x7fffffffu : static_cast<DWORD>(ms));
-    }
-    dump_stacks();
-  }
+  detail::run_schedule(schedule->times, schedule->start_ns);
   delete schedule;
   return 0;
 }
 
 }  // namespace
 
-namespace detail {
-
-std::vector<u64> parse_times(std::string_view list) {
-  std::vector<u64> times;
-  std::string_view rest = list;
-  for (;;) {
-    const usize comma = rest.find(',');
-    if (const auto t = parse_seconds(rest.substr(0, comma))) {
-      const double v = *t;
-      u64 ns;
-      if (!std::isfinite(v)) {
-        ns = kNever;
-      } else if (v <= 0.0) {
-        ns = 0;
-      } else if (v >= 18446744073709551616.0) {  // u64::MAX as f64
-        ns = kNever;
-      } else {
-        // Duration::from_secs_f64 holds it; as nanoseconds a u64 holds 584
-        // years of it, and what is beyond never comes.
-        const double as_ns = v * 1e9;
-        ns = as_ns >= 18446744073709551615.0 ? kNever - 1 : static_cast<u64>(as_ns);
-      }
-      times.push_back(ns);
-    }
-    if (comma == std::string_view::npos) break;
-    rest.remove_prefix(comma + 1);
-  }
-  std::sort(times.begin(), times.end());
-  return times;
-}
-
-}  // namespace detail
 
 void dump_stacks_on_schedule() {
   const DWORD need = GetEnvironmentVariableA("LARP_STACKS", nullptr, 0);

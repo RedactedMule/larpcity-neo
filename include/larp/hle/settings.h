@@ -16,11 +16,9 @@
 // read from the file (`resolution`, its environment variable still wins), an
 // option's old key is read as its current one, and the file is decoded as
 // `controls.ini` is (UTF-16 by its byte order mark, a leading mark skipped).
-// Options of that build whose part of the layer this build does not have
-// (language, HUD placement and scale, NVAPI CVV, first person, exposure
-// where the layer is not the released one,
-// DittoSR, MVFG, 5x and 6x) are read and kept and have no effect; `load`
-// names the ones that are set.
+// Options the selected layer cannot apply are read and kept. The log and
+// menu identify them. Renderer support for a request is separate from
+// which features the adapter and installed runtimes can actually provide.
 //
 // The menu over the game (larp-hle settings/menu.rs) is larp/hle/settings_menu.h:
 // a change made there is written to the file and queued for `asking`. The
@@ -48,8 +46,8 @@ struct Layer {
   void (*reflex_set)(u8 mode) = nullptr;
   // antilag::set (the AMD flavor's layer): Anti-Lag 2 on or off.
   void (*antilag_set)(bool on) = nullptr;
-  // frame::setting_rate (the AMD flavor's layer): the frame-rate cap the title's settings block takes, so
-  // the frame clock follows a cap of 120 or 240.
+  // frame::setting_rate (the AMD flavor's layer), frame::set_cap (the C++ one): the frame-rate cap the title's
+  // settings block takes, so the frame clock follows a cap of 120 or 240, or one changed in a run.
   void (*frame_setting_rate)(u32 rate) = nullptr;
   // dlssfg::ask: the pictures made to each of the title's frames.
   u32 (*dlssfg_ask)(u32 count) = nullptr;
@@ -62,6 +60,12 @@ struct Layer {
   // planes::ask_exposure: the finished picture's brightness offset in EV,
   // -2 to +2 (the released layer's; empty with the pinned one).
   void (*exposure_ask)(double ev) = nullptr;
+  // Experimental radar placement and scale. The GPU applies them only on native ultrawide output.
+  void (*hud_ask_placement)(double placement) = nullptr;
+  void (*hud_ask_scale)(double scale) = nullptr;
+  // The active C++ renderer accepts the extended generator and upscaler
+  // choices. It also reads LARP_CVV directly at device startup.
+  bool cpp_gpu = false;
 };
 // Before `load`.
 void set_layer(const Layer& layer) noexcept;
@@ -125,9 +129,18 @@ inline constexpr std::string_view LAYER_KEYS[] = {"pipeline_cache_dir", "keep_gr
 // The same of a file's text.
 [[nodiscard]] std::optional<std::string> layer_value_in(std::string_view text, std::string_view key);
 
-// A value of the menu's own file beside `settings` (`menu_style.ini`, which
-// the released build's settings menu writes; this build has no menu and only
-// reads it): `key = value` lines, trimmed, the last of a key.
+// Startup choices in menu_style.ini beside settings.ini. Read once for the
+// start options, preserving the last nonempty value for each exact key.
+class MenuFile {
+ public:
+  [[nodiscard]] static MenuFile parse(std::string_view text);
+  [[nodiscard]] std::optional<std::string> value(std::string_view key) const;
+
+ private:
+  std::vector<std::pair<std::string, std::string>> entries_;
+};
+[[nodiscard]] MenuFile read_menu(const Path& settings);
+// A single choice, for callers such as the console selection.
 [[nodiscard]] std::optional<std::string> menu_value(const Path& settings, std::string_view key);
 // The same of a file's text.
 [[nodiscard]] std::optional<std::string> menu_value_in(std::string_view text, std::string_view key);

@@ -11,15 +11,18 @@
 #include <format>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <variant>
 #include <vector>
 
 #include "check.h"
 #include "larp/gpu/dlssfg.h"
+#include "larp/gpu/host_retire.h"
 #include "larp/gpu/host_settle.h"
 #include "larp/gpu/host_show.h"
 #include "larp/gpu/queue.h"
+#include "larp/gpu/queues.h"
 
 using namespace larp;
 namespace gp = larp::gpu;
@@ -124,6 +127,69 @@ TEST(gpu_host_execute_compute_lists_furthest) {
   CHECK(g_log == "order 1 8 2\n");
 }
 
+TEST(gpu_host_execute_present_before_first_compute_keeps_plane_transitions) {
+  const Saved saved;
+  ho::Host host;
+  gp::list::HostList list;
+  ho::ExecuteCalls k;
+  k.late_threads = [] {};
+  k.tick = [] {};
+  k.flying = [] { return true; };
+  k.now_ms = [] { return u64{0}; };  // Skip the sweep.
+  k.working = [](bool) { return false; };
+  k.submitting = [](u64, usize) {};
+  k.object_send = [](ho::Host&, u64) {};
+  k.flights = [](ho::Host&, usize, u64, const std::function<void(std::span<const ho::FlightAt>, u64)>&) {
+    note("unexpected scan");
+    return false;
+  };
+  k.submit_zone = [](const std::function<void()>& run) { run(); };
+  k.list_of = [](const gp::list::HostList&) -> ID3D12GraphicsCommandList* { return nullptr; };
+  k.cast = [](ID3D12GraphicsCommandList*) -> std::expected<ID3D12CommandList*, ho::WinError> {
+    return reinterpret_cast<ID3D12CommandList*>(usize{1});
+  };
+  k.let_go = [](ID3D12CommandList*) {};
+  k.send_lists = [](ho::Host& h, std::array<u64, 2>& submitted, usize queue,
+                    std::span<ID3D12CommandList* const>) -> std::expected<u64, ho::WinError> {
+    const u64 value = ++submitted[queue];
+    h.signalled[queue].store(value);
+    return value;
+  };
+  k.card_sent = [](ho::Host&, usize) {};
+  k.layers_sent = [](usize, usize) { return std::vector<gp::cardzones::Layer>{}; };
+  k.sent_at = [] { return gp::cardzones::Sending{}; };
+  ho::set_execute_calls(k);
+
+  const usize planes[] = {100, 101, 100};
+  host.submitted.value[gp::queues::kGraphics] = 7;
+  const u64 started = ho::started();
+  const u64 sent = ho::late_stats()[0].load();
+  g_log.clear();
+  const u64 number = ho::execute_own(host, list, planes);
+  ho::retirement().started.store(started);
+  ho::late_stats()[0].store(sent);
+  CHECK(g_log.empty() && number == started + 1);
+  const std::lock_guard lock(ho::line_mutex());
+  const auto& line = ho::line_locked().line;
+  REQUIRE(line.size() == 1);
+  const auto* f = std::get_if<ho::Flight>(&line.front());
+  REQUIRE(f && f->queue == gp::queues::kGraphics && f->fence == 8);
+  const auto* touch = f->touch_ref();
+  REQUIRE(touch && touch->from == 7 && touch->textures.size() == 2);
+  const ho::FlightAt graphics[] = {{f->fence, touch}};
+  for (const usize key : planes) {
+    const auto it = touch->textures.find(key);
+    REQUIRE(it != touch->textures.end());
+    CHECK(it->second.bracket && !it->second.write);
+    // Even a read must wait for the plane to return to its original layout.
+    ho::Touch compute;
+    compute.textures[key] = {};
+    CHECK(ho::across(gp::queues::kCompute, compute, graphics, 0, 0).first == 8);
+    compute.textures[key].write = true;
+    CHECK(ho::across(gp::queues::kCompute, compute, graphics, 0, 0).first == 8);
+  }
+}
+
 TEST(gpu_host_execute_late_joins_line) {
   const Saved saved;
   stand_tables();
@@ -163,4 +229,62 @@ TEST(gpu_host_execute_fill_hooks) {
   ho::set_show_calls(show);
   gp::dlssfg::set_dlssfg_calls(fg);
   ho::set_settle_calls(settle);
+}
+
+TEST(gpu_host_run_own_reports_submission_even_when_the_signal_fails) {
+  const Saved restore;
+  ho::Host host;
+  ho::ExecuteCalls k;
+  g_log.clear();
+  k.cast = [](ID3D12GraphicsCommandList*) -> std::expected<ID3D12CommandList*, ho::WinError> {
+    return std::unexpected(ho::error_from_hresult(-1));
+  };
+  k.execute = [](void*, std::span<ID3D12CommandList* const>) { note("execute"); };
+  k.let_go = [](ID3D12CommandList*) { note("release"); };
+  k.signal = [](void*, ID3D12Fence*, u64) -> std::expected<void, ho::WinError> {
+    note("failed signal");
+    return std::unexpected(ho::error_from_hresult(-2));
+  };
+  k.card_sent = [](ho::Host&, usize) { note("sent"); };
+  ho::set_execute_calls(k);
+  ho::OwnProgress progress{true, true};
+  CHECK(!ho::run_own(host, nullptr, nullptr, 1, &progress));
+  CHECK(!progress.submitted && !progress.clock_failed && g_log.empty());
+  k.cast = [](ID3D12GraphicsCommandList*) -> std::expected<ID3D12CommandList*, ho::WinError> {
+    return reinterpret_cast<ID3D12CommandList*>(usize{1});
+  };
+  ho::set_execute_calls(k);
+  CHECK(!ho::run_own(host, nullptr, nullptr, 1, &progress));
+  CHECK(progress.submitted && !progress.clock_failed && g_log == "execute\nrelease\nfailed signal\n");
+  k.signal = [](void*, ID3D12Fence*, u64) -> std::expected<void, ho::WinError> {
+    note("signal");
+    return {};
+  };
+  ho::set_execute_calls(k);
+  g_log.clear();
+  progress = {};
+  CHECK(ho::run_own(host, nullptr, nullptr, 2, &progress).has_value());
+  CHECK(progress.submitted && !progress.clock_failed && g_log == "execute\nrelease\nsignal\nsent\n");
+  k.card_sent = [](ho::Host&, usize) {
+    note("clock");
+    throw std::bad_alloc{};
+  };
+  ho::set_execute_calls(k);
+  g_log.clear();
+  CHECK(ho::run_own(host, nullptr, nullptr, 3, &progress).has_value());
+  CHECK(progress.submitted && progress.clock_failed && g_log == "execute\nrelease\nsignal\nclock\n");
+  k.execute = [](void*, std::span<ID3D12CommandList* const>) {
+    note("execute");
+    throw std::bad_alloc{};
+  };
+  ho::set_execute_calls(k);
+  g_log.clear();
+  progress = {};
+  bool failed = false;
+  try {
+    (void)ho::run_own(host, nullptr, nullptr, 4, &progress);
+  } catch (const std::bad_alloc&) {
+    failed = true;
+  }
+  CHECK(failed && progress.submitted && !progress.clock_failed && g_log == "execute\nrelease\n");
 }

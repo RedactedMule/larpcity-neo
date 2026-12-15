@@ -13,6 +13,7 @@
 #include "larp/core/log.h"
 #include "larp/gpu/descriptor.h"
 #include "larp/gpu/dxgi.h"
+#include "larp/gpu/host_list.h"
 #include "larp/gpu/hud_layout.h"
 #include "larp/gpu/hudless.h"
 #include "larp/gpu/pipeline.h"
@@ -43,10 +44,12 @@ struct DrawReal {
   }
   template <class F>
   void note_program(const HostList* list, F&& what) const {
-    if (h.host_list_note_program == nullptr) return;
     using Fn = std::remove_reference_t<F>;
-    h.host_list_note_program(list, [](const void* c) -> std::string { return (*static_cast<const Fn*>(c))(); },
-                             &what);
+    const auto describe = [](const void* c) -> std::string { return (*static_cast<const Fn*>(c))(); };
+    if (h.host_list_note_program == list::draw_note_program) [[likely]]
+      list->note_program(describe, &what);
+    else if (h.host_list_note_program)
+      h.host_list_note_program(list, describe, &what);
   }
   static bool hud_layout_active() { return hud_layout::active(); }
   static std::shared_ptr<resource::HostTexture> host_copy_made(usize t) { return resource::host_copy_made(as_this(t)); }

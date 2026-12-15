@@ -14,6 +14,7 @@
 #include "larp/gpu/host.h"
 #include "larp/gpu/host_adapter.h"
 #include "larp/gpu/host_device.h"
+#include "larp/gpu/host_list.h"
 #include "larp/gpu/host_pure.h"
 #include "larp/gpu/host_report.h"
 #include "larp/gpu/hostmem.h"
@@ -33,6 +34,17 @@ std::vector<uptr> g_released;
 constexpr i64 kUmd = (i64{32} << 48) | (i64{15} << 32) | (i64{16664} << 16) | 1;
 
 ID3D12Device* fake_device() { return reinterpret_cast<ID3D12Device*>(uptr{0x100}); }
+
+struct RestoreCalls {
+  ho::CreateCalls create = ho::create_calls();
+  ho::DeviceCalls device = ho::device_calls();
+  ho::AdapterCalls adapter = ho::adapter_calls();
+  ~RestoreCalls() {
+    ho::set_create_calls(create);
+    ho::set_adapter_calls(adapter);
+    ho::set_device_calls(device);
+  }
+};
 
 void stand_in() {
   g_features = g_casts = g_descs = g_umds = 0;
@@ -74,8 +86,9 @@ void stand_in() {
   ho::set_create_calls(c);
 }
 
-// The hook tables fill_host_hooks changes, as they were.
+// Take this snapshot before stand_in so fake adapters never reach the next test.
 struct Saved {
+  RestoreCalls restore;
   ho::ReportHooks report = ho::report_hooks();
   gpu::hostmem::HostmemHooks hostmem = gpu::hostmem::hostmem_hooks();
   gpu::cardmem::CardmemHooks cardmem = gpu::cardmem::cardmem_hooks();
@@ -92,7 +105,20 @@ struct Saved {
 
 }  // namespace
 
+TEST(gpu_host_answers_anisotropic_point_mips_are_device_local) {
+  ho::Host::Answers older, newer;
+  int queries = 0;
+  const auto unavailable = [&] { ++queries; return false; };
+  const auto available = [&] { ++queries; return true; };
+  CK(!older.aniso_point_mip(unavailable));
+  CK(newer.aniso_point_mip(available));
+  CK(!older.aniso_point_mip(available));
+  CK(newer.aniso_point_mip(unavailable));
+  CK(queries == 2);
+}
+
 TEST(gpu_host_answers_are_asked_once_and_let_go_last) {
+  const Saved saved;
   stand_in();
   {
     ho::Host h;
@@ -143,9 +169,26 @@ TEST(gpu_host_fill_hooks_keeps_the_tables_other_entries) {
      gpu::draw::draw_hooks().host_depth_bounds != nullptr);
 }
 
-TEST(gpu_host_hooks_answer_from_the_cell) {
-  stand_in();
+TEST(gpu_host_dred_switch_reaches_early_reports_and_list_markers) {
   const Saved saved;
+  const auto markers_on = ho::real_host_list_calls().dred_on;
+  REQUIRE(markers_on != nullptr);
+  for (const bool enabled : {false, true}) {
+    auto create = saved.restore.create;
+    create.dred_on = enabled ? +[] { return true; } : +[] { return false; };
+    ho::set_create_calls(create);
+    ho::report_hooks().dred_on = nullptr;
+    ho::fill_host_hooks();
+    const auto reports_on = ho::report_hooks().dred_on;
+    REQUIRE(reports_on != nullptr);
+    CK(reports_on() == enabled);
+    CK(markers_on() == enabled);
+  }
+}
+
+TEST(gpu_host_hooks_answer_from_the_cell) {
+  const Saved saved;
+  stand_in();
   ho::fill_host_hooks();
   { auto old = ho::detail::reset_host_cell(); }
   // Not made: what must not make one says none.

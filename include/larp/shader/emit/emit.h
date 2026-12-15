@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "larp/core/hash.h"
 #include "larp/shader/dxbc.h"
 #include "larp/shader/emit/by_hash.h"
 #include "larp/shader/emit/sampler.h"
@@ -42,8 +43,8 @@ struct Source {
 };
 [[nodiscard]] std::span<const Source> sources() noexcept;
 
-// The switches the translation of a shader reads (`LARP_...`): part of what
-// a kept translation was made with.
+// Global translator switches. LARP_NO_LIVE_QUADS is keyed separately by
+// rules_for, so selecting a pixel program leaves unrelated entries usable.
 inline constexpr std::array<std::string_view, 12> kSwitches = {
     "LARP_TABLE_BOUNDS",
     "LARP_DXIL_LAYOUT",
@@ -68,13 +69,82 @@ using by_hash::rules_for;
 // host-specific forms): 32 lets console wave64 compute programs whose
 // cross-lane code stays inside 32-lane halves run in waves of 32.
 void set_host_max_wave(u32 lanes) noexcept;
+// The device capability, independent of a temporary lane-pair lowering.
+[[nodiscard]] u32 host_max_wave() noexcept;
 // Whether lowering uses the forms for an adapter limited to 32 lanes.
 [[nodiscard]] bool host_uses_wave32() noexcept;
-// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to
-// their user-data rows (shader::kUserZero says why; Neo patch upstream/0105).
+// One byte in the translation, offline index and pipeline cache identities.
+// Keep the earlier generic and NVIDIA values. Unknown adapters must not opt
+// into AMD-specific corrections.
+enum class HostVendor : u8 { Other = 0, Nvidia = 1, Amd = 2, Intel = 3 };
+[[nodiscard]] constexpr HostVendor vendor_for_pci(u32 id) noexcept {
+  if (id == 0x10de) return HostVendor::Nvidia;
+  if (id == 0x1002) return HostVendor::Amd;
+  if (id == 0x8086) return HostVendor::Intel;
+  return HostVendor::Other;
+}
+// Supply the DeviceId from the same DXGI descriptor as the vendor. A
+// vendor-only query cannot identify a particular AMD generation.
+void set_host_vendor(HostVendor vendor, u32 device_id = 0) noexcept;
+[[nodiscard]] constexpr bool rdna2_discrete(HostVendor vendor, u32 id) noexcept {
+  return vendor == HostVendor::Amd && ((id >= 0x73a0 && id <= 0x73ff) || (id >= 0x7420 && id <= 0x743f));
+}
+[[nodiscard]] HostVendor host_vendor() noexcept;
+[[nodiscard]] inline bool host_amd() noexcept { return host_vendor() == HostVendor::Amd; }
+
+// Intel Xe2 on native Windows requires committed ray getters behind a
+// triangle-hit branch (LarpCity b69ac242, MaxiMaster3557's 55edfe65).
+// LARP_COMMITTED_GUARD=0 or 1 overrides that default on any adapter.
+inline constexpr u8 kIntelCommittedGuard = 1;
+[[nodiscard]] bool committed_guard_for(HostVendor vendor, bool wine, std::string_view setting) noexcept;
+[[nodiscard]] u8 intel_forms_for(HostVendor vendor);
+[[nodiscard]] inline u8 intel_forms() { return intel_forms_for(host_vendor()); }
+[[nodiscard]] inline bool committed_guard() { return (intel_forms() & kIntelCommittedGuard) != 0; }
+// The cache, offline index and warm manifest share the effective bits.
+// When all are off, append nothing to the existing key.
+void hash_intel_forms(Blake3& hash, u8 forms) noexcept;
+
+// A wrapper can report the NVIDIA vendor ID on a 64-lane device. Do not
+// infer this profile from a missing wave query or a temporary lowering.
+[[nodiscard]] constexpr bool nvidia_wave64(HostVendor vendor, u32 max_wave) noexcept {
+  return vendor == HostVendor::Nvidia && max_wave == 64;
+}
+void hash_wave_profile(Blake3& hash, HostVendor vendor, u32 max_wave) noexcept;
+
+// Empty and absent settings share a cache key. Use SDK container metadata
+// on AMD, Intel and NVIDIA with a confirmed 32- or 64-lane wave profile.
+// LARP_DXIL_LAYOUT=original selects the earlier layout for comparisons.
+[[nodiscard]] constexpr bool sdk_layout_for(HostVendor vendor, std::string_view setting, u32 max_wave = 0) noexcept {
+  if (!setting.empty()) return setting == "sdk";
+  return vendor == HostVendor::Amd || vendor == HostVendor::Intel ||
+         (vendor == HostVendor::Nvidia && (max_wave == 32 || max_wave == 64));
+}
+
+// AMD needs a wave-uniform index before the pixel shader heap clamp.
+// LARP_HEAP_FIRST_LANE=0 opts out. Only pixel shader keys depend on it.
+[[nodiscard]] bool heap_first_lane_for(HostVendor vendor, std::string_view setting) noexcept;
+[[nodiscard]] bool rdna2_heap_fix_for(HostVendor vendor, bool rdna2, std::string_view setting) noexcept;
+
+// This compatibility setter treats false as an unspecified vendor.
+// Use set_host_vendor for AMD and Intel.
 void set_host_nvidia(bool nvidia) noexcept;
-// Whether the host GPU is NVIDIA's (set_host_nvidia; false until set).
+// NVIDIA's graphics stages add the host's zero to their user-data rows
+// (shader::kUserZero says why, Neo patch upstream/0105).
 [[nodiscard]] bool host_nvidia() noexcept;
+
+// Pixel discard compatibility (LarpCity #353, Dyll-Dot, and Arc 0ecb14e51).
+// Discarded lanes leave at the discard. Derivatives along alpha-tested edges
+// can differ. Only the native Windows Intel profile takes this by default.
+struct NoLiveQuads {
+  bool all = false;
+  std::vector<u64> named;
+  [[nodiscard]] bool takes(u64 hash) const noexcept;
+};
+[[nodiscard]] NoLiveQuads parse_no_live_quads(std::string_view setting);
+// Resolve after adapter discovery. Even an explicit off setting wins.
+[[nodiscard]] const NoLiveQuads& no_live_quads_for(HostVendor vendor, bool wine,
+                                                  const NoLiveQuads* configured);
+[[nodiscard]] const NoLiveQuads& no_live_quads();
 
 // Optional lowering rules. Keep the requested bits distinct from hardware support
 // so even an unsupported request has its own cache identity.
@@ -90,6 +160,13 @@ struct TranslationOptions {
   bool compact_half = false;
   bool fixed_cbv = false;  // Promote only fixed-offset table loads.
   bool direct_words = false;  // Put fixed descriptor entries in user data.
+  bool heap_first_lane = false;  // Scalarize uniform pixel shader heap indices.
+  bool rdna2_heap_fix = false;
+  // iceboerg00/larp-amd #13. This compute program joins per-lane indices
+  // behind a branch. Only its nonconstant handles need the divergent bit.
+  [[nodiscard]] constexpr bool divergent_heap_for(HwStage stage, u64 hash) const noexcept {
+    return rdna2_heap_fix && stage == HwStage::Cs && hash == 0x3e28'ebd6'128b'd351ull;
+  }
 };
 void set_host_native_f16(bool supported) noexcept;
 [[nodiscard]] TranslationOptions translation_options();
@@ -133,6 +210,12 @@ inline constexpr u32 kDefaultLoopLimit = u32{1} << 20;
 // Whether a lane stopped by the iteration limit says so: in diagnostics
 // builds with LARP_LOOP_REPORT set (not `0`). Read once.
 [[nodiscard]] bool loop_report();
+// On AMD adapters collapse empty edges before merging loop latches. Windows
+// defaults on, Wine defaults off. LARP_JOIN_EDGES=1 or 0 overrides that choice.
+[[nodiscard]] bool join_edges_for(HostVendor vendor, bool wine, std::string_view setting);
+[[nodiscard]] bool join_edges();
+// The offline index, translator and pipeline manifest must agree on this bit.
+void hash_join_edges(Blake3& hash, bool enabled);
 // The clean-up passes that run over a translated program before it is
 // written (bitcode/opt.rs's pass bits): LARP_SHADER_OPT, every pass when it
 // is unset. Read once.
@@ -154,9 +237,26 @@ inline constexpr u32 kOptZeroPair = 4096;
 inline constexpr u32 kOptAddress = 8192;
 inline constexpr u32 kOptLoopTables = 16384;
 inline constexpr u32 kOptDynamicSmem = 32768;
+inline constexpr u32 kOptScaled = 1u << 24;
+// LARP_SHADER_OPT=grouped adds only grouped phi retries to the default
+// passes. The joined profile also enables the scaled profile's passes.
+inline constexpr u32 kOptJoined = 1u << 25;
+inline constexpr u32 kOptSaturate = 1u << 26;
+inline constexpr u32 kOptReadSpans = 1u << 23;
+inline constexpr u32 kOptLiveMesh = 1u << 22;
 inline constexpr u32 kOptDefer = 65536;
 inline constexpr u32 kOptPages = 131072;
 inline constexpr u32 kOptWaves = 262144;
+inline constexpr u32 kOptNorm = 524288;
+inline constexpr u32 kOptPackedBias = 1048576;
+
+// For normalized fields of 1 to 16 bits. Split x/(2^w-1) into a
+// power-of-two scaling and a small correction to avoid shader division.
+struct NormFactors { f32 scale, correction; };
+constexpr NormFactors norm_factors(u32 w) {
+  const u32 base = 1u << w;
+  return {1.0f / static_cast<f32>(base), static_cast<f32>(1.0 / static_cast<double>(base - 1))};
+}
 
 // Two overlapping 32 KiB halves allow a fixed read up to 32 KiB from any
 // aligned base in the first half. Only publish complete 64 KiB views.

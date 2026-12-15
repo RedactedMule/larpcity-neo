@@ -800,7 +800,7 @@ bool is_log(const Path& path) {
 }  // namespace
 
 std::optional<Path> controls_file(std::optional<std::wstring_view> explicit_path, const Path& root,
-                                  const Path& bin_dir, const Path* cwd) {
+                                  const Path& bin_dir, const Path* cwd, const Path* settings_dir) {
   std::vector<Path> places;
   if (explicit_path) {
     std::wstring_view given = *explicit_path;
@@ -813,6 +813,7 @@ std::optional<Path> controls_file(std::optional<std::wstring_view> explicit_path
   places.push_back(root / L"data" / L"7952987A" / L"controls.ini");
   places.push_back(bin_dir / L"controls.ini");
   if (cwd != nullptr) places.push_back(*cwd / L"controls.ini");
+  if (settings_dir != nullptr) places.push_back(*settings_dir / L"controls.ini");
   for (Path& place : places)
     if (is_file(place)) return std::move(place);
   return std::nullopt;
@@ -892,17 +893,22 @@ int run() {
                     ? places.bin_dir.parent_path()
                     : places.bin_dir;
 
+  // The data folder larp uses, and whether `LARP_DATA_DIR` names it, read as
+  // larp reads the variable (spaces and quotes trimmed, empty = unset).
+  const Result<Config> config = Config::load();
+  const std::optional<std::wstring> data_env = env(L"LARP_DATA_DIR");
+  const bool data_env_set = data_env && env_path_value(*data_env).has_value();
+
   std::error_code ec;
   const Path cwd = std::filesystem::current_path(ec);
   const std::optional<std::wstring> explicit_controls = env(L"LARP_CONTROLS_INI");
+  const std::optional<Path> settings_dir =
+      config ? std::optional<Path>(config->data_dir / L"7952987A") : std::nullopt;
   places.controls = controls_file(
       explicit_controls ? std::optional<std::wstring_view>(*explicit_controls) : std::nullopt, places.root,
-      places.bin_dir, ec ? nullptr : &cwd);
+      places.bin_dir, ec ? nullptr : &cwd, settings_dir ? &*settings_dir : nullptr);
 
-  const Result<Config> config = Config::load();
-  const std::optional<std::wstring> data_env = env(L"LARP_DATA_DIR");
-  places.data = data_dirs(config ? std::optional<Path>(config->data_dir) : std::nullopt,
-                          data_env && !data_env->empty(), places.root);
+  places.data = data_dirs(config ? std::optional<Path>(config->data_dir) : std::nullopt, data_env_set, places.root);
 
   // The user's profile folder as Windows gives it.
   if (const std::optional<std::wstring> profile = env(L"USERPROFILE")) {

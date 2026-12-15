@@ -1,6 +1,11 @@
 /* Offline join of pipeline timing names to cached DXIL. Never opens a cache
  * for conversion. Run with the original translator switches in the environment.
+ * Defaults to the build vendor. Use --vendor=amd, --vendor=nvidia,
+ * --vendor=intel or --vendor=other before CACHE to match a capture.
+ * Use other for generic translations from before Intel was distinguished.
  * Use --native-f16 when indexing a run with native 16-bit hardware support.
+ * --replay-quad takes pixel input IDs and emits the runtime quad-mask variant.
+ * As with --replay, these are translations before any file replacements.
  * The optional directory supplies earlier versions of translator source files
  * for comparisons where the rule selection and entry format are unchanged. */
 #include <array>
@@ -9,8 +14,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
+#include <span>
 #include <string>
 #include <set>
+#include <string_view>
 #include <vector>
 
 #include "larp/core/hash.h"
@@ -37,6 +45,21 @@ std::string digits(std::span<const u8> bytes) {
   return out;
 }
 
+// The translator accepts other stages in quad mode but leaves them unmasked.
+constexpr bool quad_pixel(shader::HwStage stage, std::span<const em::UserData> words) {
+  if (stage != shader::HwStage::Ps) return false;
+  for (const auto& word : words)
+    if (static_cast<u32>(word.root) == em::shader::kUserQuadMask) return true;
+  return false;
+}
+
+static_assert([] {
+  constexpr auto mask = static_cast<shader::RootType>(em::shader::kUserQuadMask);
+  constexpr std::array data{em::UserData{}, em::UserData{.root = mask}};
+  return quad_pixel(shader::HwStage::Ps, data) && !quad_pixel(shader::HwStage::Ps, std::span(data).first(1)) &&
+         !quad_pixel(shader::HwStage::Cs, data);
+}());
+
 u32 number(std::string_view text) {
   u32 v{};
   const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), v);
@@ -58,33 +81,68 @@ auto digest(const fs::path& overlay) {
     hash.pod(u64{bytes.size()}).update(bytes.data(), bytes.size());
   }
   hash.pod(em::loop_limit()).pod(em::shader::view_heap_limit()).pod(em::shader::view_title_limit());
-  hash.pod(static_cast<u8>(em::host_uses_wave32())).pod(static_cast<u8>(em::host_nvidia()));
+  hash.pod(static_cast<u8>(em::host_uses_wave32())).pod(static_cast<u8>(em::host_vendor()));
+  em::hash_wave_profile(hash, em::host_vendor(), em::host_max_wave());
+  em::hash_join_edges(hash, em::join_edges());
   for (const auto name : shader::kSwitches) {
     hash.update(name.data(), name.size()).update("=", 1);
     if (const char* v = std::getenv(std::string(name).c_str())) hash.update(v, std::char_traits<char>::length(v));
     hash.pod(u8{0});
   }
   if (const auto opt = em::translation_options(); opt.native_f16) hash.pod(static_cast<u8>(opt.supports_f16));
+  em::hash_intel_forms(hash, em::intel_forms());
   hash.pod(em::shader_opt());
   return hash.finish256();
 }
 
+constexpr std::optional<em::HostVendor> parse_vendor(std::string_view name) {
+  if (name == "nvidia") return em::HostVendor::Nvidia;
+  if (name == "amd") return em::HostVendor::Amd;
+  if (name == "intel") return em::HostVendor::Intel;
+  if (name == "other") return em::HostVendor::Other;
+  return std::nullopt;
+}
+static_assert(parse_vendor("intel") == em::vendor_for_pci(0x8086));
+static_assert(parse_vendor("other") == em::vendor_for_pci(0));
+static_assert(parse_vendor("amd") == em::vendor_for_pci(0x1002));
+static_assert(parse_vendor("nvidia") == em::vendor_for_pci(0x10de));
+static_assert(!parse_vendor("") && !parse_vendor("unknown"));
+
 int run(int argc, char** argv) {
+  // The offline index has no adapter callback. Match the runtime vendor
+  // before computing a cache identity or translating the first program.
+#ifdef LARP_CPP_AMD
+  auto selected = em::HostVendor::Amd;
+#else
+  auto selected = em::HostVendor::Nvidia;
+#endif
+  if (argc > 1 && std::string_view(argv[1]).starts_with("--vendor=")) {
+    const auto vendor = parse_vendor(std::string_view(argv[1]).substr(9));
+    if (!vendor) {
+      std::cerr << "expected --vendor=amd, --vendor=nvidia, --vendor=intel or --vendor=other\n";
+      return 2;
+    }
+    selected = *vendor;
+    --argc;
+    ++argv;
+  }
   const bool native = (argc == 6 || argc == 7) && std::string_view(argv[5]) == "--native-f16";
   const int index_args = argc - (native ? 1 : 0);
   const bool columns = argc == 9 && std::string_view(argv[5]) == "--link-columns";
-  const bool link = columns || (argc == 9 && std::string_view(argv[5]) == "--link");
-  const bool replay = link || (argc > 7 && std::string_view(argv[5]) == "--replay");
+  const bool link_quad = argc == 9 && std::string_view(argv[5]) == "--link-quad";
+  const bool link = columns || link_quad || (argc == 9 && std::string_view(argv[5]) == "--link");
+  const bool quad = argc > 5 && std::string_view(argv[5]) == "--replay-quad";
+  const bool replay = link || quad || (argc > 5 && std::string_view(argv[5]) == "--replay");
   std::vector<u8> mesh, pixel;
-  if (!replay && index_args != 5 && index_args != 6) {
-    std::cerr << "usage: shader_index CACHE VIEW_COUNT TITLE_END WAVE_LANES [--native-f16] [SOURCE_OVERLAY]\n"
-                 "       shader_index CACHE VIEW_COUNT TITLE_END WAVE_LANES (--replay NEW_DIR HASH ... | --link[-columns] NEW_DIR MESH PIXEL)\n";
+  if ((replay && argc < 8) || (!replay && index_args != 5 && index_args != 6)) {
+    std::cerr << "usage: shader_index [--vendor=amd|nvidia|intel|other] CACHE VIEW_COUNT TITLE_END WAVE_LANES [--native-f16] [SOURCE_OVERLAY]\n"
+                 "       shader_index [--vendor=amd|nvidia|intel|other] CACHE VIEW_COUNT TITLE_END WAVE_LANES (--replay[-quad] NEW_DIR HASH ... | --link[-columns|-quad] NEW_DIR MESH PIXEL)\n";
     return 2;
   }
   const fs::path dir(argv[1]);
   const u32 count = number(argv[2]);
   if (count == 0 || number(argv[3]) >= count) return 2;
-  em::set_host_nvidia(true);
+  em::set_host_vendor(selected);
   if (replay || native) em::set_host_native_f16(true);
   em::set_host_max_wave(number(argv[4]));
   em::shader::set_view_heap_limit(count - 1);
@@ -114,7 +172,7 @@ int run(int argc, char** argv) {
       if (link) {
         (name == argv[7] ? mesh : pixel) = bytes;
         if (!wanted.empty()) continue;
-        auto linked = em::link_mesh(mesh, pixel, columns);
+        auto linked = em::link_mesh(mesh, pixel, columns, link_quad);
         if (!linked) return 10;
         const auto save = [&](const char* file, const auto& code) {
           std::ofstream out(fs::path(argv[6]) / file, std::ios::binary);
@@ -124,8 +182,9 @@ int run(int argc, char** argv) {
         };
         if (!save("mesh.dxil", linked->mesh.dxil) || !save("pixel.dxil", linked->pixel.dxil)) return 9;
         auto ms = em::translate(mesh);
-        auto ps = em::translate(pixel);
-        if (!ms || !ps) return 11;
+        auto ps = link_quad ? em::translate_quad_masked(pixel) : em::translate(pixel);
+        if (!ms || !ps || (link_quad && !quad_pixel(ps->stage, ps->user_data))) return 11;
+        if (em::declared_mesh_bytes(linked->mesh.dxil).value_or(~u64{0}) > em::container::kMeshOutputLimit) return 11;
         const auto id = gpu::mesh_pair::identity(ms->dxil, ps->dxil);
         const auto pair = gpu::mesh_pair::encode(id, linked->mesh.dxil, linked->pixel.dxil);
         ms->dxil.clear();
@@ -138,12 +197,16 @@ int run(int argc, char** argv) {
         std::cerr << "removed " << linked->removed << " fields\n";
         return 0;
       }
-      const auto result = em::translate(bytes);
+      const auto result = quad ? em::translate_quad_masked(bytes) : em::translate(bytes);
       if (!result) {
         std::cerr << name << " failed " << result.error().message() << '\n';
         return 8;
       }
-      std::ofstream out(fs::path(argv[6]) / (name + ".dxil"), std::ios::binary);
+      if (quad && !quad_pixel(result->stage, result->user_data)) {
+        std::cerr << name << " expected a pixel shader with a quad mask\n";
+        return 8;
+      }
+      std::ofstream out(fs::path(argv[6]) / (name + (quad ? ".quad.dxil" : ".dxil")), std::ios::binary);
       out.write(reinterpret_cast<const char*>(result->dxil.data()), static_cast<std::streamsize>(result->dxil.size()));
       out.close();
       if (!out) return 9;

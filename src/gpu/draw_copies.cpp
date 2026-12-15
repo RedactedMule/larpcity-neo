@@ -4,6 +4,7 @@
 // and where a constant view or a root constant view reads its bytes
 // (`table_constants`, `root_view`, `view_bias`, `refresh_root_srv`).
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <format>
 #include <mutex>
@@ -67,6 +68,35 @@ void Memo::clear() {
   }
 }
 
+namespace {
+
+// Both the general lookup and root CBVs have already probed the feed.
+ShadowRef memo_after_feed_miss(Memo& memo, u64 address, u64 len) {
+  // Before the find: a change it does not see moves the count after.
+  const u64 seq_now = descriptor::stage::seq();
+  const u64 frame_now = frame::current();
+  if (seq_now != memo.seq || frame_now != memo.frame) {
+    memo.clear();
+    memo.seq = seq_now;
+    memo.frame = frame_now;
+  }
+  if (memo.slots.empty()) memo.slots.resize(kMemoSlots);
+  const usize i = memo_slot(address, len);
+  if (memo.slots[i] && memo.slots[i]->address == address && memo.slots[i]->len == len) {
+    memo.slots[i]->shadow->used_again();
+    return memo.slots[i]->shadow;
+  }
+  const auto find_hook = draw_hooks().shadow_find;
+  ShadowRef found = find_hook != nullptr ? find_hook(address, len) : nullptr;
+  if (found) {
+    if (!memo.slots[i]) ++memo.filled;
+    memo.slots[i] = Memo::Slot{address, len, found};
+  }
+  return found;
+}
+
+}  // namespace
+
 ShadowRef Memo::find(u64 address, u64 len, Asker asker) {
   (void)asker;
   // Bytes of the fed heap: its one copy, which every title buffer in the
@@ -76,27 +106,7 @@ ShadowRef Memo::find(u64 address, u64 len, Asker asker) {
   if (const heapfeed::Shadow* fed = heapfeed::copy_holding(address, len); fed != nullptr && *fed) {
     return std::static_pointer_cast<shadow::Shadow>(std::const_pointer_cast<void>(*fed));
   }
-  // Before the find: a change it does not see moves the count after.
-  const u64 seq_now = descriptor::stage::seq();
-  const u64 frame_now = frame::current();
-  if (seq_now != seq || frame_now != frame) {
-    clear();
-    seq = seq_now;
-    frame = frame_now;
-  }
-  if (slots.empty()) slots.resize(kMemoSlots);
-  const usize i = memo_slot(address, len);
-  if (slots[i] && slots[i]->address == address && slots[i]->len == len) {
-    slots[i]->shadow->used_again();
-    return slots[i]->shadow;
-  }
-  const auto find_hook = draw_hooks().shadow_find;
-  ShadowRef found = find_hook != nullptr ? find_hook(address, len) : nullptr;
-  if (found) {
-    if (!slots[i]) ++filled;
-    slots[i] = Slot{address, len, found};
-  }
-  return found;
+  return memo_after_feed_miss(*this, address, len);
 }
 
 // ---- Scratch, upload blocks, the tables done ----
@@ -137,14 +147,13 @@ void State::tables_done() {
   // (the tables stay described).
   for (auto& slots : table_slots)
     for (SlotTable& s : slots) s.built->reuse();
-  for (auto& [index_of, b] : persistent) {
+  persistent.for_each([&](const u32&, std::unique_ptr<Built>& b) {
     b->reuse();
     if (built_pool.size() < kBuiltPoolMost) built_pool.push_back(std::move(b));
-  }
-  persistent.clear();
-  reuse_map(persistent);
+  });
+  persistent.clear_bounded(kKeepBytes);
   singles.second.clear();
-  list_views.clear();
+  list_views.clear_bounded(kKeepBytes);
   tables_gone = true;
 }
 
@@ -154,19 +163,34 @@ void State::upload_block(u64 at, u64 len) {
 
 bool State::in_upload_block(u64 address) const noexcept { return in_blocks(upload_blocks, address); }
 
-std::optional<std::tuple<HostRef, u64, u64, u64>> State::upload_view(const HostList* list, u64 address) {
+// Both callers share the first-use allocation and deferred copy. The block
+// owns the allocation until list reset, so a CBV only needs the address.
+static const UploadBlock* prepared_upload(std::vector<UploadBlock>& upload_blocks, const HostList* list, u64 address) {
+  if (upload_blocks.empty()) return nullptr;
   const auto block = std::ranges::find_if(
       upload_blocks, [&](const UploadBlock& b) { return b.start <= address && address - b.start < b.len; });
-  if (block == upload_blocks.end()) return std::nullopt;
+  if (block == upload_blocks.end()) return nullptr;
   if (!block->copy) {
     std::optional<ScratchView> v = scratch_view(list, block->len);
-    if (!v) return std::nullopt;
+    if (!v) return nullptr;
     defer_fill(list, v->to, block->start, static_cast<usize>(block->len), StepFrom::FillUpload);
     block->copy = UploadBlock::Copy{std::move(v->buffer), v->offset, v->gpu};
   }
+  return &*block;
+}
+
+std::optional<std::tuple<HostRef, u64, u64, u64>> State::upload_view(const HostList* list, u64 address) {
+  const UploadBlock* block = prepared_upload(upload_blocks, list, address);
+  if (!block) return std::nullopt;
   const u64 into = address - block->start;
   return std::tuple<HostRef, u64, u64, u64>{block->copy->buffer, block->copy->offset + into, block->copy->gpu + into,
                                             block->len - into};
+}
+
+std::optional<u64> State::upload_view_gpu(const HostList* list, u64 address) {
+  const UploadBlock* block = prepared_upload(upload_blocks, list, address);
+  if (!block) return std::nullopt;
+  return block->copy->gpu + (address - block->start);
 }
 
 // ---- Constant views ----
@@ -224,16 +248,20 @@ std::optional<Constants> on_card(const HostList* list, const ShadowRef& shadow, 
   // The first copies in each 64 KiB of title memory, named: what the title
   // keeps there says what would let the view be bound.
   {
-    static std::mutex named_mu;
-    static std::vector<u64> named;
-    const std::lock_guard lock(named_mu);
-    if (named.size() < 32 && std::ranges::find(named, address >> 16) == named.end()) {
-      named.push_back(address >> 16);
-      const auto [start, len] = shadow->span();
-      log_text(Level::Debug, kModule,
-               std::format("constant view: copied on the card ({}): title {:#x}, {} bytes, {:#x} bytes into the "
-                           "copy of {:#x}+{:#x}",
-                           reason, address, size, address - start, start, len));
+    static std::atomic<bool> named_full{false};
+    if (!named_full.load(std::memory_order_relaxed)) {
+      static std::mutex named_mu;
+      static std::vector<u64> named;
+      const std::lock_guard lock(named_mu);
+      if (named.size() < 32 && std::ranges::find(named, address >> 16) == named.end()) {
+        named.push_back(address >> 16);
+        if (named.size() >= 32) named_full.store(true, std::memory_order_relaxed);
+        const auto [start, len] = shadow->span();
+        log_text(Level::Debug, kModule,
+                 std::format("constant view: copied on the card ({}): title {:#x}, {} bytes, {:#x} bytes into the "
+                             "copy of {:#x}+{:#x}",
+                             reason, address, size, address - start, start, len));
+      }
     }
   }
   const auto& h = draw_hooks();
@@ -249,19 +277,25 @@ std::optional<Constants> table_constants(const HostList* list, const descriptor:
                                          u64 address, u32 size) {
   const auto& h = draw_hooks();
   // Fed in the card's memory: read where it is, at its offset in the heap view.
-  if (heapfeed::holds(address, size)) {
-    if (const ShadowRef shadow = memo.find(address, size, Asker::Constants); shadow && shadow->fed()) {
+  if (const heapfeed::Shadow* fed = heapfeed::copy_holding(address, size); fed != nullptr && *fed) {
+    auto* const s = static_cast<shadow::Shadow*>(const_cast<void*>(fed->get()));
+    if (s->fed()) {
+      const auto refresh_fed = [&] {
+        if (list != nullptr && s->only_held() && !s->is_uploaded() && list->holds_copy_lately(s)) return;
+        shadow::Shadow::refresh(std::static_pointer_cast<shadow::Shadow>(std::const_pointer_cast<void>(*fed)),
+                                as_list(list), address, size, kAsk);
+      };
       if (const std::optional<u32> units = host != nullptr ? host->heap_view(address, size, true) : std::nullopt) {
-        shadow::Shadow::refresh(shadow, as_list(list), address, size, kAsk);
+        refresh_fed();
         if (h.host_constants_in_place != nullptr) h.host_constants_in_place();
         return Constants{Constants::Kind::InHeap, *units, nullptr, 0};
       }
       // No heap view: on 256 bytes with the view's room, bound in the card
       // buffer where it is; else filled from title memory below.
-      if (shadow->room(address) >= next_multiple_of_256(size)) {
-        if (const std::optional<u64> offset = shadow->offset_in(address); offset && *offset % 256 == 0) {
-          shadow::Shadow::refresh(shadow, as_list(list), address, size, kAsk);
-          return Constants{Constants::Kind::At, 0, shadow->buffer, *offset};
+      if (s->room(address) >= next_multiple_of_256(size)) {
+        if (const std::optional<u64> offset = s->offset_in(address); offset && *offset % 256 == 0) {
+          refresh_fed();
+          return Constants{Constants::Kind::At, 0, s->buffer, *offset};
         }
       }
     }
@@ -296,8 +330,24 @@ std::optional<u64> root_view(const HostList* list, Memo& memo, u64 address, u64 
   // A root view at a null address: a buffer of zeros, what a null view
   // reads, and no copy of the memory from 0 on.
   if (shadow::in_null_page(address)) return h.shadow_zeros != nullptr ? h.shadow_zeros() : std::nullopt;
-  const ShadowRef shadow = memo.find(address, 1, Asker::RootCbv);
-  if (!shadow) return std::nullopt;
+  ShadowRef shadow;
+  if (const heapfeed::Shadow* fed = heapfeed::copy_holding(address, 1); fed != nullptr && *fed) {
+    auto* const s = static_cast<shadow::Shadow*>(const_cast<void*>(fed->get()));
+    const u64 gpu = s->gpu(address);
+    if (gpu % 256 == 0) {
+      if (list == nullptr || !s->only_held() || s->is_uploaded() || !list->holds_copy_lately(s)) {
+        const u64 len = std::min<u64>(s->left(address), u64{1} << 16);
+        shadow::Shadow::refresh(std::static_pointer_cast<shadow::Shadow>(std::const_pointer_cast<void>(*fed)),
+                                as_list(list), address, len, kAsk);
+      }
+      return gpu;
+    }
+    // An unaligned root still needs the usual scratch path.
+    shadow = std::static_pointer_cast<shadow::Shadow>(std::const_pointer_cast<void>(*fed));
+  } else {
+    shadow = memo_after_feed_miss(memo, address, 1);
+    if (!shadow) return std::nullopt;
+  }
   const u64 len = std::min<u64>(shadow->left(address), u64{1} << 16);
   const u64 gpu = shadow->gpu(address);
   if (gpu % 256 == 0) {
@@ -331,24 +381,32 @@ std::optional<TableRoot> root_view(const HostList* list, u32 word, const TableCo
   }
   ID3D12Resource* buffer = static_cast<ID3D12Resource*>(source.buffer.get());
   u64 offset = source.offset;
-  std::optional<heapfeed::CardBuffer> card;
+  u64 width = 0;
+  u64 base_gpu = 0;
+  std::optional<heapfeed::CardBufferView> card;
   if (word & shader::emit::shader::kConstantsInHeap) {
-    card = heapfeed::card_buffer();
+    card = heapfeed::card_buffer_view();
     if (!card) return std::nullopt;
-    buffer = card->buffer.get();
+    buffer = card->buffer;
+    width = card->width;
+    base_gpu = card->gpu;
     offset = u64{word & 0x0fff'ffffu} << 4;
   }
   if (!buffer) return std::nullopt;
-  const u64 width = buffer->GetDesc().Width;
+  if (!card) {
+    width = buffer->GetDesc().Width;
+    base_gpu = buffer->GetGPUVirtualAddress();
+  }
   const u64 end = card ? std::min(width, card->len) : width;
   if (offset >= end) return std::nullopt;
   const u64 room = end - offset;
-  const u64 gpu = buffer->GetGPUVirtualAddress() + offset;
+  const u64 gpu = base_gpu + offset;
   if (const auto direct = direct_table_root(gpu, room, source.size, view)) return direct;
 
   // Copy complete fetched rows, padding everything after num_records.
   const u64 bytes = view.computed ? shader::resource::kTableCbvBytes : (view.end + 15u) & ~15u;
   const u64 valid = std::min({u64{source.size}, room, bytes});
+  if (!list) return std::nullopt;
   const auto copy = list->padded_constants(buffer, offset, valid, bytes);
   if (!copy) return std::nullopt;
   return TableRoot{*copy, 0};

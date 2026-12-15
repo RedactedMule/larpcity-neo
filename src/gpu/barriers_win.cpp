@@ -8,6 +8,9 @@
 #include <string>
 
 #include "larp/core/log.h"
+#include "larp/core/platform.h"
+#include "larp/core/switch.h"
+#include "larp/shader/emit/emit.h"
 
 namespace larp::gpu::barriers {
 namespace {
@@ -227,6 +230,46 @@ void Read::take(Global g) {
 }
 
 }  // namespace detail
+
+detail::ExposureMode detail::exposure_mode(bool intel, bool wine, std::string_view setting) noexcept {
+  setting = switches::detail::trimmed(setting);
+  if (setting == "0") return ExposureMode::None;
+  if (setting == "1") return ExposureMode::Full;
+  if (!intel) return ExposureMode::None;
+  return wine ? ExposureMode::Histogram : ExposureMode::Full;
+}
+
+// LarpCity cbbd4f196 and 8c870864e, including MaxiMaster3557's wider wait.
+void detail::exposure_wait(const list::HostList* host_list, ExposureMode mode, std::string_view hash) {
+  if (mode == ExposureMode::None || hash.size() != 16) return;
+  const auto matches = [hash](std::string_view id) {
+    for (usize i = 0; i < id.size(); ++i) {
+      const char c = hash[i];
+      if ((c >= 'A' && c <= 'F' ? c + ('a' - 'A') : c) != id[i]) return false;
+    }
+    return true;
+  };
+  const bool sums = matches("214cae4f6e1ef745");
+  const bool meter = mode == ExposureMode::Full && (sums || matches("e622b718b6d9b057"));
+  if (!sums && !meter) return;
+  auto* const commands = list7_of(host_list);
+  const auto emit = [&](const Global& global) {
+    noted_barrier(host_list);
+    record(commands, {&global, 1}, {});
+  };
+  if (meter) emit(kMeterWait);
+  if (sums) emit(kHistogramWait);
+}
+
+void exposure_wait(const list::HostList* host_list, std::string_view hash) {
+  static const std::string setting = [] {
+    const char* const v = std::getenv("LARP_EXPOSURE_WAIT");
+    return std::string(v ? v : "");
+  }();
+  const bool intel = shader::emit::host_vendor() == shader::emit::HostVendor::Intel;
+  if (!intel && setting.empty()) return;
+  detail::exposure_wait(host_list, detail::exposure_mode(intel, thread::under_wine(), setting), hash);
+}
 
 void wait(const list::HostList* host_list, list::Wait wait) {
   noted_barrier(host_list);

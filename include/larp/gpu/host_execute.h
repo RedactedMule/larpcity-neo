@@ -143,8 +143,13 @@ void behind_fetch(Host& host);
 // names, not waited for: they join the line of flights (with LATE_MOST lists in the air, it waits until there are
 // fewer). No order: the lists are recycled at once.
 void execute_late(Host& host, queue::Taken lists, usize queue, std::array<u64, 2> after);
+struct OwnProgress {
+  bool submitted = false;     // On error, the list may have reached the queue.
+  bool clock_failed = false;  // Only bookkeeping failed after the fence was signalled.
+};
 // Host::run_own: a closed list of frame generation's on the graphics queue, then `fence` signalled with `value`.
-std::expected<void, WinError> run_own(Host& host, ID3D12GraphicsCommandList* list, ID3D12Fence* fence, u64 value);
+std::expected<void, WinError> run_own(Host& host, ID3D12GraphicsCommandList* list, ID3D12Fence* fence, u64 value,
+                                      OwnProgress* progress = nullptr);
 // Host::execute_own: `list` (the present's copy) sent as a flight, behind compute flights touching `textures`; the
 // submission's number.
 u64 execute_own(Host& host, const list::HostList& list, std::span<const usize> textures);

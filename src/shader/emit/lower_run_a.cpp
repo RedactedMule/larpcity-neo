@@ -67,6 +67,8 @@ Lower::Lower(const Parts& x, Fixed& fixed, const std::map<ir::Value, Why>& bad, 
     s.flags |= flags::kEarlyDepth;
   }
   s.ordered_views = by_hash::current_lowering().ordered_views;
+  s.heap_first_lane = x.options.heap_first_lane;
+  s.divergent_heap_indices = x.options.divergent_heap_for(x.native.stage, by_hash::current_hash());
   // `insts().any(f)`
   const auto any_inst = [&p](const auto& f) {
     for (const ir::Block& b : p.blocks) {
@@ -363,7 +365,10 @@ Lower::Lower(const Parts& x, Fixed& fixed, const std::map<ir::Value, Why>& bad, 
   local_ok_ = false;
   local_any_ = detail::switches.local_any;
   if (halves_all != nullptr && !local_waves) {
-    uniform_ = lane_uniform(p, x.st, *halves_all);
+    {
+      const std::set<ir::Value> u = lane_uniform(p, x.st, *halves_all);
+      uniform_ = ir::ValueSet(u.begin(), u.end());
+    }
   }
   split_join_needed_ = false;
   if (halves_all != nullptr && !local_waves) {
@@ -573,7 +578,7 @@ void Lower::flat(const ir::Inst& inst, usize b, usize i) {
 void Lower::find_sections() {
   const ir::Program& p = x_.p;
   // (only looked up)
-  std::map<ir::Value, std::tuple<usize, usize, usize>> inside;
+  ir::ValueMap<std::tuple<usize, usize, usize>> inside;
   for (usize b = 0; b < p.blocks.size(); ++b) {
     std::map<usize, wave::Section> found = wave::sections(p, b);
     for (const auto& [start, sec] : found) {

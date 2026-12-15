@@ -37,8 +37,9 @@ Fake g_default;
 std::vector<std::string> g_said;
 std::vector<u32> g_adapter_set;
 
-void stand_ins() {
+void stand_ins(ho::DeviceMemory (*sample)() = nullptr) {
   ho::DeviceCalls c;
+  c.device_memory = sample;
   c.factory6 = []() -> void* { return &g_fakes; };
   c.enum_adapter = [](void*, u32 idx, i32) -> void* { return idx < g_fakes.size() ? &g_fakes[idx] : nullptr; };
   c.adapter_desc = [](void* a, ho::AdapterInfo* out) {
@@ -134,6 +135,72 @@ TEST(gpu_host_device_the_fallback_keeps_the_last_adapters_error) {
   REQUIRE(got.has_value());
   CK(g_adapter_set == std::vector<u32>{9});
   ho::set_device_calls(ho::DeviceCalls{});
+}
+
+TEST(gpu_host_device_memory_samples_are_local_to_each_attempt) {
+  static u64 ticks;
+  ticks = 0;
+  stand_ins([] {
+    ho::DeviceMemory m;
+    m.time_us = ticks;
+    ticks += 125;
+    if (m.time_us == 0) return m;  // both counter queries failed
+    constexpr u64 mib = u64{1} << 20;
+    m.working_set = 23 * mib;
+    m.private_bytes = 19 * mib;
+    m.available = 258 * mib;
+    m.commit_total = 600 * mib + 1;
+    m.commit_limit = 700 * mib;
+    if (m.time_us > 125) {
+      m.private_working_set = 8 * mib;
+      m.shared_commit = 0;
+    }
+    return m;
+  });
+  g_fakes = {{false, 0, true, 7}};
+  g_said.clear();
+  g_adapter_set.clear();
+  const auto got = ho::create_host_device();
+  ho::set_device_calls(ho::DeviceCalls{});
+  REQUIRE(got.has_value());
+  CK(g_adapter_set == std::vector<u32>{7});
+  REQUIRE(g_said.size() == 6);
+  CK(has(g_said[0], "phase=begin adapter=0 interval_us=0 working_set_mib=-1 private_mib=-1"));
+  CK(has(g_said[0], "available_mib=-1 system_commit_mib=-1 system_limit_mib=-1 headroom_mib=-1"));
+  CK(has(g_said[1], "phase=factory adapter=0 interval_us=125 working_set_mib=23 private_mib=19"));
+  CK(has(g_said[1], "private_ws_mib=-1 shared_commit_mib=-1"));
+  CK(has(g_said[2], "phase=enumerate adapter=1 interval_us=125"));
+  CK(has(g_said[2], "private_ws_mib=8 shared_commit_mib=0 available_mib=258"));
+  // Compute headroom before rounding the two readings to MiB.
+  CK(has(g_said[2], "system_commit_mib=600 system_limit_mib=700 headroom_mib=99"));
+  CK(has(g_said[3], "phase=create adapter=1 interval_us=125"));
+  CK(has(g_said[4], "phase=barriers adapter=1 interval_us=125"));
+  CK(has(g_said[5], "selected high-performance adapter"));
+}
+
+TEST(gpu_host_device_memory_trace_keeps_adapter_failure_and_default_order) {
+  stand_ins([] {
+    ho::DeviceMemory m;
+    m.commit_total = 2;
+    m.commit_limit = 1;
+    return m;
+  });
+  g_fakes = {{false, static_cast<i32>(0x8000'4005u), true, 1}};
+  g_default = {false, 0, false, 9};
+  g_said.clear();
+  g_adapter_set.clear();
+  const auto got = ho::create_host_device();
+  ho::set_device_calls(ho::DeviceCalls{});
+  REQUIRE(!got.has_value());
+  CK(got.error().code() == static_cast<i32>(0x8000'4005u));
+  CK(g_adapter_set.empty());
+  REQUIRE(g_said.size() == 8);
+  CK(has(g_said[3], "phase=create adapter=1"));
+  CK(has(g_said[4], "skipping adapter (D3D12CreateDevice failed)"));
+  CK(has(g_said[5], "phase=default_begin adapter=0"));
+  CK(has(g_said[6], "phase=default_create adapter=0"));
+  CK(has(g_said[7], "phase=default_barriers adapter=0"));
+  CK(has(g_said[7], "headroom_mib=0"));
 }
 
 TEST(gpu_host_device_a_real_device_is_checked) {

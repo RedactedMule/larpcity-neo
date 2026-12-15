@@ -9,7 +9,9 @@
 #include <windows.h>
 #include <unknwn.h>
 
+#include <algorithm>
 #include <format>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -20,6 +22,7 @@
 #include "larp/gpu/host_report.h"
 #include "larp/gpu/host_retire.h"
 #include "larp/gpu/shadow_lookup.h"
+#include "larp/gpu/texevents_slots.h"
 
 using namespace larp;
 namespace ho = larp::gpu::host;
@@ -56,11 +59,15 @@ struct Buf final : IUnknown {
   explicit Buf(const char* n) : name(n) {}
   std::string name;
   ULONG refs = 1;
+  ULONG adds = 0;
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** out) override {
     *out = nullptr;
     return E_NOINTERFACE;
   }
-  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    ++adds;
+    return ++refs;
+  }
   ULONG STDMETHODCALLTYPE Release() override { return --refs; }
 };
 Buf g_b1("B1"), g_b2("B2");
@@ -218,6 +225,39 @@ void with_stand_ins(F&& body) {
 
 }  // namespace
 
+TEST(gpu_host_texsends_large_mip_copy_round_trip) {
+  g_no_list = false;
+  for (const usize count : {2u, 32u, 33u, 65u, 513u}) {
+    with_stand_ins([count](ho::Host& host) {
+      std::vector<std::string> names(count);
+      std::vector<FakeHosted> items(count);
+      std::vector<std::string> expected{"graphics_send 2"};
+      for (usize i = 0; i < count; ++i) {
+        names[i] = std::to_string(i);
+        items[i] = {&names[i], true, 0xc0};
+      }
+      for (usize i = 0; i < count; ++i) {
+        const usize j = (i + 1) % count;
+        mips::Op copy;
+        copy.kind = mips::Op::Kind::Copy;
+        copy.from = hosted(items[i]);
+        copy.into = hosted(items[j]);
+        copy.subresources = {{0, 1}};
+        g_ops.push_back(std::move(copy));
+        expected.push_back(std::format("barriers L1 {}:{}>800 {}:{}>400", i, i == 0 ? "c0" : "400", j,
+                                       j == 0 ? "800" : "c0"));
+        expected.push_back(std::format("copy L1 {}[1] <- {}[0]", j, i));
+      }
+      std::string rest = "barriers L1 0:400>c0";
+      for (usize i = 1; i < count; ++i) rest += std::format(" {}:800>c0", i);
+      expected.push_back(std::move(rest));
+      expected.push_back("execute G L1");
+      ho::mips_send(host, 4);
+      CK(g_said == expected);
+    });
+  }
+}
+
 TEST(gpu_host_texsends_mips_one_list) {
   g_no_list = false;
   g_h1.ready = false;
@@ -329,4 +369,221 @@ TEST(gpu_host_texsends_real_and_hooks) {
   ho::fill_texsends_hooks();
   CK(larp::gpu::shadow::lookup_hooks().card_ready != nullptr);
   larp::gpu::shadow::set_lookup_hooks(saved);
+}
+
+namespace {
+
+struct BatchProbe {
+  ho::Retirement retirement;
+  std::vector<std::string> widths, buffers;
+  std::vector<u64> handles, remade;
+  std::weak_ptr<te::Hosted> shown;
+  bool saturate = false;
+  BatchProbe() {
+    retirement.started.store(4);
+    retirement.release_held = [] { return false; };
+  }
+};
+BatchProbe* g_probe = nullptr;
+
+void install_batch(BatchProbe& probe) {
+  g_probe = &probe;
+  auto calls = texsends();
+  calls.buffer_width = [](ID3D12Resource* b) -> u64 {
+    if (!b) {
+      CK(false);
+      return 0;
+    }
+    g_probe->widths.push_back(bname(b));
+    if (g_probe->saturate) return ~u64{0};
+    return bname(b) == "B1" ? 32 : 12;
+  };
+  calls.retire_buffers = [](std::vector<te::ResourceRef> buffers, usize bytes) {
+    for (const auto& b : buffers) g_probe->buffers.push_back(b ? bname(b.get()) : "null");
+    g_probe->retirement.retire_release(bytes, ho::Retired(std::move(buffers)));
+    say("batch");
+  };
+  calls.slots_showing_batch = [](std::span<const u64> handles) {
+    CK(!g_probe->shown.expired());
+    g_probe->handles.assign(handles.begin(), handles.end());
+    const std::map<u64, std::vector<std::pair<u64, int>>> slots{{7, {{11, 0}, {12, 0}}}, {8, {{12, 0}, {13, 0}}}};
+    return te::detail::collect_slots_showing(handles, slots);
+  };
+  calls.mips_remade = [](u64 count) { g_probe->remade.push_back(count); };
+  calls.remake = [](u64 slot) {
+    CK(!g_probe->shown.expired());
+    say(std::format("remake {}", slot));
+  };
+  ho::set_texsend_calls(calls);
+}
+
+void add_upload(Buf* b, u32 sub) {
+  mips::Op op;
+  op.kind = mips::Op::Kind::Upload;
+  op.into = hosted(g_h1);
+  if (b) op.buffer = te::ResourceRef::adopt(buf(*b));
+  op.copies = {{sub, ho::Footprint{}}};
+  g_ops.push_back(std::move(op));
+}
+
+void add_show(u64 handle) {
+  mips::Op op;
+  op.kind = mips::Op::Kind::Shows;
+  op.handle = handle;
+  op.into = hosted(g_h1);
+  g_ops.push_back(std::move(op));
+}
+
+void check_retirement(BatchProbe& probe, usize bytes) {
+  CK(probe.widths == std::vector<std::string>{"B1", "B2"});
+  CK(probe.buffers == probe.widths);
+  const auto& held = probe.retirement.retired_release;
+  CK(held.size() == 1 && held[0].bytes == bytes && held[0].at == 4);
+  probe.retirement.bury(3);
+  CK(g_b1.refs == 2 && g_b2.refs == 2);
+  probe.retirement.bury(4);
+  CK(g_b1.refs == 1 && g_b2.refs == 1);
+  g_probe = nullptr;
+}
+
+}  // namespace
+
+TEST(gpu_host_texsends_shared_arena_retirement_counts) {
+  constexpr u32 uploads = 512;
+  for (const bool batch : {false, true}) {
+    g_no_list = false;
+    g_h1.ready = false;
+    with_stand_ins([&](ho::Host& host) {
+      BatchProbe probe;
+      install_batch(probe);
+      if (!batch) {
+        auto calls = texsends();
+        calls.retire_buffer = [](te::ResourceRef b) { g_probe->retirement.retire(ho::Retired(std::move(b))); };
+        ho::set_texsend_calls(calls);
+      }
+      for (u32 i = 0; i < uploads; ++i) add_upload(&g_b1, i);
+      const ULONG adds = g_b1.adds;
+      ho::mips_send(host, 4);
+      CK(std::count_if(g_said.begin(), g_said.end(), [](const auto& line) { return line.starts_with("copy "); }) ==
+         uploads);
+      CK(g_b1.adds - adds == (batch ? 0u : uploads));
+      CK(probe.retirement.retired.size() == (batch ? 0u : uploads));
+      CK(probe.retirement.retired_release.size() == (batch ? 1u : 0u));
+      CK(probe.widths.size() == (batch ? 1u : 0u));
+      probe.retirement.bury(3);
+      CK(g_b1.refs == 1u + (batch ? 1u : uploads));
+      probe.retirement.bury(4);
+      CK(g_b1.refs == 1);
+      g_probe = nullptr;
+    });
+  }
+}
+
+TEST(gpu_host_texsends_batch_mips_lifetime_and_order) {
+  g_h1.ready = false;
+  with_stand_ins([](ho::Host& host) {
+    BatchProbe probe;
+    install_batch(probe);
+    add_upload(&g_b1, 2);
+    add_upload(&g_b2, 4);
+    add_upload(nullptr, 5);
+    add_upload(&g_b1, 6);
+    add_show(7);
+    probe.shown = g_ops.back().into;
+    add_show(8);
+    add_show(7);
+    const ULONG adds = g_b1.adds + g_b2.adds;
+    ho::mips_send(host, 4);
+    CK(g_b1.adds + g_b2.adds == adds);
+    CK(probe.shown.expired());
+    CK(probe.handles == std::vector<u64>{7, 8, 7});
+    CK(probe.remade == std::vector<u64>{3});
+    CK(g_said == std::vector<std::string>{
+        "graphics_send 2", "copy L1 T1[2] <- B1", "copy L1 T1[4] <- B2", "copy L1 T1[6] <- B1",
+        "barriers L1 T1:400>c0", "execute G L1", "sent T1 4", "handle_sent 7 T1", "mips sent 7",
+        "sent T1 4", "handle_sent 8 T1", "mips sent 8", "sent T1 4", "handle_sent 7 T1", "mips sent 7",
+        "batch", "remake 11", "remake 12", "remake 13"});
+    check_retirement(probe, 44);
+  });
+}
+
+TEST(gpu_host_texsends_batch_drain_saturates_and_keeps_copy_order) {
+  g_h1.ready = true;
+  with_stand_ins([](ho::Host& host) {
+    BatchProbe probe;
+    probe.saturate = true;
+    install_batch(probe);
+    te::Drained d;
+    for (Buf* b : std::vector<Buf*>{&g_b1, &g_b1, nullptr, &g_b2, &g_b2}) {
+      te::Upload u;
+      u.hosted = hosted(g_h1);
+      if (b) u.from = te::ResourceRef::adopt(buf(*b));
+      d.uploads.push_back(std::move(u));
+    }
+    d.mirrors = {11};
+    const ULONG adds = g_b1.adds + g_b2.adds;
+    ho::texture_drain(host, 4, std::move(d));
+    CK(g_b1.adds + g_b2.adds == adds);
+    CK(g_said == std::vector<std::string>{
+        "graphics_send 1", "barriers L1 T1:c0>400", "copy L1 T1[0] <- B1", "copy L1 T1[0] <- B1",
+        "copy L1 T1[0] <- B2", "copy L1 T1[0] <- B2", "barriers L1 T1:400>c0", "execute G L1",
+        "sent T1 4", "batch", "mirror 11"});
+    check_retirement(probe, ~usize{0});
+  });
+}
+
+TEST(gpu_host_texsends_batch_failed_close_releases_without_publication) {
+  g_h1.ready = false;
+  with_stand_ins([](ho::Host& host) {
+    BatchProbe probe;
+    install_batch(probe);
+    auto failing = lists();
+    failing.close = [](ID3D12GraphicsCommandList*) -> std::expected<void, ho::WinError> {
+      return std::unexpected(ho::error_from_hresult(static_cast<i32>(0x80004005u)));
+    };
+    ho::set_lists_calls(failing);
+    add_upload(&g_b1, 0);
+    add_upload(&g_b1, 1);
+    add_show(7);
+    probe.shown = g_ops.back().into;
+    ho::mips_send(host, 4);
+    CK(!g_said.empty() && g_said.back().starts_with("fail the mip handles' copies"));
+    CK(!g_h1.ready && probe.shown.expired() && probe.handles.empty() && probe.remade.empty());
+    CK(probe.buffers.empty() && probe.widths.empty() && probe.retirement.retired_release.empty());
+    CK(g_b1.refs == 1);
+    g_probe = nullptr;
+  });
+}
+
+TEST(gpu_host_texsends_legacy_callbacks_keep_repeated_events) {
+  with_stand_ins([](ho::Host& host) {
+    auto calls = texsends();
+    const auto real = ho::real_texsend_calls();
+    calls.slots_showing_batch = real.slots_showing_batch;
+    calls.retire_buffers = real.retire_buffers;
+    calls.mips_remade = [](u64 count) { say(std::format("remade {}", count)); };
+    ho::set_texsend_calls(calls);
+    CK(!ho::texsend_calls().slots_showing_batch && !ho::texsend_calls().retire_buffers);
+    g_h1.ready = false;
+    add_upload(&g_b1, 0);
+    add_upload(&g_b1, 1);
+    add_show(7);
+    add_show(7);
+    ho::mips_send(host, 4);
+    CK(g_said == std::vector<std::string>{
+        "graphics_send 2", "copy L1 T1[0] <- B1", "copy L1 T1[1] <- B1", "barriers L1 T1:400>c0", "execute G L1",
+        "sent T1 4", "handle_sent 7 T1", "mips sent 7", "sent T1 4", "handle_sent 7 T1", "mips sent 7",
+        "retire B1", "retire B1", "remade 1", "remake 8", "remade 1", "remake 8"});
+    CK(g_b1.refs == 1);
+  });
+}
+
+TEST(host_texsends_collect_slots_showing_skips_repeats_and_missing) {
+  std::map<u64, std::vector<std::pair<u64, int>>> by_address;
+  by_address[0x1000] = {{11, 0}, {12, 0}};
+  by_address[0x2000] = {{12, 0}, {13, 0}};
+  by_address[0x3000] = {{14, 0}};
+  const std::vector<u64> addresses{0x1000, 0x9999, 0x2000, 0x1000};
+  CHECK((te::detail::collect_slots_showing(addresses, by_address) == std::vector<u64>{11, 12, 13}));
+  CHECK(te::detail::collect_slots_showing(std::span<const u64>{}, by_address).empty());
 }

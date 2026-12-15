@@ -1,11 +1,13 @@
 // host.rs's Host, create() and host() on stand-ins (gpu/host.h). The Rust has no tests for this section.
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "check.h"
 #include "larp/gpu/host.h"
 #include "larp/gpu/host_device.h"
+#include "larp/gpu/queues.h"
 
 using namespace larp;
 namespace ho = larp::gpu::host;
@@ -24,6 +26,17 @@ bool g_device_ok = true;
 
 void* obj() { return reinterpret_cast<void*>(++g_next); }
 std::string n(const void* o) { return std::to_string(reinterpret_cast<uptr>(o)); }
+
+// A fake device must never survive until another test installs real device calls.
+struct RestoreHost {
+  ho::CreateCalls create = ho::create_calls();
+  ho::DeviceCalls device = ho::device_calls();
+  ~RestoreHost() {
+    { auto old = ho::detail::reset_host_cell(); }
+    ho::set_create_calls(create);
+    ho::set_device_calls(device);
+  }
+};
 
 void stand_in() {
   g_said.clear();
@@ -122,6 +135,7 @@ std::vector<std::string> drops() {
 TEST(gpu_host_create_makes_and_lets_go_in_field_order) {
   g_fail_fence = -1;
   g_device_ok = true;
+  const RestoreHost saved;
   stand_in();
   auto made = ho::create();
   CK(made.has_value());
@@ -137,6 +151,7 @@ TEST(gpu_host_create_makes_and_lets_go_in_field_order) {
 TEST(gpu_host_create_failure_lets_go_of_what_was_made_in_reverse) {
   g_fail_fence = 2;  // the copy queue's fence... the third fence: copy_fence
   g_device_ok = true;
+  const RestoreHost saved;
   stand_in();
   auto made = ho::create();
   CK(!made.has_value());
@@ -149,6 +164,7 @@ TEST(gpu_host_create_failure_lets_go_of_what_was_made_in_reverse) {
 TEST(gpu_host_host_is_made_once_and_checked) {
   g_fail_fence = -1;
   g_device_ok = true;
+  const RestoreHost saved;
   stand_in();
   { auto old = ho::detail::reset_host_cell(); }
   g_said.clear();
@@ -167,6 +183,7 @@ TEST(gpu_host_host_is_made_once_and_checked) {
 TEST(gpu_host_host_without_device_says_once_and_stays_none) {
   g_fail_fence = -1;
   g_device_ok = false;
+  const RestoreHost saved;
   stand_in();
   { auto old = ho::detail::reset_host_cell(); }
   g_said.clear();
@@ -178,4 +195,79 @@ TEST(gpu_host_host_without_device_says_once_and_stays_none) {
   CK(ho::host_if_initialized() == nullptr);
   { auto old = ho::detail::reset_host_cell(); }
   g_device_ok = true;
+}
+
+TEST(gpu_graphics_submissions_exclude_present_but_not_other_queues) {
+  g_fail_fence = -1;
+  g_device_ok = true;
+  const RestoreHost saved;
+  stand_in();
+  { auto old = ho::detail::reset_host_cell(); }
+  CHECK(!ho::lock_if_graphics(nullptr).owns_lock());
+  CHECK(ho::host_if_initialized() == nullptr);
+  ho::Host* h = ho::host();
+  REQUIRE(h != nullptr);
+  CHECK(!ho::lock_if_graphics(h->queues[gpu::queues::kCompute]).owns_lock());
+  CHECK(!ho::lock_if_graphics(h->copy_queue).owns_lock());
+  {
+    const auto submit = ho::lock_if_graphics(h->queues[gpu::queues::kGraphics]);
+    CHECK(submit.owns_lock());
+    CHECK(submit.mutex() == &ho::graphics_queue_lock());
+    // A second thread is essential. A mutex cannot be probed by its owner.
+    bool interleaved = false;
+    std::thread pacer([&] {
+      const std::unique_lock present(ho::graphics_queue_lock(), std::try_to_lock);
+      interleaved = present.owns_lock();
+    });
+    pacer.join();
+    CHECK(!interleaved);
+  }
+  {
+    const std::lock_guard present(ho::graphics_queue_lock());
+  }
+  { auto old = ho::detail::reset_host_cell(); }
+}
+
+TEST(gpu_graphics_queue_failure_is_checked_after_unlock) {
+  g_fail_fence = -1;
+  g_device_ok = true;
+  const RestoreHost saved;
+  stand_in();
+  { auto old = ho::detail::reset_host_cell(); }
+  ho::Host* h = ho::host();
+  REQUIRE(h != nullptr);
+
+  // Probe from a different thread. A blocking probe would hang on regression.
+  const auto can_present = [] {
+    bool locked = false;
+    std::thread pacer([&] {
+      for (int i = 0; i < 16 && !locked; ++i) {
+        const std::unique_lock present(ho::graphics_queue_lock(), std::try_to_lock);
+        locked = present.owns_lock();
+      }
+    });
+    pacer.join();
+    return locked;
+  };
+  const auto check_scope = [&](void* queue, bool graphics, i32 hr) {
+    bool during = false, after = false;
+    int calls = 0;
+    const auto operation = [&] {
+      ++calls;
+      during = can_present();
+      return hr;
+    };
+    const auto inspect = [&](i32 result) {
+      after = can_present();
+      return result;
+    };
+    const i32 result = ho::checked_queue_call(queue, operation, inspect);
+    CHECK(calls == 1);
+    CHECK(result == hr);
+    CHECK(during == !graphics);
+    CHECK(after);
+  };
+  check_scope(h->queues[gpu::queues::kGraphics], true, static_cast<i32>(0x887A'0005u));
+  check_scope(h->queues[gpu::queues::kGraphics], true, 0);
+  check_scope(h->copy_queue, false, -1);
 }

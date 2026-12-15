@@ -18,6 +18,7 @@ namespace fx = larp::gpu::ffx;
 
 namespace {
 
+std::vector<std::string> g_trace;
 int g_destroyed = 0;
 u32 g_flags_made = 0;
 std::vector<std::shared_ptr<void>> g_held;
@@ -34,6 +35,7 @@ u32 __cdecl t_destroy(fx::Context* context, const void*) {
 u32 __cdecl t_configure(fx::Context*, const fx::Header*) { return fx::kOk; }
 u32 __cdecl t_query(fx::Context*, fx::Header* header) { return header->next == nullptr ? fx::kOk : fx::kError; }
 u32 __cdecl t_dispatch(fx::Context*, const fx::Header* header) {
+  g_trace.emplace_back("dispatch");
   const auto* d = reinterpret_cast<const fs::DispatchUpscale*>(header);
   return d->command_list == reinterpret_cast<void*>(0xC0) && d->resources[6].state == fx::kStateUnorderedAccess
              ? fx::kOk
@@ -44,6 +46,7 @@ const fx::Api kApi{t_create, t_destroy, t_configure, t_query, t_dispatch};
 struct Calls {
   fs::FsrCalls before = fs::fsr_calls();
   Calls() {
+    g_trace.clear();
     fs::FsrCalls c;
     c.env = [](const char* name) -> std::optional<std::string> {
       if (std::string_view(name) == "LARP_FSR_AUTO_EXPOSURE") return std::string("off");
@@ -121,6 +124,59 @@ TEST(fsr_title_version_and_legacy_states) {
   CK(fs::detail::legacy_state(fx::kStateUnorderedAccess | fx::kStateComputeRead) == 0x48);
   CK(fs::detail::legacy_state(1u << 0) == 0);
   CK(fs::detail::legacy_state((1u << 8) | (1u << 9)) == 0x14);
+}
+
+TEST(fsr_debug_trace_brackets_the_first_actual_dispatch_of_each_context) {
+  Calls calls;
+  auto c = fs::fsr_calls();
+  c.log = [](int level, const std::string& line) {
+    if (level == 0) g_trace.push_back(line);
+  };
+  c.input_resource = [](const gpu::list::HostList*, gpu::object::This r) {
+    if (r == reinterpret_cast<gpu::object::This>(usize{0xBAD})) return static_cast<ID3D12Resource*>(nullptr);
+    return reinterpret_cast<ID3D12Resource*>(const_cast<gpu::object::Object*>(r));
+  };
+  c.resource = [](ID3D12Resource* h, u32 state) {
+    return fx::Resource{h, {2, 4, 2560, 1440, 1, 1, 0, 2}, state};
+  };
+  fs::CreateUpscale title;
+  title.header.kind = fx::kCreateUpscale;
+  fs::DispatchUpscale d;
+  d.header.kind = fx::kDispatchUpscale;
+  d.render[0] = 1712;
+  d.render[1] = 960;
+  d.upscale[0] = 2560;
+  d.upscale[1] = 1440;
+  for (usize i = 0; i < 3; ++i) d.resources[i].resource = reinterpret_cast<void*>(0x100 * (i + 1));
+  d.resources[4].resource = reinterpret_cast<void*>(usize{0xBAD});
+  d.resources[6].resource = reinterpret_cast<void*>(usize{0xDEADBEEF});
+  d.resources[6].state = fx::kStateUnorderedAccess;
+  for (bool trace : {false, true, true}) {
+    c.trace_first_dispatch = trace;
+    fs::set_fsr_calls(c);
+    auto [ctx, result] = fs::create(fx::Library::Amd, reinterpret_cast<const u8*>(&title));
+    CK(result == fx::kOk);
+    g_trace.clear();
+    const auto run = [&] { return fs::dispatch(ctx, 0, reinterpret_cast<const u8*>(&d), nullptr); };
+    d.resources[1].resource = nullptr;
+    CK(run() == fx::kError);
+    CK(g_trace.empty());
+    d.resources[1].resource = reinterpret_cast<void*>(usize{0x200});
+    CK(run() == fx::kOk);
+    CK(run() == fx::kOk);
+    if (!trace) {
+      CK(g_trace == std::vector<std::string>{"dispatch", "dispatch"});
+      continue;
+    }
+    CK(g_trace.size() == 4);
+    if (g_trace.size() != 4) continue;
+    CK(g_trace[0].starts_with("FSR first provider dispatch begins render=1712x960 upscale=2560x1440 list=true"));
+    CK(g_trace[0].find("exposure=none reactive=no-host-copy composition=none") != std::string::npos);
+    CK(g_trace[0].find("output=2560x1440x1/kind=2/format=4/mips=1/usage=0x2/state=0x2") != std::string::npos);
+    CK(g_trace[0].find("deadbeef") == std::string::npos);
+    CK(g_trace[1] == "dispatch" && g_trace[2] == "FSR first provider dispatch returned result=0");
+    CK(g_trace[3] == "dispatch");
+  }
 }
 
 TEST(fsr_context_made_dispatched_held_and_destroyed_after_its_last_share) {

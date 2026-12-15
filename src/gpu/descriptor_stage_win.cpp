@@ -3,13 +3,17 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include <algorithm>
 #include <atomic>
 #include <expected>
 #include <format>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
+#include <span>
 #include <string>
 
+#include "larp/core/containers/flat_map.h"
 #include "larp/core/log.h"
 #include "larp/gpu/frame.h"
 #include "larp/gpu/resource.h"
@@ -119,6 +123,16 @@ struct KeptView {
   std::atomic<u64> used{0};
 
   KeptView(u32 slot, u32 index, host::Kept resource, View v) : staged(slot, index, std::move(resource)), view(std::move(v)) {}
+  // The slot's descriptor still names the resource. It is made null here,
+  // while this view holds both: ~Staged then gives the slot to other threads
+  // and lets the resource go, and a shader that reads the slot before it is
+  // used again would read released memory (upstream larp #5145).
+  ~KeptView() {
+    Heap* const h = heap();
+    if (h == nullptr || !staged.resource) return;
+    host::null_for_retired(view, cpu(*h, staged.slot), staged.resource.get());
+    host::write_shift(h->shifts.get(), staged.index, 0);
+  }
 };
 
 // A view of per-frame memory in a slot of a set.
@@ -179,7 +193,13 @@ class Ended {
     g_sets[2].fetch_add(1, std::memory_order_relaxed);
     g_sets[3].fetch_add(inner.slots.size(), std::memory_order_relaxed);
     if (Heap* const h = heap(); h != nullptr && !inner.slots.empty()) {
-      for (const u32 slot : inner.slots) h->framed[slot].store(nullptr, std::memory_order_relaxed);
+      for (const std::shared_ptr<Framed>& f : inner.framed) {
+        // As ~KeptView. (These views are of placed memory, described in the
+        // view itself: no title object is asked.)
+        host::null_for(f->view, cpu(*h, f->slot));
+        host::write_shift(h->shifts.get(), f->index, 0);
+        h->framed[f->slot].store(nullptr, std::memory_order_relaxed);
+      }
       const std::lock_guard lock(h->free_mu);
       h->free.insert(h->free.end(), inner.slots.begin(), inner.slots.end());
     }
@@ -206,16 +226,22 @@ void let_go(std::vector<Ended> ready) {
 
 std::atomic<bool> g_said_waiting{false};
 
-// retire of each of `ended`, under one lock.
-void retire_all(std::vector<Ended> ended) {
+// Retire ended sets or detached views under one lock. Move directly into
+// the order so the caller can keep just the view references in its batch.
+template <class T>
+void retire_all(std::span<T> ended) {
+  if (ended.empty()) return;
   std::vector<Ended> ready;
   {
     const std::lock_guard lock(g_order_mu);
     const u64 stamp = g_order.serial;
-    for (Ended& e : ended) {
-      count(e.is_set() ? detail::kNEndedSets : detail::kNEndedViews);
-      g_order.ended.emplace_back(stamp, std::move(e));
+    usize sets = 0;
+    for (T& item : ended) {
+      const auto& entry = g_order.ended.emplace_back(stamp, std::move(item));
+      if (entry.second.is_set()) ++sets;
     }
+    if (sets != 0) count_n(detail::kNEndedSets, sets);
+    if (ended.size() != sets) count_n(detail::kNEndedViews, ended.size() - sets);
     ready = g_order.ready();
     // (A list that stays live holds back everything that ends after it:
     // said once.)
@@ -234,11 +260,7 @@ void retire_all(std::vector<Ended> ended) {
 // made it so before this call), waits from now on: stamped with the last
 // serial given, it is given back once no live list has a serial at or below
 // the stamp (at once if none has).
-void retire(Ended ended) {
-  std::vector<Ended> one;
-  one.push_back(std::move(ended));
-  retire_all(std::move(one));
-}
+void retire(Ended ended) { retire_all(std::span<Ended>(&ended, 1)); }
 void retire(std::shared_ptr<KeptView> kept) { retire(Ended(std::move(kept))); }
 
 // The staging slots of the views one thread made of per-frame memory while
@@ -294,15 +316,14 @@ std::pair<std::shared_ptr<Framed>, u32> FrameSet::add(Heap& h, Framed framed, ho
   // Before it is among the set's views: a change that does not find it
   // there, or that found its memory outside all the sets' views, was told
   // before the making's check. (Each only ever moves outward.)
-  if (framed.range.first < g_framed_from.load()) {
-    u64 was = g_framed_from.load();
-    while (framed.range.first < was && !g_framed_from.compare_exchange_weak(was, framed.range.first)) {
-    }
+  // The bounds publication and the final sequence check must be ordered
+  // against changed() incrementing the sequence and then checking bounds.
+  // Reuse the initial load as the expected value on the uncommon update.
+  u64 low = g_framed_from.load();
+  while (framed.range.first < low && !g_framed_from.compare_exchange_weak(low, framed.range.first)) {
   }
-  if (framed.range.second > g_framed_to.load()) {
-    u64 was = g_framed_to.load();
-    while (framed.range.second > was && !g_framed_to.compare_exchange_weak(was, framed.range.second)) {
-    }
+  u64 high = g_framed_to.load();
+  while (framed.range.second > high && !g_framed_to.compare_exchange_weak(high, framed.range.second)) {
   }
   auto shared = std::make_shared<Framed>(std::move(framed));
   h.framed[slot].store(shared.get(), std::memory_order_release);
@@ -311,7 +332,12 @@ std::pair<std::shared_ptr<Framed>, u32> FrameSet::add(Heap& h, Framed framed, ho
   inner.slots.push_back(slot);
   if (resource) {
     bool held = false;
-    for (const host::Kept& r : inner.resources) held = held || r.get() == resource.get();
+    for (const host::Kept& r : inner.resources) {
+      if (r.get() == resource.get()) {
+        held = true;
+        break;
+      }
+    }
     if (!held) inner.resources.push_back(std::move(resource));
   }
   inner.framed.push_back(shared);
@@ -350,7 +376,7 @@ struct Entry {
   // never given), moved when it ends (left).
   std::atomic<u32> generation{0};
 };
-constexpr usize kPage = usize{1} << 12;
+constexpr usize kPage = detail::kPageEntries;
 constexpr usize kPages = usize{1} << 10;
 
 // Entries by index, in pages made at their first use.
@@ -482,8 +508,8 @@ std::optional<Named> g_named;
 // record's map is locked while its view is made, so it is made once.
 constexpr usize kShards = 64;
 using Map = std::unordered_map<u64, std::shared_ptr<KeptView>, KeyHash>;
-struct Shard {
-  std::mutex mu;
+struct alignas(64) Shard {
+  std::shared_mutex mu;
   std::optional<Map> map;
 };
 std::array<Shard, kShards> g_shared;
@@ -603,6 +629,16 @@ usize refused_kind(const View& view) {
   return 5;
 }
 
+// A change during creation stops later binds from finding this slot, but
+// this bind still uses it. Keep its actual copy even if another copy now
+// answers at the same address. Only cache lookups covered by the watch.
+std::optional<Resolved> resolved_for(host::BufferCopy& copy, std::pair<u64, u64> range) {
+  if (!copy.shadow || copy.by.first < range.first ||
+      sat_add(copy.by.first, std::max<u64>(copy.by.second, 1)) > range.second)
+    return std::nullopt;
+  return Resolved{std::move(copy.shadow), copy.address, copy.len};
+}
+
 // A thread's own: the staging slots it took and has not used, its set of
 // views of per-frame memory, and the views it made at a bind in that set.
 struct Mine {
@@ -613,7 +649,7 @@ struct Mine {
   u64 framed_in = 0;
   // The views of per-frame memory it made at a bind since it began `set`,
   // by record words.
-  std::unordered_map<u64, std::shared_ptr<Framed>, KeyHash> fallback;
+  FlatMap<u64, std::shared_ptr<Framed>> fallback;
   // The views it made in `set`.
   usize made = 0;
   // The graphics heap's runs, as of `heap_told` reservations told.
@@ -638,7 +674,7 @@ struct Mine {
     framed_in = frame;
     if (made == 0) return;
     made = 0;
-    fallback.clear();
+    fallback.clear_bounded(usize{256} << 10);
     set = new_set();
     count(detail::kNSets);
   }
@@ -688,20 +724,15 @@ struct Mine {
     const u32 slot = *got;
     // Before the making: a change it does not see comes after.
     const u64 stamp = g_seq.load();
-    std::optional<host::MadeView> made_view = host::make(view, cpu(h, slot));
+    host::BufferCopy owner;
+    std::optional<host::MadeView> made_view = host::make(view, cpu(h, slot), &owner);
     if (!made_view) {
       slots.push_back(slot);
       count(detail::kNRefused + refused_kind(view));
       return std::unexpected(with_view(Got::Kind::Refused, std::move(view)));
     }
     host::write_shift(h.shifts.get(), h.base + slot, made_view->shift);
-    // As for a kept view (make_kept).
-    std::optional<Resolved> resolved;
-    if (auto copy = host::buffer_copy_by(view);
-        copy && copy->by.first >= range.first &&
-        sat_add(copy->by.first, copy->by.second > 1 ? copy->by.second : 1) <= range.second)
-      resolved = Resolved{std::move(copy->shadow), copy->address, copy->len};
-    Framed framed{std::move(view), slot, h.base + slot, range, stamp, std::move(resolved)};
+    Framed framed{std::move(view), slot, h.base + slot, range, stamp, resolved_for(owner, range)};
     auto added = set->add(h, std::move(framed), std::move(made_view->kept));
     ++made;
     // A change told while it was made that meets it: its slot is not its
@@ -760,7 +791,8 @@ std::expected<std::shared_ptr<KeptView>, Got> make_kept(View view, u64 key) {
   // With the bytes its raw view begins early by, for the slot's entry in the
   // heap's table of shifts.
   host::Kept resource;
-  if (std::optional<host::MadeView> made = host::make(view, at)) {
+  host::BufferCopy owner;
+  if (std::optional<host::MadeView> made = host::make(view, at, &owner)) {
     host::write_shift(h->shifts.get(), h->base + slot, made->shift);
     resource = std::move(made->kept);
   } else if (null) {
@@ -782,16 +814,8 @@ std::expected<std::shared_ptr<KeptView>, Got> make_kept(View view, u64 key) {
     count(detail::kNNulls);
   else
     count(detail::kNMade + usize{placed} * 2 + usize{!buffer});
-  // The copy the view reads, as `readable` would resolve it now, if the
-  // memory it was found by lies in `range`, whose changes make the view
-  // again.
   std::optional<Resolved> resolved;
-  if (range && buffer) {
-    if (auto copy = host::buffer_copy_by(view);
-        copy && copy->by.first >= range->first &&
-        sat_add(copy->by.first, copy->by.second > 1 ? copy->by.second : 1) <= range->second)
-      resolved = Resolved{std::move(copy->shadow), copy->address, copy->len};
-  }
+  if (range && buffer) resolved = resolved_for(owner, *range);
   // Of a texture view, what a use of it finds it to be, as `readable` would
   // find it now: kept if it holds no host resource but the one the view's
   // own holds.
@@ -845,7 +869,9 @@ Got take_kept(u32 i, u32 generation) {
   if (host::is_texture_view(kept->view)) flags |= kTexture;
   const u64 fresh = u64{generation | flags} << 32 | u64{kept->staged.index};
   std::shared_ptr<KeptView> old;
-  {
+  // The entry lock also protects sweep's removal from the range index.
+  // No range to add or remove means no shared index update.
+  if (kept->range || (e->kept && e->kept->range)) {
     const std::lock_guard lock(g_ranged.mu);
     if (!g_ranged.ranged) g_ranged.ranged.emplace();
     // A change told while it was made (after the stamp) that meets it: this
@@ -860,6 +886,8 @@ Got take_kept(u32 i, u32 generation) {
       (void)g_ranged.ranged->insert(i, generation, kept->range->first, kept->range->second);
     else
       (void)g_ranged.ranged->remove(i);
+    old = put_kept(*e, kept, fresh, now);
+  } else {
     old = put_kept(*e, kept, fresh, now);
   }
   held.unlock();
@@ -886,10 +914,10 @@ Got take_placed(u32 i, u32 generation, bool make) {
     if (!detail::within(m.heap, *address, *address + 1)) return std::nullopt;
     Heap* const h = heap();
     if (h == nullptr) return std::nullopt;
-    if (const auto f = m.fallback.find(key);
-        f != m.fallback.end() && h->owner[f->second->slot].load(std::memory_order_acquire) == m.set->serial) {
+    if (auto* const f = m.fallback.find(key);
+        f != nullptr && h->owner[(*f)->slot].load(std::memory_order_acquire) == m.set->serial) {
       count(detail::kNFallbackFound);
-      return staged(Taken(f->second.get(), Found::Fallback, false));
+      return staged(Taken(f->get(), Found::Fallback, false));
     }
     if (!make) return gone();
     // Made again in another slot if a change met it (the old one stays its
@@ -912,7 +940,24 @@ Got take_placed(u32 i, u32 generation, bool make) {
   // frames, by address.)
   const u64 now = now_frame();
   Shard& s = shard(key);
-  const std::lock_guard shared(s.mu);
+  {
+    const std::shared_lock rd(s.mu);
+    if (s.map) {
+      if (const auto found = s.map->find(key); found != s.map->end()) {
+        if (!found->second->met.load(std::memory_order_acquire)) {
+          touch(found->second->used, now);
+          return staged(Taken(found->second.get(), Found::Fallback, false));
+        }
+      } else if (!make) {
+        return gone();
+      }
+    } else if (!make) {
+      return gone();
+    }
+  }
+  // Recheck the entry after taking the writer lock. Another binding thread
+  // may already have replaced the missing or stale view.
+  const std::unique_lock writer(s.mu);
   if (!s.map) s.map.emplace();
   if (const auto found = s.map->find(key); found != s.map->end()) {
     // (A change that met its range said so on it, `changed`.)
@@ -1006,7 +1051,9 @@ Got take_entry(const Record& r, bool make) {
   if (host::is_texture_view(kept->view)) flags |= kTexture;
   const u64 fresh = u64{generation | flags} << 32 | u64{kept->staged.index};
   std::shared_ptr<KeptView> old;
-  {
+  // The entry lock also protects sweep's removal from the range index.
+  // No range to add or remove means no shared index update.
+  if (kept->range || (e->kept && e->kept->range)) {
     const std::lock_guard lock(g_ranged_entries.mu);
     if (!g_ranged_entries.ranged) g_ranged_entries.ranged.emplace();
     // As take_kept: a change told while it was made that meets it.
@@ -1020,6 +1067,8 @@ Got take_entry(const Record& r, bool make) {
       (void)g_ranged_entries.ranged->insert(i, generation, kept->range->first, kept->range->second);
     else
       (void)g_ranged_entries.ranged->remove(i);
+    old = put_kept(*e, kept, fresh, now);
+  } else {
     old = put_kept(*e, kept, fresh, now);
   }
   held.unlock();
@@ -1052,7 +1101,7 @@ void clear_met(RangedEntries& ranged, Table& table, u64 start, u64 end, usize lo
   count_n(detail::kNSearched, searched);
 }
 
-std::atomic<u64> g_swept{0};
+std::atomic<u64> g_tables_swept{0}, g_swept{0};
 
 }  // namespace
 
@@ -1370,9 +1419,15 @@ bool of_nothing(const View& view) noexcept {
 
 void sweep() {
   const u64 frame = frame::current();
-  u64 last = g_swept.load(std::memory_order_relaxed);
-  if (frame < last + kSweepFrames || !g_swept.compare_exchange_strong(last, frame, std::memory_order_relaxed)) return;
+  u64 last = g_tables_swept.load(std::memory_order_relaxed);
+  const auto window = detail::sweep_window(last, frame);
+  if (window.count == 0 || !g_tables_swept.compare_exchange_strong(last, frame, std::memory_order_relaxed)) return;
   const u64 now = frame + 1;
+  // Upstream #3986: batch retirements outside the entry and range locks.
+  // Bound the scratch space even on a full scan. Stamping after removal
+  // still covers every live list that could have found the old view.
+  std::array<std::shared_ptr<KeptView>, kReapedFrom> retired;
+  usize pending = 0;
   struct Pass {
     Table* table;
     RangedEntries* ranged;
@@ -1383,7 +1438,8 @@ void sweep() {
     for (usize p = 0; p < kPages; ++p) {
       Entry* const page = pass.table->pages[p].load(std::memory_order_acquire);
       if (page == nullptr) continue;
-      for (usize n = 0; n < kPage; ++n) {
+      for (usize offset = 0; offset < window.count; ++offset) {
+        const usize n = window.index(offset);
         Entry& e = page[n];
         const u64 used = e.used.load(std::memory_order_relaxed);
         if (used == 0) continue;
@@ -1399,23 +1455,35 @@ void sweep() {
         e.used.store(0, std::memory_order_relaxed);
         // Its key cleared, then its place: it answers no more, and ends.
         e.view.store(nullptr, std::memory_order_release);
-        if (std::shared_ptr<KeptView> kept = std::move(e.kept)) {
-          e.kept.reset();
-          count(pass.let_go);
-          retire(std::move(kept));
+        std::shared_ptr<KeptView> kept = std::move(e.kept);
+        if (!kept) continue;
+        // A replacement installs its range under this same entry lock.
+        if (kept->range) {
+          const std::lock_guard lock(pass.ranged->mu);
+          if (pass.ranged->ranged) (void)pass.ranged->ranged->remove(static_cast<u32>(p * kPage + n));
         }
-        // Under the entry's lock: a making of it inserts its range so.
-        const std::lock_guard lock(pass.ranged->mu);
-        if (pass.ranged->ranged) (void)pass.ranged->ranged->remove(static_cast<u32>(p * kPage + n));
+        held.unlock();
+        count(pass.let_go);
+        retired[pending++] = std::move(kept);
+        if (pending == retired.size()) {
+          retire_all(std::span(retired).first(pending));
+          pending = 0;
+        }
       }
     }
   }
+  retire_all(std::span(retired).first(pending));
+
+  // Keep the original cadence for the shared maps and per-thread sets.
+  last = g_swept.load(std::memory_order_relaxed);
+  if (last != detail::kSweepAgain && (frame <= last || frame - last < kSweepFrames)) return;
+  if (!g_swept.compare_exchange_strong(last, frame, std::memory_order_relaxed)) return;
   for (Shard& s : g_shared) {
     // (Retired and let go after the locks.)
     std::vector<std::shared_ptr<KeptView>> gone_views;
     std::vector<std::shared_ptr<KeptView>> unindexed;
     {
-      const std::lock_guard lock(s.mu);
+      const std::unique_lock lock(s.mu);
       if (s.map) {
         bool any_ranged = false;
         for (auto it = s.map->begin(); it != s.map->end();) {
@@ -1439,18 +1507,35 @@ void sweep() {
       }
     }
     // Out of their map and its index, they end.
-    std::vector<Ended> ended;
-    ended.reserve(gone_views.size());
-    for (auto& view : gone_views) ended.emplace_back(std::move(view));
-    retire_all(std::move(ended));
+    retire_all(std::span(gone_views));
     unindexed.clear();
   }
-  // Threads that make views of per-frame memory no more: their sets end.
-  std::vector<std::shared_ptr<Mine>> mines;
+  // Only the thread, this registry and sweep snapshots hold a Mine. No
+  // weak handles exist. Under the registry lock a sole owner means the
+  // thread exited and no other sweep can still be using its slots.
+  std::vector<std::shared_ptr<Mine>> mines, exited;
   {
     const std::lock_guard lock(g_mines_mu);
-    mines = g_mines;
+    mines.reserve(g_mines.size());
+    for (auto& m : g_mines) {
+      if (m.use_count() == 1)
+        exited.push_back(std::move(m));
+      else
+        mines.push_back(m);
+    }
+    if (!exited.empty()) std::erase_if(g_mines, [](const auto& m) { return !m; });
   }
+  // Synchronize with the thread's last use. Only unassigned slots go
+  // straight back. FrameSet retires its views in list order as usual,
+  // outside both locks, when the snapshot lets the cache go.
+  for (const auto& m : exited) {
+    const std::lock_guard held(m->mu);
+    if (Heap* const h = heap(); h && !m->slots.empty()) {
+      const std::lock_guard lock(h->free_mu);
+      h->free.insert(h->free.end(), m->slots.begin(), m->slots.end());
+    }
+  }
+  exited.clear();
   for (const auto& m : mines) {
     std::unique_lock held(m->mu, std::try_to_lock);
     if (!held.owns_lock()) continue;
@@ -1640,7 +1725,10 @@ SlotsNow slots_now() {
   return {h->next.load(std::memory_order_relaxed), h->free.size(), h->slots};
 }
 
-void sweep_again() noexcept { g_swept.store(0, std::memory_order_relaxed); }
+void sweep_again() noexcept {
+  g_tables_swept.store(kSweepAgain, std::memory_order_relaxed);
+  g_swept.store(kSweepAgain, std::memory_order_relaxed);
+}
 
 }  // namespace detail
 

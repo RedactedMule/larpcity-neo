@@ -5,7 +5,6 @@
 //   `%LOCALAPPDATA%\larp-neo\mods` (deduplicated by file name). `LARP_NO_MODS=1` disables it.
 //   In a folder that holds a plugin host the release knows (`hosts`), the `.asi` files are left to the
 //   host, which loads them itself, once it has loaded; if it fails to load, they are loaded as without it.
-//   The release's AMD line has no such hosts: its list is empty.
 // - `LARP_MFG_UNLOCKER=1` (or `true`/`on`) or `LARP_MFG_UNLOCKER_DLL=<path>`: the layer's built-in MFG
 //   unlocker, and an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) loaded before the D3D12
 //   device or Streamline starts when one is there (Streamline picked with it, `fg_choice`).
@@ -68,8 +67,8 @@ using Tell = std::function<void(const ModEvent&)>;
 void load_folders(std::vector<std::vector<std::wstring>> folders, std::span<const std::string_view> hosts,
                   const Load& load, const Tell& event);
 
-// The plugin hosts of the Rust source this program is built with (cmake/Mods.cmake reads them from its
-// mods.rs): the release's, none for the AMD line. Defined in mods_hosts.cpp, in `larp` only.
+// The generated list follows ASI_HOSTS where provided. Without that declaration the loader
+// recognizes ViceHook as the host for plugins in its own folder.
 [[nodiscard]] std::span<const std::string_view> release_hosts() noexcept;
 
 // Whether a value of LARP_NO_MODS turns the loader off.

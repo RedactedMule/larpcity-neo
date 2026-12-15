@@ -12,9 +12,7 @@ namespace larp::gpu::tablefill {
 
 void install() {
   draw::DrawHooks d = draw::draw_hooks();
-  d.tablefill_add = [](u32 counter, u64 by) {
-    if (counter < kCounts) add(static_cast<N>(counter), by);
-  };
+  d.tablefill_add = draw_add;
   d.tablefill_noted = [](u64 handle) { return noted(handle); };
   d.tablefill_unfilled = [](u64 handle) { return unfilled(handle); };
   draw::set_draw_hooks(d);

@@ -175,8 +175,8 @@ void load_winmm(const Layer* layer, const std::optional<std::string>& host_name)
   say(std::format("mods           winmm.dll: {} ({}, {}); program {} while it loaded", path, kind, when, host));
   if (!is_system && !mfg_asked()) {
     log_text(Level::Info, kModule,
-             "if this winmm.dll is MFG Unlocker, enable F10 -> Start -> MFG Unlocker (or LARP_MFG_UNLOCKER=1) and "
-             "place Streamline DLLs in bin\\streamline\\");
+             "If this winmm.dll is MFG Unlocker, set mfg_unlocker = 1 in menu_style.ini beside settings.ini "
+             "or set LARP_MFG_UNLOCKER=1 before startup. Place the Streamline DLLs in bin\\streamline\\");
   }
   if (is_system && beside) {
     log_text(Level::Warn, kModule, "a winmm.dll beside larp.exe exists, but Windows' own is the one loaded");

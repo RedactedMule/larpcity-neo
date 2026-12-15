@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include <array>
 #include <string>
 #include <utility>
 #include <vector>
@@ -14,6 +15,7 @@
 #include "larp/gpu/host_relay.h"
 #include "larp/gpu/host_retire.h"
 #include "larp/gpu/slotfree.h"
+#include "larp/gpu/texevents_slots.h"
 
 namespace larp::gpu::host {
 
@@ -47,6 +49,7 @@ TexSendCalls real_texsend_calls() noexcept {
   c.take_objects = [] { return texevents::take_objects(); };
   c.handle_sent = [](u64 handle, const HostedRef& hosted) { texevents::handle_sent(handle, hosted); };
   c.slots_showing = [](u64 handle) { return texevents::slots_showing(handle); };
+  c.slots_showing_batch = [](std::span<const u64> handles) { return texevents::slots_showing_batch(handles); };
   c.hosted_texture = [](const HostedRef& h) { return h->texture(texevents::Maker::Drain); };
   c.hosted_made = [](const HostedRef& h) { return h->made(); };
   c.hosted_ready = [](const HostedRef& h) { return h->ready(); };
@@ -72,6 +75,13 @@ TexSendCalls real_texsend_calls() noexcept {
     barriers::record_textures(list, b);
   };
   c.transitions = [](ID3D12GraphicsCommandList* list, std::span<const Transition> barriers) {
+    // A single mip copy can transition both its source and destination.
+    if (barriers.size() <= 2) {
+      std::array<D3D12_RESOURCE_BARRIER, 2> local;
+      for (usize i = 0; i < barriers.size(); ++i) local[i] = transition(barriers[i]);
+      list->ResourceBarrier(static_cast<UINT>(barriers.size()), local.data());
+      return;
+    }
     std::vector<D3D12_RESOURCE_BARRIER> b;
     b.reserve(barriers.size());
     for (const Transition& t : barriers) b.push_back(transition(t));
@@ -102,6 +112,10 @@ TexSendCalls real_texsend_calls() noexcept {
     list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
   };
   c.retire_buffer = [](texevents::ResourceRef buffer) { retire(std::move(buffer)); };
+  c.retire_buffers = [](std::vector<texevents::ResourceRef> unique, usize bytes) {
+    retire_release(bytes, std::move(unique));
+  };
+  c.buffer_width = [](ID3D12Resource* buffer) -> u64 { return buffer ? buffer->GetDesc().Width : 0; };
   c.retire_host = [](std::shared_ptr<resource::HostTexture> host) { retire(std::move(host)); };
   c.make_card_work = [](Host& host) { return make_card_work(host); };
   return c;

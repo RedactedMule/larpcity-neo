@@ -300,6 +300,17 @@ Host* initialized(HostCell& cell) noexcept {
 
 Host* host_if_initialized() noexcept { return initialized(host_cell()); }
 
+std::mutex& graphics_queue_lock() noexcept {
+  static std::mutex lock;
+  return lock;
+}
+
+std::unique_lock<std::mutex> lock_if_graphics(const void* queue) {
+  const Host* const h = host_if_initialized();
+  if (!h || !queue || queue != h->queues[queues::kGraphics]) return {};
+  return std::unique_lock<std::mutex>(graphics_queue_lock());
+}
+
 Host* host() {
   HostCell& cell = host_cell();
   if (cell.done.load(std::memory_order_acquire)) return cell.host.get();

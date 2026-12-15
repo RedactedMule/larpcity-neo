@@ -34,6 +34,12 @@ void ask_scale(f64 value) noexcept;
 // edges or a scale other than 1.
 [[nodiscard]] bool active();
 
+// Only this legacy RGBA8 target can receive the per-draw HUD layout.
+// Match the resource format before the presenter selects a sampling view.
+[[nodiscard]] constexpr bool draw_target(u64 width, u64 height, u64 format) noexcept {
+  return width == 3840 && height == 2160 && format == 28;
+}
+
 // Virtual dimensions used for layout. A larger virtual surface makes the
 // authored UI proportionally smaller when the title maps it to the output.
 // The centered mode uses the 16:9 authored stage, while the edge mode spans

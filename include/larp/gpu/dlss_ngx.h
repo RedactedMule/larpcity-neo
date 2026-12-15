@@ -13,6 +13,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <expected>
 #include <memory>
 #include <mutex>
@@ -134,6 +135,8 @@ struct NgxCalls {
   std::pair<fsr::Context, u32> (*fsr_create)(ffx::Library library, const u8* desc) = nullptr;
   std::optional<u32> (*fsr_query)(const fsr::Context& ctx, u8* desc) = nullptr;
   u32 (*fsr_dispatch)(const fsr::Context& ctx, u32 ctx_flags, const u8* desc, object::This title_list) = nullptr;
+  // LARP_FRAME_INTERVALS=1. Null skips both clock reads and the additional diagnostic.
+  std::chrono::steady_clock::time_point (*create_clock)() noexcept = nullptr;
 };
 [[nodiscard]] const NgxCalls& ngx_calls() noexcept;
 void set_ngx_calls(const NgxCalls& calls) noexcept;
@@ -162,6 +165,14 @@ inline constexpr const char* kCardUpscaling = "layer: DLSS upscaling";
 void install();
 
 namespace detail {
+// The host duration of CreateFeature alone. Report after restoring the provider state.
+struct Creation {
+  u32 result;
+  std::optional<i64> host_us;
+  void report(const char* feature, void (*log)(int, const std::string&)) const noexcept;
+};
+[[nodiscard]] Creation create_feature(CreateFeature create, void* list, i32 feature, Params* params, void** handle);
+
 // NGX's own log lines (LARP_DLSS_LOG=1).
 void ngx_log(const char* message, u32 level, i32 feature);
 // Since the start: features made, released; evaluations, failures, resets, dispatches with nothing recorded, without

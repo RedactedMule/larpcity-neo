@@ -10,6 +10,7 @@
 #include <type_traits>
 
 #include "larp/core/log.h"
+#include "larp/gpu/barriers.h"
 #include "larp/gpu/draw_bind.h"
 #include "larp/gpu/pipeline.h"
 
@@ -41,6 +42,10 @@ struct DispatchReal {
   static void drawn() noexcept { counters::drawn.fetch_add(1, std::memory_order_relaxed); }
   static bool bind(State& st, const HostList* list, const pipeline::HostPipeline& p, bool compute) {
     return draw::bind(st, list, p, compute);
+  }
+  static void exposure_wait(const HostList* list, const pipeline::HostPipeline& p) {
+    for (const auto& stage : p.stages)
+      if (stage.shader) barriers::exposure_wait(list, stage.shader->hash);
   }
   static std::array<u32, 3> groups_of(const pipeline::HostPipeline& p, std::array<u32, 3> threads) {
     return draw::groups_of(p, threads);

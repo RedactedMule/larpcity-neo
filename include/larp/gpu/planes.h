@@ -81,12 +81,12 @@ struct Drawn {
   bool clear = false;
   bool operator==(const Drawn&) const = default;
 };
-// `window`: aspect_viewport's answer; `native_output`: the native output is
-// `size` and the interface has no virtual size (hud_layout::active is
-// false); `source`: the plane's width and height.
+// `native_output` indicates that `size` matches the selected native output.
+// With per-draw HUD layout active, `layout_format` holds the source resource's
+// format. Other 16:9 planes still need centering at composition.
 [[nodiscard]] Drawn drawn(std::array<u32, 2> size, bool blend, bool hdr, f32 exposure_ev, f32 paper_white,
                           std::optional<Viewport> window, bool native_output, u64 source_width,
-                          u32 source_height) noexcept;
+                          u32 source_height, std::optional<u32> layout_format = std::nullopt) noexcept;
 
 }  // namespace detail
 

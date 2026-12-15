@@ -114,6 +114,8 @@ struct ReplaceCalls {
   // initialized_nvidia_shadow_info: the host's NVIDIA driver version and whether it is Blackwell, only if the host
   // is made already (an offline translation must not make it): (none, false) when it is not.
   std::pair<std::optional<u32>, bool> (*nvidia_shadow_info)() = nullptr;
+  // Resolve at lookup. Follow the translator setting, including explicit overrides.
+  bool (*committed_guard)() = nullptr;
 };
 [[nodiscard]] const ReplaceCalls& replace_calls() noexcept;
 // Sets the table; null entries take the real ones.
@@ -190,6 +192,8 @@ struct File {
   // The same program for the 2M-slot descriptor heap; the -Od sidecar for drivers whose compiler fails on -O3.
   std::unique_ptr<File> wide;
   std::unique_ptr<File> od;
+  // Same compute program compiled with guarded ray-query reads, with its own optional wide build.
+  std::unique_ptr<File> intel;
 };
 // read()'s files by (hash text, stage) and open()'s by (hash, stage); a stage is one of kStages' names. (The Rust's
 // HashMaps: their order is never shown but by the variants' warnings, whose order the Rust leaves unspecified.)
@@ -220,7 +224,7 @@ using Files = std::map<std::pair<u64, std::string_view>, File>;
 // The folder's usable files, every refusal logged and counted, or why the folder cannot be read.
 [[nodiscard]] std::expected<ReadFiles, std::string> read(std::string_view dir);
 [[nodiscard]] Files compact(ReadFiles files);
-// BLAKE3 of the folder's path and of its files' and its variant folders' names and bytes, sorted.
+// Portable, wide and NVIDIA files in sorted order. identity() adds selected Intel builds after device creation.
 [[nodiscard]] std::array<u8, 32> folder_identity(std::string_view dir);
 // Reads the folder, once; the error names the folders looked for.
 [[nodiscard]] std::expected<void, std::string> open();
@@ -230,7 +234,7 @@ using Files = std::map<std::pair<u64, std::string_view>, File>;
 [[nodiscard]] usize missing_wide_variants();
 // The usable files, read by open() at the start (open() must have succeeded).
 [[nodiscard]] const Files& files();
-// The file of program `hash` of `stage` (no heap variant picked).
+// The file for this adapter (before selecting a heap width).
 [[nodiscard]] const File* entry(std::string_view hash, std::string_view stage);
 // Files refused since the start.
 [[nodiscard]] u64 refused_count() noexcept;

@@ -204,11 +204,13 @@ template <class A>
     // The entries named by their bytes' place that the stage reads and whose
     // word its program takes as a slot alone: each with its class.
     std::vector<std::pair<u32, ViewKind>> viewed;
-    for (const TableSlot k : b.bytes) {
-      const bool slot_bit = usize{k} / 64 < tp.slot_bits.size() && (tp.slot_bits[k / 64] & u64{1} << (k % 64)) != 0;
-      if (!((tp.every_slot || slot_bit) && reads.has(k))) continue;
-      if (k >= b.at.size() || b.at[k] == 0 || usize{b.at[k]} - 1 >= b.entries.size()) continue;
-      viewed.emplace_back(u32{k}, entry_kind(b.entries[usize{b.at[k]} - 1]));
+    if (tp.every_slot || !tp.slot_bits.empty()) {
+      for (const TableSlot k : b.bytes) {
+        const bool slot_bit = usize{k} / 64 < tp.slot_bits.size() && (tp.slot_bits[k / 64] & u64{1} << (k % 64)) != 0;
+        if (!((tp.every_slot || slot_bit) && reads.has(k))) continue;
+        if (k >= b.at.size() || b.at[k] == 0 || usize{b.at[k]} - 1 >= b.entries.size()) continue;
+        viewed.emplace_back(u32{k}, entry_kind(b.entries[usize{b.at[k]} - 1]));
+      }
     }
     if (twins.empty() && viewed.empty() && reach <= len) {
       starts.push_back(Placed{slot, Source{false, at, 0}, len, b.chunk, b.offset});
@@ -246,6 +248,14 @@ template <class A>
       if (start + k < words.size()) words[start + k] = *word;
     }
     starts.push_back(Placed{slot, Source{true, At{}, start}, words.size() - start, 0, 0});
+  }
+  // The stage consumes only CPU copies of resolved words, including any
+  // twins, byte views and padding made above. Record the same slot/offset
+  // pairs direct_table_word checks, without staging or relocating the list.
+  // Empty starts must stay empty so a missing table cannot become slot 0.
+  if (compute && plan.cpu_table_words) {
+    for (const Placed& p : starts) made.emplace_back(p.slot, static_cast<u32>(p.offset * 8));
+    return u64{0};  // Engaged means success. No kSlotTables SRV consumes this handle.
   }
   // A stage that reads no view table here still reads its view.
   const bool lone = starts.empty();
@@ -297,16 +307,16 @@ template <class A>
     }
     target = to->chunk;
   }
-  const auto found = st.list_views.find(std::pair<u64, u64>{heap_key, target});
+  const u32* const found = st.list_views.find(std::pair<u64, u64>{heap_key, target});
   const bool one = std::all_of(starts.begin(), starts.end(), [&](const Placed& p) { return p.chunk == target; });
-  if (found == st.list_views.end() || !one) {
+  if (found == nullptr || !one) {
     a.not_one_chunk();
     return std::nullopt;
   }
   if (!lone) {
     for (const Placed& p : starts) made.emplace_back(p.slot, static_cast<u32>(p.offset * 8));
   }
-  return a.gpu_handle(*host, found->second);
+  return a.gpu_handle(*host, *found);
 }
 
 // Mirror the final word the GPU would load. A private list may contain

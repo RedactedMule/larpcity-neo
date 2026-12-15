@@ -25,6 +25,10 @@
 #include "larp/ffi/gpu_rust_amd.h"
 #endif
 #include "larp/ffi/gpu_rust_runtime.h"
+#include "larp/gpu/frame.h"
+#if defined(LARP_CPP_GPU)
+#include "larp/gpu/hud_layout.h"
+#endif
 #include "layer_cpp.h"
 #endif
 #if defined(LARP_GPU_LAYER) && !defined(LARP_RUST_GPU)
@@ -158,11 +162,21 @@ void install_runtime() {
       .reset = &opus_reset,
       .decode = &opus_decode,
   });
+#if defined(LARP_CPP_GPU)
+  // Only the C++ layer has this draw-time radar layout. It is separate from the virtual HUD.
+  const bool radar = layer::cpp() && !gpu::hud_layout::virtual_hud();
+#endif
   hle::settings::set_layer(hle::settings::Layer{
       .reflex_set = &LARP_RS(reflex_set),
 #if defined(LARP_FLAVOR_AMD)
       .antilag_set = &larp_rs_antilag_set,
       .frame_setting_rate = &larp_rs_frame_setting_rate,
+#elif defined(LARP_CPP_GPU)
+      // The C++ layer's clock; the Rust release's has no such call.
+      .frame_setting_rate =
+          [](u32 rate) {
+            if (layer::cpp()) gpu::frame::set_cap(rate);
+          },
 #endif
       .dlssfg_ask = &LARP_RS(dlssfg_ask),
       .dlss_ask_upscaler = &LARP_RS(dlss_ask_upscaler),
@@ -174,6 +188,11 @@ void install_runtime() {
       // Only the released layer has the part: without it the slot stays empty, and the settings say that
       // `exposure` has no effect.
       .exposure_ask = &LARP_RS(exposure_ask),
+#endif
+#if defined(LARP_CPP_GPU)
+      .hud_ask_placement = radar ? &gpu::hud_layout::ask_placement : nullptr,
+      .hud_ask_scale = radar ? &gpu::hud_layout::ask_scale : nullptr,
+      .cpp_gpu = layer::cpp(),
 #endif
   });
 #endif

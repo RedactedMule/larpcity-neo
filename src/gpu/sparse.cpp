@@ -173,6 +173,8 @@ void let_go(std::vector<HostRef>& ended, std::vector<Piece>& back) {
 const SparseCalls& sparse_calls() noexcept { return g_calls; }
 void set_sparse_calls(const SparseCalls& calls) noexcept { g_calls = calls; }
 
+bool geometry_can_tile() { return host_present() && tier() >= tier_of(Class::Geometry); }
+
 void whole(Class c) noexcept { g_whole[index(c)].fetch_add(1, kRelaxed); }
 
 std::optional<u64> round_up_to_chunk(u64 size, u64 chunk) noexcept {

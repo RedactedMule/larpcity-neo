@@ -10,6 +10,9 @@
 // flags). Every call the module makes outside itself (DlssfgCalls) says itself where the Rust's stand-in does; fsrfg's
 // and mvfg's real contexts run on fakes of the runtime (which say its descriptors) and of mvfg's D3D12 calls (silent
 // but the host's device). Never two draws of the Mix in one expression.
+// The fixture follows the Rust reference up to a two-second fence timeout. In the 28 affected cases,
+// the C++ trace then retains the presenter and its submitted resources until confirmed completion or
+// fixture teardown. See dlssfg_inflight_resize_and_switch_off_retain_resources_after_the_wait_limit.
 #include <d3d12.h>
 
 #include <algorithm>
@@ -484,11 +487,11 @@ void set_calls() {
     said(" lR{}:{}", id_of(l), id_of(a));
     return ok_or(kFailLreset);
   };
-  c.run_own = [](ID3D12GraphicsCommandList* l, void* fence, u64 value) -> std::expected<void, std::string> {
+  c.run_own = [](ID3D12GraphicsCommandList* l, void* fence, u64 value) -> fg::RunResult {
     said(" run{}:{}={}", id_of(l), id_of(fence), value);
-    if (std::expected<void, std::string> f = ok_or(kFailRun); !f) return f;
+    if (auto f = ok_or(kFailRun); !f) return {fg::Submission::NotSubmitted, f.error()};
     g_sig = value;
-    return {};
+    return {fg::Submission::Tracked, {}};
   };
   c.back_buffer = [](void*) -> std::expected<ID3D12Resource*, std::string> {
     const u32 k = g_back;
@@ -700,12 +703,15 @@ fg::Inputs submitted(std::array<u32, 2> size, bool sure) {
   copies->vectors = res(v);
   g_descs[d] = D3D12_RESOURCE_DESC{};  // the Rust's: a default description
   g_descs[v] = D3D12_RESOURCE_DESC{};
-  copies->made_for = {fg::TextureKey{64, 64, 10}, fg::TextureKey{64, 64, 10}};
   const u32 rk = r(3);
   const u32 mul = pick<u32>(rk, std::array<u32, 3>{1, 2, 2});
   const std::array<u32, 2> render{size[0] * mul / 3, size[1] * mul / 3};
   const u32 vb = r(5);
   const std::array<u32, 2> vectors_size = vb == 0 ? std::array<u32, 2>{render[0] + 16, render[1]} : render;
+  // This fixture exercises presentation of valid frame inputs. Match the mock
+  // copies to their active regions, including the extra motion-vector columns.
+  copies->made_for = {fg::TextureKey{render[0], render[1], 10},
+                      fg::TextureKey{vectors_size[0], vectors_size[1], 10}};
   using F2 = std::array<f32, 2>;
   const u32 vs = r(3);
   const F2 vectors_scale = pick<F2>(vs, std::array<F2, 3>{F2{0.0f, 0.0f}, F2{1.0f, 1.0f}, F2{-0.5f, 0.25f}});

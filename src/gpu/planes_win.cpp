@@ -222,17 +222,18 @@ bool record(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D12Resourc
   list->SetPipelineState(pipeline);
   list->SetGraphicsRootDescriptorTable(0, gpu);
   const auto native = dxgi::native_output();
-  const bool native_output =
-      blend && !hud_layout::active() && native && native->first == size[0] && native->second == size[1];
+  const bool native_output = blend && native && native->first == size[0] && native->second == size[1];
+  std::optional<u32> layout_format;
   u64 source_width = 0;
   u32 source_height = 0;
   if (native_output) {
     const D3D12_RESOURCE_DESC source = plane->GetDesc();
     source_width = source.Width;
     source_height = source.Height;
+    if (hud_layout::active()) layout_format = static_cast<u32>(source.Format);
   }
   const detail::Drawn d = detail::drawn(size, blend, hdr::hdr_active(), exposure_ev(), hdr::paper_white(),
-                                        aspect_viewport(size), native_output, source_width, source_height);
+                                        aspect_viewport(size), native_output, source_width, source_height, layout_format);
   list->SetGraphicsRoot32BitConstants(1, 3, d.constants.data(), 0);
   if (d.clear) {
     const FLOAT black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -283,14 +284,15 @@ std::optional<Viewport> aspect_viewport_for(std::array<u32, 2> buf, std::array<u
 }
 
 Drawn drawn(std::array<u32, 2> size, bool blend, bool hdr, f32 exposure, f32 paper_white, std::optional<Viewport> window,
-            bool native_output, u64 source_width, u32 source_height) noexcept {
+            bool native_output, u64 source_width, u32 source_height, std::optional<u32> layout_format) noexcept {
   Drawn d;
   const f32 exposure_mul = blend ? 1.0f : std::exp2(exposure);
   const u32 flags = hdr && blend ? 2u : hdr ? 1u : 0u;
   d.constants = {std::bit_cast<u32>(exposure_mul), std::bit_cast<u32>(paper_white), flags};
   Viewport vp =
       window.value_or(Viewport{0.0f, 0.0f, static_cast<f32>(size[0]), static_cast<f32>(size[1]), 0.0f, 1.0f});
-  if (blend && native_output && source_height > 0 && source_width * 9 == u64{source_height} * 16) {
+  const bool draw_layout = layout_format && hud_layout::draw_target(source_width, source_height, *layout_format);
+  if (blend && native_output && !draw_layout && source_height > 0 && source_width * 9 == u64{source_height} * 16) {
     const f32 width = vp.width * (static_cast<f32>(size[1]) * 16.0f / 9.0f) / static_cast<f32>(size[0]);
     vp.top_left_x += (vp.width - width) * 0.5f;
     vp.width = width;

@@ -38,6 +38,8 @@ struct SiteRay {
   std::array<bitcode::V, 3> origin{};
   std::array<bitcode::V, 3> direction{};
   bitcode::V tmin{};
+  // Whether t min can be negative (not a constant +0 or above): clamped to +0 before the trace (9d77f0d4).
+  bool clamp_tmin = false;
   // As dwords: origin, direction, t min, t max.
   std::array<bitcode::V, 8> ray{};
 };

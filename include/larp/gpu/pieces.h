@@ -119,6 +119,8 @@ struct PiecesCalls {
   bool (*read_title)(const u8* src, std::span<u8> dst) = nullptr;
   // The module's lines (tracing's debug/warn): `warn` false is a debug line. Unset: core log.
   void (*log)(bool warn, const std::string& text) = nullptr;
+  // Only for a new large geometry buffer. Unset or refused keeps the sparse path.
+  bool (*reserve_geometry)(u64 size) = nullptr;
 };
 
 [[nodiscard]] const PiecesCalls& pieces_calls() noexcept;

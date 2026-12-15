@@ -200,6 +200,27 @@ class Private {
 void forget_reader_for_tests();
 void drop_reader_scratch_for_tests();
 [[nodiscard]] usize reader_scratch_capacity_for_tests();
+
+// Leave space for other caches, logs and the page file. Count both files
+// and check the available space again after 256 MiB of growth.
+inline constexpr u64 kKeepFree = u64{10} << 30;
+inline constexpr u64 kLookEvery = u64{256} << 20;
+struct Room {
+  u64 limit = 0;
+  u64 look_at = 0;
+  template <class Free>
+  [[nodiscard]] bool allows(u64 end, u64 len, Free&& free) {
+    if (len > ~u64{0} - end) return false;
+    const u64 after = end + len;
+    if (after > look_at) {
+      const std::optional<u64> now = free();
+      const u64 spare = now && *now > kKeepFree ? *now - kKeepFree : 0;
+      limit = spare > ~u64{0} - end ? ~u64{0} : end + spare;
+      look_at = kLookEvery > ~u64{0} - end ? ~u64{0} : end + kLookEvery;
+    }
+    return after <= limit;
+  }
+};
 }  // namespace detail
 
 }  // namespace store

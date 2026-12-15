@@ -60,6 +60,10 @@ struct Structure {
   bool top = false;
   // Built with ALLOW_UPDATE.
   bool updatable = false;
+  // The host build flags it was built with (without PERFORM_UPDATE) and geometry_signature of what it was built of:
+  // an update in place must have the same (rt_record.h's update_compatible).
+  u32 build_flags = 0;
+  u64 geometry = 0;
   // A top level: the bottom levels alive when it was built.
   std::shared_ptr<Holds> holds;
   // A bottom level's copy of its positions, a top level's instance array.

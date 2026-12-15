@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "check.h"
@@ -445,6 +446,71 @@ TEST(gpu_texevents_a_freed_slot_keeps_its_texture) {
   without_host();
 }
 
+TEST(gpu_texevents_a_matching_texture_can_hold_a_slot_even_when_its_view_cannot_be_mapped) {
+  if (!with_host()) return;
+  const rs::Words key = rs::placed_desc_key(tex2d(256, 256, 28, 9));
+  const u64 address = ds::kMipHandle | 0x40;
+  const u64 slot = 7;
+  const auto low = tx::handle_shape(key, 4);
+  REQUIRE(low != nullptr && low->held == 4);
+  const auto hosted = tx::Hosted::for_handle(*low);
+  REQUIRE(hosted != nullptr);
+  tx::handle_shows(address, key, 4, low, hosted);
+
+  // The address alone does not match the texture.
+  const auto other = tx::hold(slot, 1, view_of(tex2d(128, 128, 28, 8), address), false);
+  CK(!other.keep && !other.making && !other.found.ok() && other.found.miss == tx::Miss::Other);
+  CK(tx::detail::sizes().held == 0);
+
+  // The texture matches, but this view dimension has no mip levels to move.
+  ds::View view = view_of(key, address);
+  std::get<ds::Placed>(view).desc[1] = 6;
+  CK(!tx::lookup(view).ok());
+  CK(tx::hold(slot, 2, view, false).keep && tx::detail::sizes().held == 1);
+  hosted->set_sent(1);
+  CK(tx::due() == std::vector<u64>{slot});
+  const auto due = tx::hold(slot, 2, view, false);
+  CK(!due.keep && due.making && !due.found.ok() && due.found.miss == tx::Miss::Other);
+  CK(tx::detail::sizes().held == 0 && tx::detail::sizes().shown == 0);
+  const auto valid = tx::hold(slot, 3, view_of(key, address), false);
+  CK(!valid.keep && valid.found.hosted == hosted && valid.found.words[4] == low->held - low->base);
+  without_host();
+}
+
+TEST(gpu_texevents_same_address_replacement_preserves_slot_drain_order_and_ownership) {
+  if (!with_host()) return;
+  const rs::Words key = rs::placed_desc_key(tex2d(256, 256, 28, 9));
+  const u64 address = ds::kMipHandle | 0x80;
+  const auto shape = tx::handle_shape(key, 0);
+  REQUIRE(shape != nullptr);
+  const auto old = tx::Hosted::for_handle(*shape);
+  const auto next = tx::Hosted::for_handle(*shape);
+  REQUIRE(old && next);
+  old->set_sent(1);
+  tx::handle_shows(address, key, 0, shape, old);
+  const auto view = view_of(key, address);
+  for (const u64 slot : {11, 12, 13}) {
+    CK(tx::hold(slot, 1, view, false).found.hosted == old);
+  }
+  const std::vector<u64> original{11, 12, 13};
+  CK(tx::slots_showing(address) == original);
+  next->set_sent(1);
+  tx::handle_shows(address, key, 0, shape, next);
+  CK(tx::hold(12, 2, view, false).found.hosted == next);
+  CK(tx::hold(12, 3, view, false).found.hosted == next);
+  const std::vector<u64> updated{11, 13, 12};
+  CK(tx::slots_showing(address) == updated);
+  tx::handle_released(address);
+  auto drained = tx::take();
+  REQUIRE(drained && drained->unbind.size() == 3);
+  for (usize i = 0; i < updated.size(); ++i) {
+    CK(drained->unbind[i].first == updated[i]);
+    CK(drained->unbind[i].second == (updated[i] == 12 ? next : old));
+  }
+  CK(tx::slots_showing(address).empty());
+  without_host();
+}
+
 TEST(gpu_texevents_a_mip_handles_entries_wait_for_their_drain) {
   if (!with_host()) return;
   const rs::Words key = rs::placed_desc_key(tex2d(256, 256, 28, 9));
@@ -480,6 +546,66 @@ TEST(gpu_texevents_a_mip_handles_entries_wait_for_their_drain) {
   CK(tx::detail::sizes().entries == 0 && first->has_left());
   CK(tx::lookup(view).miss == tx::Miss::Creation);
   without_host();
+}
+
+TEST(gpu_texevents_cancelled_last_upload_does_not_request_a_texture_at_drain) {
+  const tx::TexeventsHooks old_events = tx::texevents_hooks();
+  const rs::ResourceHooks old_resources = rs::resource_hooks();
+  if (!with_host()) return;
+  struct Restore {
+    tx::TexeventsHooks events;
+    rs::ResourceHooks resources;
+    ~Restore() {
+      tx::detail::reset();
+      tx::set_texevents_hooks(events);
+      rs::set_resource_hooks(resources);
+    }
+  } restore{old_events, old_resources};
+  const rs::Words key = rs::placed_desc_key(tex2d(64, 64, 28, 1));
+  const auto shape = tx::handle_shape(key, 0);
+  REQUIRE(shape != nullptr);
+  const std::vector<u8> memory = title_memory(key, 9);
+  REQUIRE(!memory.empty());
+  const u64 address = at(memory);
+  // Use a layer write so only the drain can read these bytes. No race
+  // with the texture thread and no allocation before cancellation.
+  auto first = tx::Hosted::for_handle(*shape);
+  REQUIRE(first != nullptr);
+  const std::weak_ptr<tx::Hosted> cancelled = first;
+  tx::handle_shows(address, key, 0, shape, std::move(first));
+  tx::ours(address, 1);
+  CK(tx::detail::sizes().uploads == 1);
+  tx::released(address, memory.size());
+  CK(!cancelled.expired());
+  tx::slot_written(7);
+  auto drained = tx::take();
+  REQUIRE(drained.has_value());
+  CK(drained->uploads.empty() && cancelled.expired());
+  CK(drained->mirrors == std::vector<u64>{7} && drained->unbind.empty());
+
+  // Reuse the address. With another owner even a cancelled upload still
+  // reaches the drain for its transition and its queued count balances.
+  auto held = tx::Hosted::for_handle(*shape);
+  REQUIRE(held != nullptr);
+  tx::handle_shows(address, key, 0, shape, held);
+  tx::ours(address, 1);
+  tx::unmapped(address, memory.size());
+  CK(held->queued.load() == 1 && held->has_left());
+  drained = tx::take();
+  REQUIRE(drained.has_value() && drained->uploads.size() == 1);
+  CK(drained->uploads[0].hosted == held && drained->uploads[0].buffer() == nullptr);
+  CK(held->queued.load() == 0 && !tx::take());
+
+  // Even without another owner, keep the ordinary barrier path once
+  // the resource exists.
+  auto made = tx::Hosted::for_handle(*shape);
+  REQUIRE(made != nullptr && made->texture(tx::Maker::Slot) != nullptr);
+  tx::handle_shows(address, key, 0, shape, std::move(made));
+  tx::ours(address, 1);
+  tx::released(address, memory.size());
+  drained = tx::take();
+  REQUIRE(drained.has_value() && drained->uploads.size() == 1);
+  CK(drained->uploads[0].hosted->made() != nullptr && drained->uploads[0].buffer() == nullptr);
 }
 
 TEST(gpu_texevents_upload_memory_is_cut_from_arenas) {

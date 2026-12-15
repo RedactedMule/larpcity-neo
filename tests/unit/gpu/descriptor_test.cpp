@@ -3,8 +3,10 @@
 #include <d3d12.h>
 
 #include <atomic>
+#include <barrier>
 #include <cstring>
 #include <optional>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -20,6 +22,32 @@
 using namespace larp;
 namespace ob = larp::gpu::object;
 namespace ds = larp::gpu::descriptor;
+
+TEST(gpu_descriptor_slot_capture_alignment_and_writer) {
+  alignas(32) std::array<u32, 24> data{};
+  for (u32 k = 0; k < data.size(); ++k) data[k] = 0x12345600u + k;
+  for (usize offset = 0; offset != 8; ++offset) {
+    const auto got = ds::record_words(ds::capture_slot(reinterpret_cast<u64>(data.data() + offset)));
+    for (usize k = 0; k < got.size(); ++k) CK(got[k] == data[k + offset]);
+  }
+
+  const u64 slot = reinterpret_cast<u64>(data.data());
+  std::optional<ds::Writing> writing(std::in_place, slot);
+  std::atomic<bool> entering{false}, finished{false};
+  std::array<u32, 8> observed{};
+  std::thread reader([&] {
+    entering.store(true, std::memory_order_release);
+    observed = ds::record_words(ds::capture_slot(slot));
+    finished.store(true, std::memory_order_release);
+  });
+  while (!entering.load(std::memory_order_acquire)) std::this_thread::yield();
+  Sleep(10);
+  CK(!finished.load(std::memory_order_acquire));
+  for (u32 i = 0; i < 8; ++i) data[i] = 0x45678900u + i;
+  writing.reset();
+  reader.join();
+  for (usize i = 0; i < observed.size(); ++i) CK(observed[i] == data[i]);
+}
 
 namespace {
 template <class F>
@@ -84,6 +112,38 @@ ds::HostSide stand_in() {
 }
 u64 g_freeing = 0;
 }  // namespace
+
+TEST(gpu_descriptor_concurrent_view_reuse) {
+  const auto hooks = ds::descriptor_hooks();
+  ds::set_descriptor_hooks({});
+  ds::detail::reset();
+  const ds::View stable = ds::Shader{0x1000, std::nullopt};
+  const ds::View old = ds::Shader{0x2000, std::nullopt};
+  const auto keep = ds::detail::entry_kept(stable, 0);
+  const auto stale = ds::detail::entry_kept(old, 0);
+  std::barrier start(3);
+  std::atomic<bool> bad{false};
+  auto read = [&] {
+    start.arrive_and_wait();
+    for (int i = 0; i < 512; ++i) {
+      const auto maybe = ds::view_at(stale[0], stale[1]);
+      if ((maybe && *maybe != old) || ds::view_at(keep[0], keep[1]) != stable) bad.store(true);
+    }
+  };
+  std::thread a(read), b(read);
+  start.arrive_and_wait();
+  ds::forget(0x2000);
+  for (usize i = 0; i < 128; ++i) {
+    const usize key = 0x3000 + i * 16;
+    (void)ds::detail::entry_kept(ds::Shader{key, std::nullopt}, 0);
+    ds::forget(key);
+  }
+  a.join();
+  b.join();
+  CK(!bad.load() && !ds::view_at(stale[0], stale[1]));
+  ds::detail::reset();
+  ds::set_descriptor_hooks(hooks);
+}
 
 TEST(gpu_descriptor_heaps) {
   gpu::device::install();  // a heap's parent is the device
@@ -159,6 +219,37 @@ TEST(gpu_descriptor_heaps) {
   ds::set_host_side({});
 }
 
+TEST(gpu_descriptor_late_dynamic_release_ignores_reused_storage) {
+  g_calls.clear();
+  g_make_none = g_keeps = false;
+  ds::set_host_side(stand_in());
+  alignas(64) static u8 storage[16 * 32];
+  const auto address = reinterpret_cast<u64>(storage);
+  const auto create = [=] { return make_heap(ds::kViews, 16, ds::kShaderVisible, {address, sizeof storage}); };
+  const ob::This old = create();
+  RQ(old != nullptr);
+  const usize prior = ds::heap_key(ds::heap_of(old));
+  CK(prior != 0 && ds::host_heap(ds::heap_of(old)) == fake_host());
+  CK(drop_ref(old) == 0);
+
+  // Both the placed descriptor memory and the mock host address are reused.
+  const ob::This fresh = create();
+  RQ(fresh != nullptr);
+  const usize current = ds::heap_key(ds::heap_of(fresh));
+  CK(current != 0 && current != prior);
+  CK(ds::start_of(ds::heap_of(fresh)) == address);
+  CK(ds::host_heap(ds::heap_of(fresh)) == fake_host());
+  g_calls.clear();
+  ds::release_dynamic(prior, 20, 2);
+  CK(g_calls.empty());
+  ds::release_dynamic(current, 20, 2);
+  const std::vector<Call> expected = {{Call::Release, 20, 2}};
+  CK(g_calls == expected);
+  CK(drop_ref(fresh) == 0);
+  ds::set_host_side({});
+  g_calls.clear();
+}
+
 TEST(gpu_descriptor_shader_heaps_and_their_host_heaps) {
   g_calls.clear();
   g_make_none = g_keeps = false;
@@ -167,6 +258,7 @@ TEST(gpu_descriptor_shader_heaps_and_their_host_heaps) {
   const ob::This s = make_heap(ds::kSamplers, 4, ds::kShaderVisible);
   RQ(h != nullptr && s != nullptr);
   const ds::Heap& heap = ds::heap_of(h);
+  const usize key = ds::heap_key(heap);
   const u64 start = ds::start_of(heap), sampler_start = ds::start_of(ds::heap_of(s));
   // Slots by address, in whichever heap holds them.
   const auto slot = ds::detail::shader_slot(start + 3 * 32 + 5);
@@ -184,7 +276,7 @@ TEST(gpu_descriptor_shader_heaps_and_their_host_heaps) {
   ds::view_slot_returning(start);
   ds::remake(start, ds::host::By::Draw);
   CK(!ds::unmake_shown(start, nullptr));
-  ds::release_dynamic(reinterpret_cast<usize>(&heap), 20, 2);
+  ds::release_dynamic(key, 20, 2);
   CK(g_calls.empty());
   // Made on first use, from what was written so distant, in order; once.
   CK(ds::host_heap(heap) == fake_host() && ds::host_heap(heap) == fake_host());
@@ -201,8 +293,8 @@ TEST(gpu_descriptor_shader_heaps_and_their_host_heaps) {
   ds::view_slot_returning(start + 7 * 32);
   ds::remake(start + 8 * 32, ds::host::By::Draw);
   CK(ds::unmake_shown(start + 4 * 32, nullptr));
-  ds::release_dynamic(reinterpret_cast<usize>(&heap), 20, 2);
-  ds::release_dynamic(usize{0x1234}, 20, 2);  // no heap of ours
+  ds::release_dynamic(key, 20, 2);
+  ds::release_dynamic(0, 20, 2);  // no heap of ours
   const std::vector<Call> after = {{Call::Mirror, 5, start + 5 * 32, ds::host::By::Drain},
                                    {Call::Freed, 6},
                                    {Call::Keeps, 7},
@@ -218,7 +310,7 @@ TEST(gpu_descriptor_shader_heaps_and_their_host_heaps) {
   ds::mirror_now(sampler_start + 16);
   CK(ds::host_heap(ds::heap_of(s)) == nullptr && ds::host_heap(ds::heap_of(s)) == nullptr);
   ds::mirror_now(sampler_start + 16);
-  ds::release_dynamic(reinterpret_cast<usize>(&ds::heap_of(s)), 0, 1);
+  ds::release_dynamic(ds::heap_key(ds::heap_of(s)), 0, 1);
   const std::vector<Call> none = {{Call::Make, 4, 1}};
   CK(g_calls == none);
   g_calls.clear();
@@ -227,7 +319,7 @@ TEST(gpu_descriptor_shader_heaps_and_their_host_heaps) {
   CK(drop_ref(h) == 0);
   const std::vector<Call> dropped = {{Call::Drop}};
   CK(g_calls == dropped && !ds::detail::shader_slot(start + 32));
-  ds::release_dynamic(reinterpret_cast<usize>(&heap), 20, 2);
+  ds::release_dynamic(key, 20, 2);
   CK(g_calls == dropped);
   ds::set_host_side({});
 
@@ -392,6 +484,8 @@ TEST(gpu_descriptor_views_and_their_records) {
 
   // Nothing written: no view, no entry, no staged record.
   CK(!ds::view(slot(0)) && !ds::view(0) && !ds::entry_at(slot(0)) && !ds::entry_at(0) && !ds::staged_record(slot(0)));
+  const auto empty_record = slot_words(slot(0));
+  CK(!ds::view_from(empty_record) && !ds::staged_record_from(empty_record));
 
   // A constant buffer view is named whole in its record, and its host slot is asked for.
   const std::array<u32, 4> constants = {0x1234'5600, 0x7f, 0x300, 0};
@@ -403,6 +497,7 @@ TEST(gpu_descriptor_views_and_their_records) {
   auto w = slot_words(slot(0));
   CK(w[0] == ds::kViewTag && ds::kind_of(w[2]) == ds::kConstant && w[3] == 0 && w[7] == 0);
   CK(!ds::entry_at(slot(0)) && !ds::staged_record(slot(0)) && ds::is_buffer(constant));
+  CK(ds::view_from(w) == constant && !ds::staged_record_from(w));
   const std::vector<Call> wrote = {{Call::Mirror, 0, slot(0), ds::host::By::Write}};
   CK(g_calls == wrote);
   // One whose size has no code is a table entry.
@@ -428,6 +523,16 @@ TEST(gpu_descriptor_views_and_their_records) {
   const auto staged = ds::staged_record(slot(3));
   RQ(staged.has_value());
   CK(staged->i == *e3 && staged->generation == 1 && staged->carried == (std::array<u32, 5>{}));
+  const auto saved2 = slot_words(slot(2)), saved3 = slot_words(slot(3));
+  CK(ds::view_from(saved2) == ds::view(slot(2)) && ds::view_from(saved3) == ds::view(slot(3)));
+  auto carried_words = saved3;
+  for (u32 i = 3; i < 8; ++i) carried_words[i] = i + 20;
+  const auto decoded = ds::staged_record_from(carried_words);
+  RQ(decoded.has_value());
+  CK(decoded->i == staged->i && decoded->generation == staged->generation &&
+     decoded->carried == (std::array<u32, 5>{23, 24, 25, 26, 27}));
+  carried_words[0] = 0;
+  CK(!ds::view_from(carried_words) && !ds::staged_record_from(carried_words));
   // A structure view names its top level; only a slot of a shader-visible heap answers.
   std::array<u32, 10> structure = {0, 11, 0x1688, 0, 0x9abc'def0, 0x12, 0, 0, 0, 0};
   srv(dev, nullptr, &structure, slot(6));
@@ -458,6 +563,9 @@ TEST(gpu_descriptor_views_and_their_records) {
   const auto e7 = ds::entry_at(slot(7));
   CK((e7 == e2 || e7 == e3) && slot_words(slot(7))[2] == 2 && !ds::view(slot(2)) && !ds::view(slot(3)));
   CK(ds::view(slot(7)) == ds::View(ds::Shader{rb, std::nullopt}));
+  // A captured index still needs its generation after the table slot is reused.
+  CK(!ds::view_from(saved2) && !ds::view_from(saved3));
+  CK(ds::view_from(slot_words(slot(7))) == ds::view(slot(7)));
   // A view goes with its counter too; its other resource's release then finds nothing of it.
   ds::forget(counter);
   CK(!ds::view(slot(5)) && ds::ended_count() == 3);

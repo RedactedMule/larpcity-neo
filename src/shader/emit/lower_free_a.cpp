@@ -1,6 +1,7 @@
 // The free items of emit/lower.rs, first part: the entry `lower`, the small
 // tables, `Readers`, `Fixed`, the round mode of 16-bit floats, the switches,
 // the packed 16-bit rows, and the helpers after `impl Lower`.
+#include "larp/shader/emit/dense.h"
 #include <algorithm>
 #include <stdexcept>
 #include <variant>
@@ -26,6 +27,19 @@ thread_local Switches switches;
 std::expected<Lowered, ShaderError> lower(const Parts& parts) {
   // (not ported: diagnostics, the profiler zone)
   try {
+    const auto options = parts.options.direct_words ? emit::shader_opt() : 0u;
+    const bool dense = (options & kOptDense) != 0;
+    const auto ordinary = [&] {
+      Parts plain = parts;
+      plain.options.direct_words = false;
+      return lower(plain);
+    };
+    if (!emit::word_stage_allowed(options, parts.native.stage == HwStage::Cs)) return ordinary();
+    // Do not lower twice when a fixed table entry is impossible.
+    if (dense && std::ranges::none_of(parts.native.used, [](const auto& u) {
+          return u.root == RootType::Table && u.table_offset_dwords < 8u * 16384 &&
+                 u.table_offset_dwords % 8 == 0;
+        })) return ordinary();
     Fixed fixed(parts);
     std::map<Value, Why> bad;
     std::set<usize> ask, together, wavewise;
@@ -33,7 +47,22 @@ std::expected<Lowered, ShaderError> lower(const Parts& parts) {
       // The kills are counted for the attempt that stands, not for each one tried.
       detail::switches.live_quads = {0, 0};
       try {
-        return Lower(parts, fixed, bad, ask, together, wavewise).run();
+        auto result = Lower(parts, fixed, bad, ask, together, wavewise).run();
+        // The runtime uses the presence of direct words to restore the
+        // original layout for replacements. Never expose a compact layout
+        // without that marker, even if no eligible entry was encountered.
+        if (dense &&
+            std::ranges::none_of(result.user_data, [](const auto& u) {
+              return static_cast<u32>(u.root) == resource::kUserTableWord;
+            })) {
+          return ordinary();
+        }
+        return result;
+      } catch (const JoinRetries& retries) {
+        for (const auto& [v, why] : retries.entries) {
+          if (!bad.try_emplace(v, why).second)
+            return std::unexpected(ShaderError::unsupported(0, "a phi that does not settle"));
+        }
       } catch (Stop& stop) {
         switch (stop.kind) {
           case Stop::Retry: {

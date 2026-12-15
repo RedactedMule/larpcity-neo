@@ -67,10 +67,10 @@ struct BufferView {
 [[nodiscard]] bool off_by(std::optional<std::string_view> value) noexcept;
 
 // The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at` (a CPU descriptor handle): by byte offset
-// where the device has it, else by element. A view the runtime refuses by byte offset leaves the slot as it was, said
-// once. The device is asked once (the first device it is given), and said.
-void srv(ID3D12Device* device, ID3D12Resource* buffer, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, u64 element,
-         usize at);
+// where the device has it, else by element. False on rejection: the caller must null or abandon the slot
+// before releasing what its previous descriptor held.
+[[nodiscard]] bool srv(ID3D12Device* device, ID3D12Resource* buffer, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+                       u64 element, usize at);
 
 void fill_byteviews_hooks() noexcept;
 

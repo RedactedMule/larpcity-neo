@@ -9,7 +9,8 @@
 // keep them: the pipelines are the same objects from the same blobs, made earlier and by another thread, so what
 // is drawn does not change. Which ones:
 // - only graphics pipelines that were warmed and released, or passed over for the blob the warm manifest names
-//   (Pending::warmed): each has its blob on disk, so making one is a load, never a compile;
+//   (Pending::warmed). This is a hint. Only a live shared PSO or a successful cached creation qualifies.
+//   Leave a miss for an actual draw or residency request, outside the periodic scan.
 // - first those that share a pixel program with a pipeline that is resident already (the ones earlier runs drew,
 //   drawn-pipelines.txt), then those that share any program with one, then the rest: a first use in play is most
 //   often another state of a material that is on screen. That order is a guess until the in-game gate has counted
@@ -52,8 +53,8 @@ namespace larp::gpu::pipeline::make::ahead {
 // Whether pipelines are made ahead: LARP_NEO_PIPELINES_AHEAD=1, and not a preload run (which ends when its queue
 // is empty). Read once and said once.
 [[nodiscard]] bool on();
-// Whether the pipeline this thread is making is kept once made (Pending::make): one this module makes, a graphics
-// one, while the Windows commit headroom holds (the guard of the drawn pipelines).
+// An ahead thread keeps a graphics pipeline while the drawn-pipeline
+// guard allows it.
 [[nodiscard]] bool keeps(bool compute, bool commit_low);
 // A draw or dispatch asks for the pipeline with `key` for the first time (ready), `made` or not: counted once the
 // title has its input, so the log says how many first uses in play found a pipeline made ahead.
@@ -113,6 +114,19 @@ inline constexpr u64 kResumeMargin = u64{2} << 30;
 
 [[nodiscard]] constexpr bool miss_to_worker_for(bool on, bool compute, bool holding, u64 busy, u64 workers) noexcept {
   return on && !compute && !holding && busy < workers;
+}
+
+// A failed probe does not own a result, even if a racing ordinary maker
+// fills the cell immediately after release. Leave the cached-only scope
+// before a real request can start its normal creation and repair path.
+template <class Load, class Handoff>
+auto load_or_handoff(Pending& p, Load&& load, Handoff&& handoff) {
+  auto result = [&] {
+    const blobs::detail::CachedOnly scope;
+    return load();
+  }();
+  if (!result) handoff(p.release_ahead_miss());
+  return result;
 }
 
 // Where a candidate stands: 0 shares a pixel program with a resident pipeline, 1 another program, 2 none.

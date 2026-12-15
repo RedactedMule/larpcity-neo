@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -54,4 +55,20 @@ TEST(interval_map_innermost_is_latest_start) {
   CHECK(m.innermost(0x5000)->value == 1);
   CHECK(m.innermost(0x9000) == nullptr);  // end is exclusive
   CHECK(m.innermost(0x0fff) == nullptr);
+}
+
+TEST(interval_map_empty_or_reversed_overlap_query_matches_nothing) {
+  IntervalMap<int> m;
+  m.insert(10, 20, 1);
+  m.insert(20, 30, 2);
+
+  for (const auto [begin, end] : {std::pair<u64, u64>{15, 15}, {10, 10}, {20, 20}, {30, 30}, {21, 19}}) {
+    usize calls = 0;
+    m.overlaps(begin, end, [&](const auto&) { ++calls; });
+    CHECK(calls == 0);
+  }
+
+  std::vector<int> boundary;
+  m.overlaps(20, 21, [&](const auto& r) { boundary.push_back(r.value); });
+  CHECK((boundary == std::vector<int>{2}));
 }

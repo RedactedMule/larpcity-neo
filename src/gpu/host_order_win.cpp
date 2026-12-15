@@ -14,6 +14,8 @@
 #include "larp/gpu/host_relayland.h"
 #include "larp/gpu/submitzones.h"
 
+#include "larp/gpu/host.h"
+
 namespace larp::gpu::host {
 
 namespace {
@@ -34,9 +36,14 @@ std::expected<void, WinError> checked(HRESULT hr) {
 OrderCalls real_order_calls() noexcept {
   OrderCalls r;
   r.completed = [](void* fence) -> u64 { return f(fence)->GetCompletedValue(); };
-  r.wait = [](void* queue, void* fence, u64 value) { return checked(q(queue)->Wait(f(fence), value)); };
-  r.signal = [](void* queue, void* fence, u64 value) { return checked(q(queue)->Signal(f(fence), value)); };
+  r.wait = [](void* queue, void* fence, u64 value) {
+    return checked_queue_call(queue, [&] { return q(queue)->Wait(f(fence), value); }, checked);
+  };
+  r.signal = [](void* queue, void* fence, u64 value) {
+    return checked_queue_call(queue, [&] { return q(queue)->Signal(f(fence), value); }, checked);
+  };
   r.execute = [](void* queue, std::span<ID3D12CommandList* const> lists) {
+    const auto guard = lock_if_graphics(queue);
     q(queue)->ExecuteCommandLists(static_cast<UINT>(lists.size()), lists.data());
   };
   r.clock_calibration = [](void* queue) -> std::expected<std::pair<u64, u64>, WinError> {
@@ -51,6 +58,7 @@ OrderCalls real_order_calls() noexcept {
     return hz;
   };
   r.set_marker = [](void* queue, std::span<const char16_t> wide) {
+    const auto guard = lock_if_graphics(queue);
     q(queue)->SetMarker(kMetadataUnicode, wide.data(), static_cast<UINT>(wide.size() * 2));
   };
   r.sending = [](usize queue) { cardzones::sending(queue); };

@@ -101,12 +101,14 @@ std::atomic<u64> g_log_said{0};
 
 std::optional<std::string> env(std::string_view name) { return calls().env ? calls().env(name) : std::nullopt; }
 // var_os(name).filter(|v| !v.is_empty()).
-std::optional<std::string> env_set(std::string_view name) {
-  auto v = env(name);
+std::optional<std::string> env_set(const SlfgCalls& lookup, std::string_view name) {
+  auto v = lookup.env ? lookup.env(name) : std::nullopt;
   if (v && v->empty()) v.reset();
   return v;
 }
-bool is_file(const std::string& p) { return calls().is_file && calls().is_file(p); }
+bool is_file(const std::string& p, const SlfgCalls& lookup = calls()) {
+  return lookup.is_file && lookup.is_file(p);
+}
 bool is_dir(const std::string& p) { return calls().is_dir && calls().is_dir(p); }
 std::expected<std::string, std::string> absolute(const std::string& p) {
   if (calls().absolute) return calls().absolute(p);
@@ -205,14 +207,22 @@ std::string utf16_lossy(std::u16string_view s) {
 std::string version_text(const abi::Version& v) { return std::format("{}.{}.{}", v.major, v.minor, v.build); }
 
 // The usual places of Streamline's folder, in the order they are tried.
-std::vector<std::string> usual_dirs() {
+std::vector<std::string> usual_dirs(const SlfgCalls& lookup) {
   std::vector<std::string> candidates;
-  if (const auto exe_dir = calls().exe_dir ? calls().exe_dir() : std::nullopt) {
+  if (const auto exe_dir = lookup.exe_dir ? lookup.exe_dir() : std::nullopt) {
     candidates.push_back(wpath::join(*exe_dir, "streamline"));
     candidates.push_back(wpath::join(*exe_dir, "dlss"));
   }
-  if (auto dlss = env_set("LARP_DLSS_PATH")) candidates.push_back(std::move(*dlss));
+  if (auto dlss = env_set(lookup, "LARP_DLSS_PATH")) candidates.push_back(std::move(*dlss));
   return candidates;
+}
+
+std::optional<std::string> runtime_dir(const SlfgCalls& lookup) {
+  if (auto v = env_set(lookup, "LARP_STREAMLINE_DIR")) return v;
+  for (std::string& d : usual_dirs(lookup)) {
+    if (is_file(wpath::join(d, kInterposer), lookup)) return std::move(d);
+  }
+  return std::nullopt;
 }
 
 std::string requirements(const Sl& sl, u32 feature) {
@@ -478,6 +488,8 @@ struct State {
   std::deque<std::shared_ptr<void>> kept;
   // Render, motion-vector and output sizes of the last usable present.
   std::optional<std::array<std::array<u32, 2>, 3>> previous_sizes;
+  // The run of tagged presents that decides when generation is switched on.
+  detail::OnSettle settle;
 };
 
 std::mutex g_state_lock;
@@ -673,28 +685,24 @@ u32 buffers() {
   return *st.buffers;
 }
 
-std::optional<std::string> dir() {
-  if (auto v = env_set("LARP_STREAMLINE_DIR")) return v;
-  for (std::string& d : usual_dirs()) {
-    if (is_file(wpath::join(d, kInterposer))) return std::move(d);
-  }
-  return std::nullopt;
-}
+std::optional<std::string> dir() { return runtime_dir(calls()); }
 
-std::expected<std::string, MissingFile> find_runtime() {
-  auto found = dir();
-  if (found && !is_file(wpath::join(*found, kInterposer))) found.reset();
+std::expected<std::string, MissingFile> find_runtime() { return find_runtime(calls()); }
+
+std::expected<std::string, MissingFile> find_runtime(const SlfgCalls& lookup) {
+  auto found = runtime_dir(lookup);
+  if (found && !is_file(wpath::join(*found, kInterposer), lookup)) found.reset();
   if (!found) {
     std::vector<std::string> searched;
-    if (auto v = env_set("LARP_STREAMLINE_DIR")) {
+    if (auto v = env_set(lookup, "LARP_STREAMLINE_DIR")) {
       searched.push_back(std::move(*v));
     } else {
-      searched = usual_dirs();
+      searched = usual_dirs(lookup);
     }
     return std::unexpected(MissingFile{kInterposer, std::move(searched)});
   }
   for (const std::string_view file : kPlugins) {
-    if (!is_file(wpath::join(*found, file))) return std::unexpected(MissingFile{file, {*found}});
+    if (!is_file(wpath::join(*found, file), lookup)) return std::unexpected(MissingFile{file, {*found}});
   }
   return std::move(*found);
 }
@@ -855,12 +863,14 @@ void before_present(u64 frame, std::array<u32, 2> size) {
     if (wanted != 0 && first_time(kOnceNoReflex)) {
       warn("Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
     }
+    (void)detail::settled_on(state.settle, false, state.on);
     switch_to(*functions, state, false, wanted, size);
     return;
   }
   const auto token = frame_token(*sl, detail::index(frame));
   if (!token) {
     if (first_time(kOnceNoToken)) warn(std::format("Streamline: no frame token frame={}", frame));
+    (void)detail::settled_on(state.settle, false, state.on);
     switch_to(*functions, state, false, wanted, size);
     return;
   }
@@ -911,7 +921,7 @@ void before_present(u64 frame, std::array<u32, 2> size) {
     state.kept.push_back(std::move(inputs->keep));
     if (state.kept.size() > 4) state.kept.pop_front();
   }
-  switch_to(*functions, state, tagged, wanted, size);
+  switch_to(*functions, state, detail::settled_on(state.settle, tagged, state.on), wanted, size);
   if (tagged && state.on) state.previous_sizes = sizes;
 }
 
@@ -995,6 +1005,30 @@ void line(f64 frames) {
 }
 
 namespace detail {
+
+// Tagged presents in a row before generation is switched on again. The pairs seen in play were on for 0.12 to
+// 0.2 s (5 to 8 presents at 38 frames a second); 12 is past those and a third of a second at that rate.
+constexpr u32 kSettledRun = 12;
+std::atomic<u32> g_settled_run{kSettledRun};
+
+void set_settled_run(u32 presents) noexcept {
+  g_settled_run.store(presents == 0 ? kSettledRun : presents, std::memory_order_relaxed);
+}
+
+bool settled_on(OnSettle& settle, bool tagged, bool on_now) noexcept {
+  const u32 run = g_settled_run.load(std::memory_order_relaxed);
+  settle.tagged_run = tagged ? std::min(settle.tagged_run, run - 1) + 1 : 0;
+  const bool first = !settle.been_on;
+  settle.been_on = settle.been_on || on_now;
+  if (!tagged) return false;
+  // On already: it stays on while the inputs come. The first switch of a run is not held back: nothing was on
+  // to be reset, and the world's first frames get generation as before.
+  if (on_now || first) {
+    settle.been_on = true;
+    return true;
+  }
+  return settle.tagged_run >= run;
+}
 
 std::optional<usize> first_tried(const std::vector<std::optional<AdapterDesc>>& listed) {
   for (usize i = 0; i < listed.size(); ++i) {

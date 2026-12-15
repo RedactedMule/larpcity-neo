@@ -26,6 +26,8 @@
 #include <span>
 #include <tuple>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -65,6 +67,18 @@ struct Value {
 };
 // Placeholder before renaming.
 inline constexpr Value kNone{0xFFFF'FFFF};
+
+// Hash tables keyed by Value, for lookup-only tables (the Rust's HashMap/HashSet): never iterated where the
+// order would reach the output, so they translate alike to the ordered std::map/std::set they replace.
+struct ValueHash {
+  usize operator()(Value v) const noexcept {
+    const u64 x = static_cast<u64>(v.id) * 0x9E37'79B9'7F4A'7C15ull;
+    return static_cast<usize>(x ^ (x >> 29));
+  }
+};
+template <class T>
+using ValueMap = std::unordered_map<Value, T, ValueHash>;
+using ValueSet = std::unordered_set<Value, ValueHash>;
 
 struct Exit {
   enum Kind : u8 {
@@ -128,8 +142,10 @@ struct Program {
 inline constexpr std::string_view kUnreachableJoin = "a join reached from unreachable code";
 
 // Decodes `code` and builds its SSA form; `vgprs` is the program's VGPR
-// count. Fails on instructions the IR cannot express yet (Unsupported).
-[[nodiscard]] std::expected<Program, ShaderError> build(std::span<const u8> code, bool wave64, u16 vgprs);
+// count. The optional retry also pairs isolated lifetimes in reused
+// VGPR lanes after proving their reaching definitions on every path.
+[[nodiscard]] std::expected<Program, ShaderError> build(std::span<const u8> code, bool wave64, u16 vgprs,
+                                                        bool pair_reused = false);
 
 // `p` with its blocks changed by `edit`, in SSA form anew: `edit` sees the
 // blocks without phis and may change instructions and exits; predecessors

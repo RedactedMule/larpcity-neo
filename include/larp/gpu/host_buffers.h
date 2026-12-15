@@ -109,6 +109,10 @@ void set_buffer_calls(const BufferCalls& calls) noexcept;
 // The real calls (host_buffers_win.cpp).
 [[nodiscard]] BufferCalls real_buffer_calls() noexcept;
 
+// Only the standard GPU_UPLOAD path qualifies for automatic counter placement.
+// An explicit request can still use card_mapped_buffer_as's NVAPI fallback.
+[[nodiscard]] bool native_nvidia_gpu_upload(ID3D12Device* device, void* adapter, bool wine);
+
 // ---- notes ----
 
 // LARP_NOTE_BUFFERS=1: host objects of 1 MiB or more are logged as they are made and as they go. Read once.

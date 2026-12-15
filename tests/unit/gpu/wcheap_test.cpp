@@ -5,6 +5,7 @@
 
 #include <map>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "check.h"
@@ -26,7 +27,10 @@ std::map<usize, usize> g_taken;
 bo::ObjectRef g_object;
 
 bool in_wc(usize at, usize len) { return at >= kWc && at < kWc + kSpan && len <= kWc + kSpan - at; }
-bool meets_wc(usize at, usize len) { return at < kWc + kSpan && at + len > kWc; }
+bool meets_wc(usize at, usize len) {
+  // The real heap intersection saturates the end of a wrapping range.
+  return at < kWc + kSpan && (len > ~usize{0} - at || at + len > kWc);
+}
 bool no(usize, usize) { return false; }
 bool take(usize start, usize len) {
   g_seen.push_back("take");
@@ -182,6 +186,44 @@ TEST(gpu_wcheap) {
   CK(wc::registering(at, 0x1000).kind == gpu::shadow::Registered::Kind::Taken);
   wc::create_ended(false);
   CK(!g_taken.contains(at));
+
+  wc::detail::reset_for_tests();
+  wc::set_wcheap_calls(saved);
+}
+
+// Upstream #5466 and #5591: the read and malformed unlocks do not own
+// the writer's open entry, even when all three report the same address.
+TEST(gpu_wcheap_read_and_overflow_unlocks_leave_open_writers) {
+  const auto saved = wc::wcheap_calls();
+  wc::set_wcheap_calls(stand_ins());
+  wc::detail::reset_for_tests();
+  g_object = nullptr;
+  g_seen.clear();
+
+  const usize at = kWc + 0x8000;
+  const wc::Resource buf{4, 0x1, at, 0x1000};
+  const wc::Lock write{at, 0x100, 2, buf};
+  const wc::Lock read{at, 0x100, 1, buf};
+  const wc::Lock wrapping{at, ~usize{0} - at + 1, 2, buf};
+  wc::locked(write);
+  wc::locked(write);
+  const auto both = wc::detail::open_locks();
+  CK(both.size() == 1 && std::get<0>(both[0]) == at && std::get<2>(both[0]) == 2);
+  g_seen.clear();
+  wc::locked(read);
+  wc::unlocking(read);
+  CK(wc::detail::open_locks() == both && g_seen.empty());
+  wc::locked(wrapping);
+  wc::unlocking(wrapping);
+  CK(wc::detail::open_locks() == both && g_seen.empty());
+
+  wc::unlocking(write);
+  const auto one = wc::detail::open_locks();
+  CK(one.size() == 1 && std::get<2>(one[0]) == 1 && g_seen.empty());
+  wc::unlocking(read);
+  CK(wc::detail::open_locks() == one);
+  wc::unlocking(write);
+  CK(wc::detail::open_locks().empty() && g_seen == std::vector<std::string>{"make an unlock"});
 
   wc::detail::reset_for_tests();
   wc::set_wcheap_calls(saved);

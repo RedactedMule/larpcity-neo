@@ -253,6 +253,8 @@ struct CardFigures {
 };
 
 struct MipsHooks {
+  // Only the installed renderer can start background texture creation.
+  bool (*host_can_premake)() = nullptr;
   // Host::read_now: the subresources `parts` of `texture` copied on the card
   // into a read-back buffer of `total` bytes, waited for; false: not read.
   bool (*host_read_now)(ID3D12Resource* texture, std::span<const std::pair<u32, texevents::PlacedFootprint>> parts,

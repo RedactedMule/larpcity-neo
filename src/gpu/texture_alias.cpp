@@ -59,13 +59,17 @@ u32 count(const resource::ResourceDesc& d) {
   return u32{d.mip_levels} * layers;
 }
 
-// The copy buffer for `placed`: the one made before, else one made now; null where none can be.
+// The copy buffer for `placed`: the one made before for textures as these are, else one made now; null where none
+// can be. (A list that copied through one let go of here keeps its buffer.)
 std::shared_ptr<Through> through_for(const AliasCalls& c, Held& h, usize placed, usize source, ID3D12Resource* to,
-                                     ID3D12Resource* from) {
-  std::lock_guard lock(h.through_mu);
-  if (const auto it = h.through.find(placed); it != h.through.end()) return it->second;
+                                     ID3D12Resource* from, bool& fresh) {
   const resource::ResourceDesc of_from = c.desc(from);
   const resource::ResourceDesc of_to = c.desc(to);
+  std::lock_guard lock(h.through_mu);
+  if (const auto it = h.through.find(placed); it != h.through.end()) {
+    if (it->second->written == of_from && it->second->read == of_to) return it->second;
+    h.through.erase(it);
+  }
   const u32 parts = count(of_from);
   if (parts == 0 || parts > kAliasParts || parts != count(of_to)) return nullptr;
   std::vector<Footprint> rows[2] = {std::vector<Footprint>(parts), std::vector<Footprint>(parts)};
@@ -88,12 +92,15 @@ std::shared_ptr<Through> through_for(const AliasCalls& c, Held& h, usize placed,
   auto through = std::make_shared<Through>();
   through->buffer = buffer;
   through->let_go = c.let_go;
+  through->written = of_from;
+  through->read = of_to;
   c.name(buffer, std::format("alias copy {}x{} f{} to f{}", of_from.width, of_from.height,
                              static_cast<i32>(of_from.format), static_cast<i32>(of_to.format)));
   c.say(placed, source, of_from, parts, of_to);
   through->parts.reserve(parts);
   for (u32 i = 0; i < parts; ++i) through->parts.emplace_back(rows[0][i], rows[1][i]);
   h.through.emplace(placed, through);
+  fresh = true;
   return through;
 }
 
@@ -104,7 +111,8 @@ bool alias_with(const AliasCalls& c, Held& h, const list::HostList* list, usize 
   ID3D12Resource* const from = c.host_resource(source);
   if (to == nullptr || from == nullptr) return false;
   if (!c.host_present()) return false;
-  const std::shared_ptr<Through> through = through_for(c, h, placed, source, to, from);
+  bool fresh = false;
+  const std::shared_ptr<Through> through = through_for(c, h, placed, source, to, from, fresh);
   if (!through) return false;
   const bool first = c.first_use(list, placed);
   // Copied at the list's first use of the view and again after a write of the source in the list (its last use is
@@ -112,7 +120,9 @@ bool alias_with(const AliasCalls& c, Held& h, const list::HostList* list, usize 
   // read it in, which holds a copy's read (barriers); the view's own texture is one the title does not track, in
   // the common layout, which holds the copy's write.
   const bool written = c.source_used(list, source, kStateCopySource);
-  if (!first && !written) return true;
+  // First-use tracking is keyed by address. A new layout can reuse that address
+  // even within this list, so its first copy must still be recorded.
+  if (!fresh && !first && !written) return true;
   c.list_uses(list, placed, kStateCopyDest);
   const auto part = [](ID3D12Resource* texture, usize index) {
     return CopyPlace{texture, false, static_cast<u32>(index), Footprint{}};

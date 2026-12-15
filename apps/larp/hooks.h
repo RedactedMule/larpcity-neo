@@ -75,6 +75,15 @@ bool upscaler_mode_pick_only(uptr base, const game::hooks::UpscalerMode& mode);
 [[nodiscard]] bool camera_source(std::string_view blake3_hex, uptr base);
 [[nodiscard]] bool bvh_memory(std::string_view blake3_hex, uptr base);
 
+namespace detail {
+// Whether a change of the title's audio output (`was` to `no_output`) is
+// said: only a change, and not while the program is ending (upstream
+// 948acdd9: the title's suspend at the end lets its output go).
+[[nodiscard]] constexpr bool audio_change_reported(bool was, bool no_output, bool ending) noexcept {
+  return was != no_output && !ending;
+}
+}  // namespace detail
+
 // ---- pieces.cpp, copyback.cpp
 namespace pieces {
 [[nodiscard]] std::optional<std::string> install(std::string_view blake3_hex, uptr base);
@@ -85,6 +94,8 @@ void wcheap_hooked(bool creates) noexcept;
 namespace copyback {
 // After the mips' hooks.
 [[nodiscard]] std::optional<std::string> install(std::string_view blake3_hex, uptr base);
+// Resolve a newly created water target before publishing its CPU address.
+[[nodiscard]] layer::Address water_target_buffer(uptr target, layer::Address (*lookup)(uptr, layer::Case));
 // For `readback_dest`: whether the item's texture (its resource object) is
 // one the card writes, and the block such an item reads; returns its size.
 [[nodiscard]] bool card_written(uptr resource);

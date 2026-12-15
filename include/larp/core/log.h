@@ -96,6 +96,24 @@ inline void log_emit_list(LogSite& site, std::initializer_list<LogArg> args) noe
   log_emit(site, std::span<const LogArg>(args.begin(), args.size()));
 }
 
+// Macro sites have a fixed number of arguments. Reject a lost field at
+// compile time. Keep the original queue size and lifetime of temporaries.
+inline void log_emit_checked(LogSite& site) noexcept { log_emit(site, {}); }
+template <usize N>
+inline void log_emit_checked(LogSite& site, const LogArg (&args)[N]) noexcept {
+  static_assert(N <= kMaxArgs, "Split the diagnostic into shorter records");
+  log_emit(site, args);
+}
+
+// A preformatted line for a latency-sensitive caller. The site must have
+// static storage. Copies the message before returning, using the space for
+// text arguments. An oversized line is replaced with a visible diagnostic.
+// An empty line uses site.message. Honors the level cap without a token
+// bucket, skips an inactive logger and counts a full queue as a drop.
+// As for log_emit, finish producers before calling log_shutdown.
+inline constexpr usize kMaxQueuedText = kMaxArgs * kMaxText;
+void log_queued_text(LogSite& site, std::string_view text) noexcept;
+
 // A line whose module and text are made at run time (the Rust GPU layer's
 // `tracing` lines, larp/ffi/rust_gpu.h): same line form and level cap as a
 // site's record, no token bucket. Written by the caller, not through the
@@ -121,7 +139,7 @@ usize log_tail(std::span<char> out) noexcept;
     if (::larp::log_pass(larp_site_)) {                                                           \
       /* One full-expression, so a temporary an argument views (a std::string */                \
       /* returned by a call) lives until log_emit has copied its text.        */                \
-      ::larp::log_emit_list(larp_site_, {__VA_ARGS__});                                           \
+      ::larp::log_emit_checked(larp_site_ __VA_OPT__(, {__VA_ARGS__}));                           \
     }                                                                                             \
   } while (0)
 // Default budget: bursts of 20, then 5 a second per site.

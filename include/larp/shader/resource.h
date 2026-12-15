@@ -50,6 +50,14 @@ inline constexpr u32 kUserTableBias = 0x10b;
 // A final list entry, after staging and per-stage substitutions. Its
 // user-data slot and dword refer to the original view table.
 inline constexpr u32 kUserTableWord = 0x110;
+// Metadata only, on a fixed kUserTableWord request. The source dword is
+// below 8*16384. No flag is stored in the shared descriptor lists.
+inline constexpr u32 kRequestBias = 1u << 31;
+inline constexpr u32 kBiasBit = 21;
+inline constexpr u32 kIndexMask = (1u << kBiasBit) - 1;
+constexpr u32 pack_bias(u32 entry, u8 shift) noexcept {
+  return (entry & (1u << 31)) ? entry : entry | (u32{shift} << kBiasBit);
+}
 
 // An instruction: block and index in ir::Block::insts.
 using Site = std::pair<usize, usize>;

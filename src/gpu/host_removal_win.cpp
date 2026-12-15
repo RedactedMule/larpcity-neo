@@ -5,8 +5,10 @@
 #include "larp/gpu/host_removal.h"
 
 #include <mutex>
+#include <windows.h>
 
 #include "larp/core/log.h"
+#include "larp/gpu/async_lane.h"
 #include "larp/gpu/descriptor_host.h"
 #include "larp/gpu/host_relayland.h"
 #include "larp/gpu/host_report.h"
@@ -53,16 +55,23 @@ RemovalCalls real_removal_calls() noexcept {
     return out;
   };
   r.dred_on = [] { return create_calls().dred_on != nullptr && create_calls().dred_on(); };
+  r.numeric_dred = [] {
+    wchar_t value[2]{};
+    return GetEnvironmentVariableW(L"LARP_D3D12_DRED_NUMERIC", value, 2) == 1 && value[0] == L'1';
+  };
   r.shadow_near = &shadow_near;
   r.near_heaps = [](u64 va) { return descriptor::host::near_heaps(va); };
-  r.list_of = [](const list::HostList& l) { return l.list; };
+  r.lists_of = [](const list::HostList& l) {
+    // Read only the lists this run already holds. Never create a side list or query a DRED object.
+    auto* mirror = l.recording ? async_lane::alternate(*l.recording, l.list) : nullptr;
+    return DredLists{l.list, l.prelude_list, l.behind_list, mirror};
+  };
   r.notes_of = [](const list::HostList& l) {
     const std::lock_guard lock(l.notes_mu);
     return l.notes;
   };
   r.pipelines_of = [](const list::HostList& l) {
-    const std::lock_guard lock(l.pipelines_mu);
-    return l.pipelines;
+    return l.pipeline_names();
   };
   r.stored = [](void* queue) { return static_cast<ID3D12InfoQueue*>(queue)->GetNumStoredMessages(); };
   r.get_message = [](void* queue, u64 i, D3D12_MESSAGE* message, usize* size) -> i32 {
@@ -110,7 +119,7 @@ void fill_removal_hooks() noexcept {
   ReportHooks& report = report_hooks();
   report.removal_data = []() -> std::string {
     const Host* h = host_if_initialized();
-    return h != nullptr ? removal_data(*h, {}) : std::string();
+    return h != nullptr ? early_removal_data(*h) : std::string();
   };
   report.log_messages = []() -> std::optional<std::string> {
     const Host* h = host_if_initialized();

@@ -45,9 +45,16 @@ struct MenuVar {
 // the option does not have.
 [[nodiscard]] std::optional<std::string_view> menu_var_value(const MenuVar& option, std::string_view value) noexcept;
 
+// Whether a start option's variable, of the value `value` (null: unset),
+// chooses for it: set and not blank (Unicode white space, as Rust's `trim`).
+// Every reader of these variables takes a blank value (cmd keeps the space of
+// `set LARP_CONTROLS= && ...`) as unset, so it does not keep `larp run` from
+// taking the menu's choice (upstream larp #5152).
+[[nodiscard]] bool env_chooses(const wchar_t* value) noexcept;
+
 // The start options chosen in the settings menu (its own file beside the
 // title's settings file, hle::settings::menu_value): each variable the
-// environment does not set is set from it, each budget the command line does
+// environment does not set (or sets blank) is set from it, each budget the command line does
 // not give is taken from it. Run before the title; says each on stdout.
 [[nodiscard]] std::pair<std::optional<u64>, std::optional<u64>> menu_choices(const Path& exe, std::optional<u64> stream,
                                                                              std::optional<u64> card);
@@ -80,9 +87,11 @@ struct Card {
   u64 dedicated_bytes = 0;
   // The host's budget for this process on the card now (0: not told).
   u64 budget_bytes = 0;
+  // An adapter can share a name with another, and DXGI may enumerate them in a different order.
+  u64 luid = 0;
+  [[nodiscard]] bool matches_luid(u64 other) const noexcept { return luid != 0 && luid == other; }
 };
-// The first adapter DXGI lists that is not software, which is the one a
-// device made without naming an adapter is on; none if DXGI gives none.
+// First hardware adapter in DXGI preference order where available. Device creation can still skip it.
 [[nodiscard]] std::optional<Card> first_card();
 enum class ResidencyChoice : u8 {
   UserSet,       // the variable is set: never touched

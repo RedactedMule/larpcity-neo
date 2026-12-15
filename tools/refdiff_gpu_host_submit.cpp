@@ -193,7 +193,7 @@ ho::SubmitCalls stand_calls() {
   };
   k.has_flights = [](ho::Host&, usize of, u64 floor) { return flag(std::format("has_flights {} {}", of, floor), 2); };
   k.send_groups = [](ho::Host&, std::array<u64, 2>& submitted, usize queue, std::span<ID3D12CommandList* const> lists,
-                     std::span<const usize> ends) -> std::expected<std::pair<std::vector<u64>, u64>, ho::WinError> {
+                     std::span<const usize> ends, bool) -> std::expected<std::pair<std::vector<u64>, u64>, ho::WinError> {
     const bool bad = ans(12) == 0;
     // (Asked on another thread's behalf: the lock is this thread's own.)
     const bool held = queue == 1;
@@ -209,7 +209,7 @@ ho::SubmitCalls stand_calls() {
     return std::pair{std::move(marks), submitted[queue]};
   };
   k.send_lists = [](ho::Host&, std::array<u64, 2>& submitted, usize queue,
-                    std::span<ID3D12CommandList* const> lists) -> std::expected<u64, ho::WinError> {
+                    std::span<ID3D12CommandList* const> lists, bool) -> std::expected<u64, ho::WinError> {
     const bool bad = ans(12) == 0;
     say(std::format("send_lists {} [{} ] {}", queue, list_ids(lists), bad ? 1 : 0));
     if (bad) return std::unexpected(err());
@@ -387,7 +387,10 @@ ho::SubmitCalls stand_calls() {
     if (bad) return std::unexpected(err());
     return {};
   };
-  k.wait_event = [](ho::Host&) { say("wait 1"); };
+  k.wait_event = [](ho::Host& h) -> std::expected<u64, ho::WinError> {
+    say("wait 1");
+    return h.submitted.value[0];
+  };
   k.removed = [](ho::Host&) { return flag("removed", 10); };
   k.now_us = [] { return std::exchange(g_now, g_now + g_step); };
   k.say = [](bool error, std::string_view text) { say(std::format("{} {}", error ? "error" : "warn", text)); };

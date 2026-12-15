@@ -34,6 +34,9 @@ inline constexpr u32 kPositionCounts = 16;
 static_assert(kCountDwords <= kPositionCountsAt);
 // Dwords of the counts buffer.
 inline constexpr u32 kCountsDwords = kPositionCountsAt + kPositionCounts;
+inline constexpr u64 kCountsBytes = u64{kCountsDwords} * sizeof(u32);
+inline constexpr u64 kCountsAlignment = 16;  // D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT.
+static_assert((u64{shader::emit::sites::kRtCounts} * sizeof(u32)) % kCountsAlignment == 0);
 // Bytes of vertex format 16's header before the vertex buffer (kPositions).
 inline constexpr u64 kHeader = 32;
 // D3D12_RAYTRACING_TIER_1_1.
@@ -53,7 +56,8 @@ struct RootShape {
   u32 srvs = 0;
   u32 uavs = 0;
 };
-inline constexpr RootShape kDecodeRoot{4, 1, 1};
+inline constexpr RootShape kDecodeRoot{5, 1, 1};
+inline constexpr RootShape kPositionsRoot{4, 1, 1};
 // kInstances: the copies' offsets beside the table (t2), the instance array (u2).
 inline constexpr RootShape kInstancesRoot{4, 3, 3};
 inline constexpr RootShape kTrianglesRoot{16, 3, 1};
@@ -156,6 +160,11 @@ struct Compiled {
   std::optional<std::string> errors;
 };
 
+namespace detail {
+// The host compiler adapter may retry the instance counter with indexed atomics.
+[[nodiscard]] Compiled compile_compatible(std::string_view source, Compiled (*compile)(std::string_view));
+}  // namespace detail
+
 struct ReadyCalls {
   // bvh::hooked().
   bool (*hooked)() = nullptr;
@@ -166,7 +175,12 @@ struct ReadyCalls {
   // The device as ID3D12Device5 (null: not one).
   HostRef (*device5)(const HostRef& device) = nullptr;
   // Host::shared_buffer(Pool::RayTracing, size): the buffer and its mapping (none: none).
-  std::optional<std::pair<HostRef, u8*>> (*shared_buffer)(u64 size) = nullptr;
+  using MappedUav = std::optional<std::pair<HostRef, u8*>>;
+  MappedUav (*shared_buffer)(u64 size) = nullptr;
+  // Outside diagnostics, try mapped card memory when selected. Fall back to shared memory on failure.
+  bool (*counts_on_card)() = nullptr;
+  MappedUav (*card_buffer)(u64 size) = nullptr;
+  void (*said_card_counts)(bool available) = nullptr;
   // heaps::buffer(device, Kind::Card, Pool::RayTracing, size, state, ALLOW_UNORDERED_ACCESS) (null: none).
   HostRef (*heaps_buffer)(const HostRef& device, u64 size, u32 state) = nullptr;
   // made::at(what, size).

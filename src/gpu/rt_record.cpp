@@ -7,6 +7,7 @@
 #include <cstring>
 #include <tuple>
 
+#include "larp/core/log.h"
 #include "larp/shader/emit/sites.h"
 
 namespace larp::gpu::rt {
@@ -97,12 +98,23 @@ struct Top {
 // of a slab): the map is not locked over the host's calls.
 struct Mapped {
   bool top = false;
-  bool updatable = false;
+  bool updatable = false;  // by this job: update_compatible
   u64 size = 0;
   HostRef resource;
   u64 gpu = 0;
   std::shared_ptr<Lease> lease;
 };
+
+// Where a build's scratch is (the title's, a host address: true; or an offset in the layer's buffer, for a rehydrate:
+// false), and the bytes it writes there and at its destination.
+struct Scratch {
+  bool title = false;
+  u64 at = 0;
+  u64 bytes = 0;
+  u64 dest_bytes = 0;
+};
+
+u64 end_of(u64 at, u64 bytes) noexcept { return bytes > ~u64{0} - at ? ~u64{0} : at + bytes; }
 
 // Where a build goes: (buffer, address, the structure's range of a slab).
 struct Placed {
@@ -134,11 +146,55 @@ std::pair<u32, u32> transition_states(const Barrier& b) noexcept {
   return {static_cast<u32>(b.rest[0] >> 32), static_cast<u32>(b.rest[1])};
 }
 
+u64 geometry_signature(bool top, u32 count, std::span<const GeometryDesc> geometries) noexcept {
+  u64 h = 0xcbf2'9ce4'8422'2325;
+  const auto mix = [&h](u64 v) {
+    h = (h ^ v) * 0x9e37'79b9'7f4a'7c15;
+    h ^= h >> 32;
+  };
+  mix(top ? 1 : 0);
+  mix(count);
+  if (top) return h;
+  mix(geometries.size());
+  for (const GeometryDesc& g : geometries) {
+    mix(u64{static_cast<u32>(g.type)} << 32 | static_cast<u32>(g.flags));
+    mix(u64{static_cast<u32>(g.vertex_format)} << 32 | g.vertex_count);
+    mix(u64{static_cast<u32>(g.index_format)} << 32 | g.index_count);
+    mix(g.transform3x4 != 0 ? 1 : 0);
+  }
+  return h;
+}
+
+bool update_compatible(const Structure& s, bool top, u32 flags, u64 geometry) noexcept {
+  return s.top == top && s.updatable && s.build_flags == (flags & ~u32{0x20}) && s.geometry == geometry;
+}
+
+bool Writing::needs_barrier(std::pair<u64, u64> build_scratch, std::pair<u64, u64> build_dest) {
+  const auto meets = [](const std::vector<std::pair<u64, u64>>& written, std::pair<u64, u64> r) {
+    return std::ranges::any_of(written, [r](const auto& w) { return r.first < w.second && w.first < r.second; });
+  };
+  const bool needs = meets(scratch, build_scratch) || meets(dest, build_dest);
+  if (needs) {
+    scratch.clear();
+    dest.clear();
+  }
+  scratch.push_back(build_scratch);
+  dest.push_back(build_dest);
+  return needs;
+}
+
 bool record_jobs(const Ready& ready, const list::HostList* l, std::vector<Job> jobs, bool rehydrate) {
   void* l4 = job_calls().list4 != nullptr ? job_calls().list4(l) : nullptr;
   if (l4 == nullptr) return false;
   place_transforms(l, jobs);
   if (jobs.empty()) return false;
+  bool noted_write = false;
+  const auto note_write = [&] {
+    if (!noted_write && l && job_calls().note_rt_write) {
+      job_calls().note_rt_write(l);
+      noted_write = true;
+    }
+  };
   // Decoded indices (decoded_indices) and positions (12 bytes a vertex): one buffer for the call.
   u64 decoded = 0;
   for (const Job& j : jobs) {
@@ -154,7 +210,8 @@ bool record_jobs(const Ready& ready, const list::HostList* l, std::vector<Job> j
     if (std::ranges::any_of(jobs, [](const Job& j) { return !j.decodes.empty(); })) bind_pass(ready.decode, l);
     for (Job& job : jobs) {
       for (const Decode& d : job.decodes) {
-        const std::array<u32, 4> k{d.triangles, d.swap ? 1u : 0u, static_cast<u32>(d.source.second), 0};
+        const std::array<u32, 5> k{d.triangles, d.swap ? 1u : 0u, static_cast<u32>(d.source.second),
+                                   job.geometries[d.geometry].vertex_count, d.bytes};
         constants(l, k);
         root_srv(l, 1, d.source.first);
         root_uav(l, 2, base + at);
@@ -232,6 +289,8 @@ bool record_jobs(const Ready& ready, const list::HostList* l, std::vector<Job> j
     root_uav(l, 6, array_gpu);
     // The array may be written again in place: after any dispatch on this list that read it.
     const std::array<Barrier, 1> pool_barrier{uav_barrier_for(ready.copies.pool)};
+    // This dispatch writes the instance array even if build scratch later fails.
+    note_write();
     list_barriers(l, pool_barrier);
     dispatch(l, div_ceil(job.count, 64));
     keep(l, ready.counts);
@@ -251,9 +310,8 @@ bool record_jobs(const Ready& ready, const list::HostList* l, std::vector<Job> j
   }
   // The builds.
   std::vector<BuildEntry> descs;
-  // Each build's scratch: the title's (a host address: true) or a range of the layer's buffer (an offset in it, for a
-  // rehydrate: false).
-  std::vector<std::pair<bool, u64>> scratch_at;
+  // Each build's scratch, beside `descs`.
+  std::vector<Scratch> scratch_at;
   u64 scratch_len = 0;
   // The bottom levels' copies to write (job, range).
   std::vector<std::pair<usize, std::shared_ptr<Range>>> writes;
@@ -281,16 +339,25 @@ bool record_jobs(const Ready& ready, const list::HostList* l, std::vector<Job> j
       gone_dest(job.dest);
       continue;
     }
+    const u64 geometry = geometry_signature(job.top, job.count, job.geometries);
+    // Query before taking the structure map lock. Arena lookup can take a title lock.
+    // A private rehydrate lease is sized below and has no title allocation.
+    u64 room = ~u64{0};
+    if (job.block) room = g_calls.build_room ? g_calls.build_room(job.dest, *job.block) : 0;
+    const bool expired = job.block && !room;
+    if (job.span) room = std::min(room, job.span->second);
+    u64 refused_bytes = 0;
     const std::optional<Mapped> mapped = with_map_read([&](const std::optional<Map>& m) -> std::optional<Mapped> {
       if (!m) return std::nullopt;
       const auto it = m->find(job.dest);
       if (it == m->end()) return std::nullopt;
       const Structure& s = it->second;
-      return Mapped{s.top, s.updatable, s.size, s.resource, s.gpu, s.lease};
+      return Mapped{s.top, update_compatible(s, job.top, job.flags, geometry), s.size, s.resource, s.gpu, s.lease};
     });
     u32 flags = job.flags;
     const bool update = (flags & 0x20) != 0;
-    if (update && !(mapped && mapped->top == job.top && mapped->updatable)) {
+    // (An update of other flags or geometry than the structure there was built with is made a full build.)
+    if (update && !(mapped && mapped->updatable)) {
       add(kCUpdateWithout);
       flags &= ~u32{0x20};
     }
@@ -324,16 +391,14 @@ bool record_jobs(const Ready& ready, const list::HostList* l, std::vector<Job> j
       const HostRef resource = placed->resource;
       const u64 gpu = placed->gpu;
       const std::shared_ptr<Lease> lease = placed->lease;
-      // In a reserved block the build writes only bytes its span was taken for at the call (built): an update the
-      // structure there no longer takes is a full build here, refused as a structure larger than its range.
-      if (job.span) {
-        const u64 full = info.result;
-        const u64 writes_bytes = updating ? (found != nullptr ? found->size : full) : full;
-        if (writes_bytes > job.span->second) {
-          add(kCLarger);
-          (void)gone(m, job.dest);
-          return true;
-        }
+      // An incompatible update becomes a full build, potentially larger than the
+      // compacted structure at this address, including in a non-sparse block.
+      const u64 writes_bytes = updating && found != nullptr ? found->size : info.result;
+      if (writes_bytes > room || expired) {
+        refused_bytes = writes_bytes;
+        add(kCLarger);
+        (void)gone(m, job.dest);
+        return true;
       }
       const u64 need = updating ? info.update_scratch : info.scratch;
       if (job.scratch) {
@@ -343,13 +408,15 @@ bool record_jobs(const Ready& ready, const list::HostList* l, std::vector<Job> j
           (void)gone(m, job.dest);
           return true;
         }
-        scratch_at.emplace_back(true, job.scratch->first);
+        scratch_at.push_back(Scratch{true, job.scratch->first});
       } else {
-        scratch_at.emplace_back(false, scratch_len);
+        scratch_at.push_back(Scratch{false, scratch_len});
         scratch_len += next_multiple(std::max<u64>(need, 1), 256);
       }
       // (a range of a slab keeps its size; an update keeps the structure's)
       const u64 size = lease ? lease->len() : updating ? (found != nullptr ? found->size : info.result) : info.result;
+      scratch_at.back().bytes = std::max<u64>(need, 1);
+      scratch_at.back().dest_bytes = std::max<u64>(size, 1);
       keep(l, resource);
       const Held span = job.span ? job.span->first : Held{};
       keep_span(l, span);
@@ -405,6 +472,8 @@ bool record_jobs(const Ready& ready, const list::HostList* l, std::vector<Job> j
       s.span = span;
       s.top = job.top;
       s.updatable = (flags & 0x1) != 0;
+      s.build_flags = flags & ~u32{0x20};
+      s.geometry = geometry;
       s.holds = holds;
       s.range = range;
       s.ranges = ranges;
@@ -424,6 +493,13 @@ bool record_jobs(const Ready& ready, const list::HostList* l, std::vector<Job> j
       add(counter);
       return false;
     });
+    if (refused_bytes) {
+      static std::atomic<u32> said{0};
+      if (said.fetch_add(1, std::memory_order_relaxed) < 16)
+        LARP_LOG(Warn, "gpu", "host ray tracing: build exceeds destination range, refused",
+                 log_arg("writes", refused_bytes), log_arg("room", room), log_arg("update_asked", update),
+                 log_arg("updating", updating));
+    }
     if (skipped) continue;
   }
   if (descs.empty()) return passes;
@@ -446,6 +522,7 @@ bool record_jobs(const Ready& ready, const list::HostList* l, std::vector<Job> j
       return passes;
     }
   }
+  note_write();
   const u64 base = scratch_buffer ? gpu_of(scratch_buffer) : 0;
   // One barrier for the builds and the copies of the positions: both read what shaders wrote earlier on this list,
   // and a copy written again in place may have been read by a dispatch before it.
@@ -460,9 +537,17 @@ bool record_jobs(const Ready& ready, const list::HostList* l, std::vector<Job> j
   }
   zone_own(l, "layer: ray-tracing structure builds");
   const u64 post_gpu = post ? gpu_of(post->resource) : 0;
+  Writing writing;
   for (usize i = 0; i < descs.size() && i < scratch_at.size(); ++i) {
     BuildEntry& e = descs[i];
-    e.desc.scratch = scratch_at[i].first ? scratch_at[i].second : base + scratch_at[i].second;
+    const Scratch& s = scratch_at[i];
+    e.desc.scratch = s.title ? s.at : base + s.at;
+    // The title may give two builds of a call the same scratch or destination bytes: the later waits for the earlier.
+    if (writing.needs_barrier({e.desc.scratch, end_of(e.desc.scratch, s.bytes)},
+                              {e.desc.dest, end_of(e.desc.dest, s.dest_bytes)})) {
+      const std::array<Barrier, 1> between{uav_barrier()};
+      barriers4(l4, between);
+    }
     std::optional<PostbuildDesc> pinfo;
     if (e.slot) pinfo = PostbuildDesc{post_gpu + 8 * u64{*e.slot}, kPostCompactedSize};
     if (g_calls.build != nullptr) g_calls.build(l4, e.desc, pinfo ? &*pinfo : nullptr);

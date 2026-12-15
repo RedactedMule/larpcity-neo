@@ -18,6 +18,8 @@ namespace larp::gpu::perf_flags {
 
 // LARP_FAST_HEAP_TABLES: fast heap table cache.
 [[nodiscard]] bool fast_heap_tables();
+// Optional per-thread recording and submission counts for card timing reports.
+[[nodiscard]] bool producer_times();
 // LARP_OPT_COPY_BATCH: copy-upload batching & coalescing.
 [[nodiscard]] bool opt_copy_batch();
 // LARP_OPT_VIEW_MIRROR: descriptor view mirror fast path.
@@ -28,6 +30,8 @@ namespace larp::gpu::perf_flags {
 [[nodiscard]] bool opt_release_held();
 // LARP_OPT_SKIP_UNTOUCHED_LISTS: skip submitting untouched title command lists.
 [[nodiscard]] bool opt_skip_untouched_lists();
+// One in-run measurement only. The persistent priority modes remain disabled.
+[[nodiscard]] bool record_priority_ab(std::optional<std::string_view> value) noexcept;
 // LARP_OPT_COPY_FEEDER: the fed heap's copies sent between submissions by a thread of their own.
 [[nodiscard]] bool opt_copy_feeder();
 // Opt-in (1 or on): signal the last copy list before CPU cleanup, and

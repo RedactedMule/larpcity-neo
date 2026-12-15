@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <format>
 
+#include "larp/core/hash.h"
 #include "larp/core/log.h"
 #include "larp/gpu/allocators.h"
 #include "larp/gpu/host_device.h"
@@ -180,10 +181,10 @@ using host::calls;
 usize key(const void* p) { return static_cast<usize>(reinterpret_cast<uptr>(p)); }
 
 // The list's Named of `copy`, made where it has none (the caller holds named_mu).
-Named& named_of(std::unordered_map<usize, Named>& named, const std::shared_ptr<resource::HostTexture>& copy) {
-  auto [it, made] = named.try_emplace(key(copy.get()));
-  if (made) it->second.copy = copy;
-  return it->second;
+Named& named_of(FlatMap<usize, Named>& named, const std::shared_ptr<resource::HostTexture>& copy) {
+  auto [val, made] = named.try_emplace(key(copy.get()));
+  if (made) val->copy = copy;
+  return *val;
 }
 
 }  // namespace
@@ -199,7 +200,7 @@ bool HostList::uses(object::This resource, const std::shared_ptr<resource::HostT
   const u32 cls = host::use_class(wanted);
   u32 before = 0;
   {
-    std::lock_guard lock(named_mu);
+    OwnerLock lock(named_mu);
     Named& n = named_of(named, copy);
     before = std::exchange(n.last, cls);
     if (before != cls) n.seen = 0;
@@ -222,10 +223,10 @@ std::pair<u64, u64> HostList::uses_key() const noexcept {
 void HostList::stated(const std::shared_ptr<resource::HostTexture>& copy, const std::array<u32, 6>& sub, u32 layout,
                       bool written) const {
   {
-    std::lock_guard lock(named_mu);
+    OwnerLock lock(named_mu);
     named_of(named, copy).write |= written;
   }
-  std::lock_guard lock(entries_mu);
+  OwnerLock lock(entries_mu);
   entries.push_back(Stated{copy, sub, layout});
 }
 
@@ -371,7 +372,18 @@ u64 HostList::take_hudless() const noexcept { return hudless_.exchange(0, std::m
 
 void HostList::noted_barrier() const noexcept { has_barrier.store(true, std::memory_order_relaxed); }
 
+void HostList::note_rt_read() const noexcept {
+  rt_read.store(true, std::memory_order_relaxed);
+  dirty.store(true, std::memory_order_relaxed);
+}
+
+void HostList::note_rt_write() const noexcept {
+  rt_write.store(true, std::memory_order_relaxed);
+  dirty.store(true, std::memory_order_relaxed);
+}
+
 bool HostList::untouched() const {
+  if (rt_read.load(std::memory_order_relaxed) || rt_write.load(std::memory_order_relaxed)) return false;
   const host::HostListCalls& c = calls();
   if (c.deferred_empty != nullptr && !c.deferred_empty(*this)) return false;
   std::lock_guard lock(named_mu);
@@ -379,6 +391,7 @@ bool HostList::untouched() const {
 }
 
 bool HostList::skippable_after_steps() const {
+  if (rt_read.load(std::memory_order_relaxed) || rt_write.load(std::memory_order_relaxed)) return false;
   const host::HostListCalls& c = calls();
   if (has_barrier.load(std::memory_order_relaxed)) return false;
   if (c.queries_has_work != nullptr && c.queries_has_work(*this)) return false;
@@ -387,8 +400,35 @@ bool HostList::skippable_after_steps() const {
 }
 
 void HostList::used_pipeline(std::string_view name) const {
+  constexpr usize linear = 8;
+  const auto hash = [](std::string_view text) {
+    return fast64(std::span<const u8>(reinterpret_cast<const u8*>(text.data()), text.size()));
+  };
+  OwnerLock lock(pipelines_mu);
+  const auto present = [&] { return std::find(pipelines.begin(), pipelines.end(), name) != pipelines.end(); };
+  // Small lists avoid the index altogether. Build it on the ninth distinct name.
+  if (pipeline_hashes.empty()) {
+    if (present()) return;
+    if (pipelines.size() < linear) {
+      pipelines.emplace_back(name);
+      return;
+    }
+    pipeline_hashes.reserve(2 * linear);
+    for (usize i = 0; i < pipelines.size(); ++i) pipeline_hashes.try_emplace(hash(pipelines[i]), i);
+  }
+  const u64 h = hash(name);
+  if (const usize* seen = pipeline_hashes.find(h)) {
+    // One entry per hash. For a collision, compare against all owned names.
+    if (pipelines[*seen] != name && !present()) pipelines.emplace_back(name);
+    return;
+  }
+  pipelines.emplace_back(name);
+  pipeline_hashes.try_emplace(h, pipelines.size() - 1);
+}
+
+std::set<std::string, std::less<>> HostList::pipeline_names() const {
   std::lock_guard lock(pipelines_mu);
-  if (!pipelines.contains(name)) pipelines.emplace(name);
+  return {pipelines.begin(), pipelines.end()};
 }
 
 // ---- gpu-host-8b: opening, closing, release, the prelude, markers ----
@@ -550,7 +590,7 @@ void HostList::clear() const {
   if (c.zones_reset != nullptr) c.zones_reset(*this);
   {
     std::lock_guard lock(named_mu);
-    named.clear();
+    named.clear_bounded(host::kKeepBytes);
   }
   {
     std::lock_guard lock(entries_mu);
@@ -563,6 +603,8 @@ void HostList::clear() const {
   has_away.store(false, std::memory_order_relaxed);
   has_barrier.store(false, std::memory_order_relaxed);
   dirty.store(false, std::memory_order_relaxed);
+  rt_read.store(false, std::memory_order_relaxed);
+  rt_write.store(false, std::memory_order_relaxed);
   {
     std::lock_guard lock(twins_mu);
     twins.clear();
@@ -570,7 +612,11 @@ void HostList::clear() const {
   pass_state.store(false, std::memory_order_relaxed);
   {
     std::lock_guard lock(pipelines_mu);
-    pipelines.clear();
+    pipeline_hashes.clear_bounded(host::kKeepBytes);
+    if (pipelines.capacity() > host::kKeepBytes / sizeof(std::string))
+      std::vector<std::string>().swap(pipelines);
+    else
+      pipelines.clear();
   }
   {
     std::lock_guard lock(card_reads_mu);

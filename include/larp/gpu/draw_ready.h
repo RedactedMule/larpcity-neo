@@ -11,6 +11,7 @@
 #pragma once
 
 #include <algorithm>
+#include <memory>
 #include <optional>
 #include <span>
 #include <tuple>
@@ -28,6 +29,38 @@ struct TextureUse;
 namespace larp::gpu::draw {
 
 using descriptor::View;
+
+namespace detail {
+
+// Local to one binding. The feed or a live staged entry owns a borrowed
+// reference. A buffer_copy_by answer instead transfers its reference here.
+class BindShadow {
+ public:
+  explicit BindShadow(const std::shared_ptr<const void>* source) noexcept : borrowed_(source) {}
+  explicit BindShadow(std::shared_ptr<const void>&& source) noexcept
+      : owned_(std::static_pointer_cast<shadow::Shadow>(std::const_pointer_cast<void>(std::move(source)))) {}
+
+  [[nodiscard]] shadow::Shadow* get() const noexcept {
+    return borrowed_ ? static_cast<shadow::Shadow*>(const_cast<void*>(borrowed_->get())) : owned_.get();
+  }
+  explicit operator bool() const noexcept { return get() != nullptr; }
+  shadow::Shadow* operator->() const noexcept { return get(); }
+
+  // A refresh followed by a UAV write shares the same reference.
+  [[nodiscard]] const ShadowRef& materialize() & noexcept {
+    if (borrowed_) {
+      owned_ = ShadowRef(*borrowed_, get());
+      borrowed_ = nullptr;
+    }
+    return owned_;
+  }
+
+ private:
+  const std::shared_ptr<const void>* borrowed_ = nullptr;
+  ShadowRef owned_;
+};
+
+}  // namespace detail
 
 // While a stage's tables are walked (State::bind): whether that stage's
 // shader can store to buffers (Translated::stores). This thread's; true at
@@ -149,7 +182,7 @@ template <class A, class Kept, class Copy>
     copy = a.buffer_copy(v);
   }
   if (copy) {
-    const Copy& shadow = std::get<0>(*copy);
+    Copy& shadow = std::get<0>(*copy);
     const u64 address = std::get<1>(*copy);
     const u64 len = std::get<2>(*copy);
     // Shaders' writes through it stay in the buffer, with nothing to
@@ -215,6 +248,8 @@ template <class A, class Kept, class Copy>
                                                u64 table, std::span<const u32> halves);
 [[nodiscard]] std::optional<u32> bytes_word(const HostList* list, const descriptor::host::HostHeap& host,
                                             u64 handle);
+[[nodiscard]] std::optional<u32> bytes_word_of(const HostList* list, const descriptor::host::HostHeap& host,
+                                               const std::array<u64, 4>& record);
 [[nodiscard]] std::optional<Steady> readable(const HostList* list, ViewKind kind, const View& view,
                                              const descriptor::stage::Taken* staged);
 

@@ -140,6 +140,20 @@ int g_names_asked = 0;
 // offsets on 64 KiB, a buffer can be placed at each, and the heap goes with
 // the last copy and its turn.
 TEST(gpu_ownedslab_places_copies_in_heaps_the_host_makes) {
+  // Changing hooks alone leaves the most recent heap available to place().
+  // End its turn before releasing this test's device, including early exits.
+  struct Restore {
+    os::OwnedslabHooks hooks = os::ownedslab_hooks();
+    Pair baseline = os::counts();
+    ~Restore() {
+      os::detail::release_heap_for_tests();
+      CHECK(os::counts() == baseline);
+      os::set_ownedslab_hooks(hooks);
+      if (g_device != nullptr) g_device->Release();
+      g_device = nullptr;
+    }
+  } restore;
+  g_heaps_told = g_names_asked = 0;
   // With no host there is no heap: every copy is committed on its own.
   os::set_ownedslab_hooks({});
   CHECK(!os::place(kAlign));
@@ -220,7 +234,4 @@ TEST(gpu_ownedslab_places_copies_in_heaps_the_host_makes) {
     next->heap->Release();
   }
   CHECK(os::counts().first == before.first && os::counts().second == before.second + kHeap);
-  os::set_ownedslab_hooks({});
-  g_device->Release();
-  g_device = nullptr;
 }

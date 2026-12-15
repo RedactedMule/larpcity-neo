@@ -201,7 +201,7 @@ AudioRow dsp_run(bool worker, u32 streams, u32 blocks, u32 ir_blocks) {
       dsp::XDspSubmitCommand(one.stream, &command, nullptr);
     }
     for (One& one : s) {
-      while (*static_cast<const volatile u32*>(&one.status->completed) != b + 1) YieldProcessor();
+      while (dsp::detail::load_completed(*one.status) != b + 1) YieldProcessor();
       u64 word = 0;
       std::memcpy(&word, one.out.data() + 500, 8);
       row.check = (row.check ^ word) * 0x0100'0000'01b3ull;

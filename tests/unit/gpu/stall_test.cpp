@@ -205,6 +205,8 @@ TEST(gpu_stall_fill_hooks) {
   CK(gpu::shadow::wide_hooks().stall_doing != nullptr && gpu::shadow::wide_hooks().frame_thread == wide.frame_thread);
   {
     Scope scope;
+    // Make the thread's slot and give the nested guards a non-empty state to restore.
+    const auto outer = st::doing(st::Doing::Idle, 0);
     const std::string before = mine();
     gpu::pipeline::pipeline_hooks().stall_doing(gpu::pipeline::Doing::PipelineWait, 77, true);
     CK(mine().starts_with("4242:10:4d:"));

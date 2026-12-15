@@ -69,4 +69,94 @@ bool split(std::span<const Copy> input, std::vector<Copy>& gpu, std::vector<Copy
   }
   return true;
 }
+
+// One destination fed by immutable, independently owned staging ranges.
+// Only the last writer of each byte matters, since the first reader is
+// behind the batch's fence. Never widen a write across a gap.
+template<class Copy>
+bool partition_uploads(std::span<const Copy> input, std::vector<Copy>& output) {
+  using Offset = unsigned long long;
+  if (!output.empty() || input.size() < 64 || input.size() > 65535 || !input.front().to) return false;
+  struct Entry { Offset begin; unsigned index; };
+  std::vector<Entry> order;
+  order.reserve(input.size());
+  for (unsigned i = 0; i < input.size(); ++i) {
+    const auto& c = input[i];
+    if (c.to != input.front().to || !c.from || c.to == c.from || !fits(c.offset, c.at, c.len)) return false;
+    order.push_back({c.at, i});
+  }
+  std::sort(order.begin(), order.end(), [](Entry a, Entry b) { return a.begin < b.begin; });
+  // Index by original input so each staging source stays together.
+  struct Part { Offset start; Offset end; unsigned next; };
+  std::vector<unsigned> head(input.size(), 0);
+  std::vector<Part> parts;
+  parts.reserve(input.size());
+  const auto end_of = [&](unsigned i) {
+    const auto& c = input[order[i].index];
+    return c.at + c.len;
+  };
+  for (unsigned i = 0; i < order.size();) {
+    Offset end = end_of(i);
+    unsigned j = i + 1;
+    while (j < order.size() && order[j].begin < end) {
+      // Bound the quadratic work inside one connected component.
+      if (j - i >= 16) return false;
+      end = (std::max<Offset>)(end, end_of(j++));
+    }
+    Offset pos = order[i].begin;
+    // A connected component has no gaps. Its newest covering input
+    // wins until that input ends or another input starts.
+    while (pos < end) {
+      unsigned last = 0;
+      Offset next = end;
+      for (unsigned k = i; k < j; ++k) {
+        if (order[k].begin > pos) {
+          next = order[k].begin;
+          break;
+        }
+        if (end_of(k) > pos) last = (std::max)(last, order[k].index);
+      }
+      const auto& c = input[last];
+      next = (std::min<Offset>)(next, c.at + c.len);
+      unsigned& h = head[last];
+      if (h && parts[h - 1].end == pos) parts[h - 1].end = next;
+      else {
+        parts.push_back({pos, next, h});
+        h = static_cast<unsigned>(parts.size());
+      }
+      pos = next;
+    }
+    i = j;
+  }
+  if (parts.size() < 64 || parts.size() > 65535) return false;
+  output.reserve(parts.size());
+  for (unsigned i = 0; i < input.size(); ++i) {
+    for (unsigned h = head[i]; h; ) {
+      const Part& p = parts[h - 1];
+      auto c = input[i];
+      c.offset += p.start - c.at;
+      c.at = p.start;
+      c.len = p.end - p.start;
+      output.push_back(c);
+      h = p.next;
+    }
+  }
+  return true;
+}
+
+// split() has already separated the exceptions from every shader write.
+// Native writes sharing the dispatch list must also be mutually disjoint.
+template<class Copy>
+bool independent_tail(std::span<const Copy> tail) {
+  if (tail.size() > 8) return false;
+  for (std::size_t i = 0; i < tail.size(); ++i) {
+    const auto& a = tail[i];
+    if (!a.len || a.at > ~0ull - a.len || a.offset > ~0ull - a.len || !a.from) return false;
+    for (std::size_t j = 0; j < i; ++j) {
+      const auto& b = tail[j];
+      if (a.at < b.at + b.len && b.at < a.at + a.len) return false;
+    }
+  }
+  return true;
+}
 }  // namespace larp::gpu::scatter

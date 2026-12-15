@@ -136,6 +136,27 @@ void once_failed(std::string_view what, u32 result) {
   }
 }
 
+// Use the host descriptions already sent to FidelityFX. No pointers or extra device queries.
+std::string first_dispatch_text(ffx::Library library, const DispatchUpscale& title, const DispatchUpscale& d) {
+  std::string text = std::format("{} first provider dispatch begins render={}x{} upscale={}x{} list={} reset={} "
+                                 "flags={:#x}",
+                                 ffx::name(library), d.render[0], d.render[1], d.upscale[0], d.upscale[1],
+                                 d.command_list != nullptr, d.reset != 0, d.flags);
+  constexpr std::array<std::string_view, 7> names{
+      "colour", "depth", "motion", "exposure", "reactive", "composition", "output"};
+  for (usize i = 0; i < names.size(); ++i) {
+    const ffx::Resource& r = d.resources[i];
+    if (r.resource == nullptr) {
+      text += std::format(" {}={}", names[i], title.resources[i].resource ? "no-host-copy" : "none");
+      continue;
+    }
+    const auto& desc = r.description;
+    text += std::format(" {}={}x{}x{}/kind={}/format={}/mips={}/usage={:#x}/state={:#x}", names[i], desc.width,
+                        desc.height, desc.depth, desc.kind, desc.format, desc.mip_count, desc.usage, r.state);
+  }
+  return text;
+}
+
 bool white_space(char16_t c) noexcept {
   return (c >= 0x09 && c <= 0x0D) || c == 0x20 || c == 0x85 || c == 0xA0 || c == 0x1680 ||
          (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
@@ -261,6 +282,7 @@ struct Runtime {
   }
   // The runtime that made it.
   ffx::Library library;
+  bool trace_first_dispatch = g_calls.trace_first_dispatch;
   // One caller at a time.
   std::mutex lock;
   ffx::Context context;
@@ -417,7 +439,15 @@ u32 dispatch(const Context& ctx, u32 ctx_flags, const u8* desc, object::This tit
         if (const std::optional<f32> pre = pre_exposure_override()) d.pre_exposure = *pre;
       }
       std::lock_guard held(runtime->lock);
+      // A crash in the provider can leave only the first line. Skipped dispatches do not consume this trace.
+      const bool trace = runtime->trace_first_dispatch;
+      if (trace) {
+        runtime->trace_first_dispatch = false;
+        say(0, first_dispatch_text(runtime->library, title, d));
+      }
       result = api->dispatch(&runtime->context, &d.header);
+      if (trace)
+        say(0, std::format("{} first provider dispatch returned result={}", ffx::name(runtime->library), *result));
     } else {
       g_skipped.fetch_add(1, std::memory_order_relaxed);
       static std::atomic<bool> said{false};

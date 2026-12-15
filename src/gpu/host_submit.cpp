@@ -165,6 +165,24 @@ std::function<bool(const Line&)> unblocked(std::span<const list::HostList* const
   return [runs](const Line& line) { return !table().blocked_by(line.written, line.by_copy, runs); };
 }
 
+// Reentrancy-safe thread_local vector pool: borrows cached capacity on entry
+// and returns it on scope exit (bounded to avoid holding huge outliers).
+template <class T>
+struct PooledVec {
+  std::vector<T>& pool;
+  std::vector<T> vec;
+  explicit PooledVec(std::vector<T>& p, usize reserve_n = 0) : pool(p), vec(std::exchange(p, {})) {
+    vec.clear();
+    if (vec.capacity() < reserve_n) vec.reserve(reserve_n);
+  }
+  ~PooledVec() {
+    vec.clear();
+    if (vec.capacity() <= 4096 && vec.capacity() > pool.capacity()) pool = std::move(vec);
+  }
+  PooledVec(const PooledVec&) = delete;
+  PooledVec& operator=(const PooledVec&) = delete;
+};
+
 }  // namespace
 
 const SubmitCalls& submit_calls() noexcept { return table(); }
@@ -241,10 +259,13 @@ Submitted submit(Host& host, std::span<const list::HostList* const> runs, bool l
   // The ranges shaders write are counted for it (with the relay).
   k.preparing(number);
   const u64 started = k.now_us();
-  std::vector<ID3D12CommandList*> lists;
-  lists.reserve(2 * runs.size());
+  thread_local std::vector<ID3D12CommandList*> lists_pool;
+  PooledVec<ID3D12CommandList*> lists_guard(lists_pool, 2 * runs.size());
+  std::vector<ID3D12CommandList*>& lists = lists_guard.vec;
   const bool route = queue == queues::kCompute && host.async;
-  std::vector<ID3D12CommandList*> mirrors;
+  thread_local std::vector<ID3D12CommandList*> mirrors_pool;
+  PooledVec<ID3D12CommandList*> mirrors_guard(mirrors_pool);
+  std::vector<ID3D12CommandList*>& mirrors = mirrors_guard.vec;
   // The references sync_list gave, held until the lists are on the queue.
   std::vector<Held<ID3D12CommandList>> syncs;
   // The submitting thread's Batch, its capacity reused across submissions.
@@ -312,9 +333,12 @@ Submitted submit(Host& host, std::span<const list::HostList* const> runs, bool l
   }
   list::PreludeNotes noted;
   // Where groups of `lists` end (send_groups), and per run the group its list is in.
-  std::vector<usize> ends;
-  std::vector<usize> groups_of;
-  groups_of.reserve(runs.size());
+  thread_local std::vector<usize> ends_pool;
+  thread_local std::vector<usize> groups_of_pool;
+  PooledVec<usize> ends_guard(ends_pool);
+  PooledVec<usize> groups_of_guard(groups_of_pool, runs.size());
+  std::vector<usize>& ends = ends_guard.vec;
+  std::vector<usize>& groups_of = groups_of_guard.vec;
   const bool any_waits = std::any_of(late_plan().planned.begin(), late_plan().planned.end(),
                                      [](const auto& p) { return p.second.kind == Planned::Kind::Wait; });
   for (usize i = 0; i < runs.size(); ++i) {
@@ -453,7 +477,8 @@ Submitted submit(Host& host, std::span<const list::HostList* const> runs, bool l
   submitzones::to(Place::CardBefore);
   std::vector<Declared> back = k.declared_writes(runs);
   std::optional<CardPlan> card = k.card_before(host, back, flown);
-  if (card && card->check.get() != nullptr) lists.push_back(card->check.get());
+  const bool ends_with_compare = card && card->check.get() != nullptr;
+  if (ends_with_compare) lists.push_back(card->check.get());
   k.sends_signal(host, submitted, late);
   const u64 prepared = k.now_us();
   // What the lists touch, kept with the flight for the other queue's work while they may run; the lists behind the
@@ -504,7 +529,7 @@ Submitted submit(Host& host, std::span<const list::HostList* const> runs, bool l
       // them copies.
       k.behind_copies(host, queue);
       if (!mirrors.empty()) async_lane::select_groups(lists, mirrors, ends);
-      return k.send_groups(host, submitted, queue, lists, ends);
+      return k.send_groups(host, submitted, queue, lists, ends, ends_with_compare);
     });
     k.card_sent(host, queue);
     submitzones::to(Place::After);
@@ -556,10 +581,12 @@ Submitted submit(Host& host, std::span<const list::HostList* const> runs, bool l
   k.submitting(2, runs.size());
   // Behind every copy the copy queue was sent so far, as above.
   k.behind_copies(host, queues::kGraphics);
+  bool fence_removed = false;
   {
     const u64 sending = k.now_us();
     std::expected<void, WinError> waited;
-    if (const auto value = k.send_lists(host, submitted, queues::kGraphics, lists); value) {
+    const auto value = k.send_lists(host, submitted, queues::kGraphics, lists, ends_with_compare);
+    if (value) {
       k.card_sent(host, queues::kGraphics);
       waited = k.set_event(host, *value);
     } else {
@@ -572,15 +599,24 @@ Submitted submit(Host& host, std::span<const list::HostList* const> runs, bool l
       return std::nullopt;
     }
     k.working(false);
-    {
+    const auto completed = [&] {
       const auto waiting = submitzones::within(submitzones::Kind::Landings);
-      k.wait_event(host);
-    }
+      return k.wait_event(host);
+    }();
     k.stood(sending);
     k.working(true);
+    if (!completed) {
+      k.fail(std::format("waiting for graphics fence {} failed ({})", *value, error_text(completed.error())));
+      return std::nullopt;
+    }
+    if (*completed < *value) {
+      k.fail(std::format("graphics fence event woke at {} before the requested value {}", *completed, *value));
+      return std::nullopt;
+    }
+    // Device removal can wake all fence events and report UINT64_MAX.
+    fence_removed = *completed == ~u64{0};
   }
-  k.layers_unread();
-  retirement().finished.store(number, std::memory_order_seq_cst);
+  if (!fence_removed) k.layers_unread();
   const u64 gpu = since(prepared);
   report_counters().submission_us[0].fetch_add(saturating_sub(prepared, started), std::memory_order_relaxed);
   report_counters().submission_us[1].fetch_add(gpu, std::memory_order_relaxed);
@@ -591,7 +627,7 @@ Submitted submit(Host& host, std::span<const list::HostList* const> runs, bool l
     k.say(false, std::format("host submission: slow, over 250 ms ms={} lists={} pipelines={}", gpu / 1000, runs.size(),
                              debug_names(names)));
   }
-  if (k.removed(host)) {
+  if (k.removed(host) || fence_removed) {
     // Flights sent ahead were settled before this submission was sent: the card stood in one of these lists.
     for (usize n = 0; n < runs.size(); ++n) {
       k.say(true, std::format("the submission at the removal, list {} of {}: pipelines {}", n, runs.size(),
@@ -602,6 +638,8 @@ Submitted submit(Host& host, std::span<const list::HostList* const> runs, bool l
     k.fail(std::format("host GPU device removed after a submission of {} lists{}{}", runs.size(), data, notes));
     return std::nullopt;
   }
+  // Other threads may release resources as soon as they observe this number.
+  retirement().finished.store(number, std::memory_order_seq_cst);
   k.submitting(3, runs.size());
   // What shaders wrote goes back before the bottom-of-pipe writes, which tell the title the GPU is done; each range
   // once per submission, however many dispatches declared it.

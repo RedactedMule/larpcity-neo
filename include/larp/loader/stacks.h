@@ -28,6 +28,9 @@ namespace detail {
 // left out.
 inline constexpr u64 kNever = ~u64{0};
 [[nodiscard]] std::vector<u64> parse_times(std::string_view list);
+// The schedule's loop: waits for each time (nanoseconds from `start_ns`, thread::now_ns's clock; kNever: for good)
+// and calls dump_stacks. Runs on the thread the caller made for it.
+void run_schedule(const std::vector<u64>& times, u64 start_ns);
 }  // namespace detail
 
 }  // namespace larp::stacks

@@ -7,18 +7,23 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <barrier>
 #include <cstring>
 #include <format>
 #include <functional>
 #include <map>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
 #include "check.h"
 #include "larp/gpu/device.h"
 #include "larp/gpu/list.h"
+#include "larp/gpu/perf_flags.h"
 #include "larp/gpu/pix.h"
 #include "larp/gpu/query.h"
 #include "larp/gpu/queue.h"
@@ -654,6 +659,287 @@ TEST(gpu_list_objects_with_no_host) {
   CHECK(drop(list) == 0 && drop(allocator) == 0);
 }
 
+TEST(gpu_list_guarded_recording) {
+  gpu::device::detail::reset_newer();
+  li::detail::reset();
+  g = {};
+  auto hooks = standin();
+  hooks.descriptor_dsv_record = [](u64 handle, ob::This*, D3D12_DEPTH_STENCIL_VIEW_DESC*, bool*) {
+    g.executed.push_back(hex(handle));
+    return false;
+  };
+  li::set_list_hooks(hooks);
+  const ob::This allocator = make_allocator();
+  REQUIRE(allocator != nullptr);
+  const ob::This list = make_list(allocator);
+  REQUIRE(list != nullptr && host_of(list) != nullptr);
+  FakeHost* const host = host_of(list);
+  const ob::This a = make_buffer(64), b = make_buffer(64);
+  REQUIRE(a != nullptr && b != nullptr);
+
+  // A whole-buffer self-copy is a no-op. Moving a range within a buffer
+  // and copying to a different buffer still reach the deferred copy path.
+  at<CopyResource>(list, 17)(list, a, a);
+  CHECK(!host->touched && host->copies.empty());
+  at<CopyBuffer>(list, 15)(list, a, 32, a, 0, 32);
+  at<CopyResource>(list, 17)(list, b, a);
+  REQUIRE(host->copies.size() == 2);
+  CHECK(host->copies[0].src == bytes_of(a) && host->copies[0].dst == bytes_of(a) + 32 && host->copies[0].len == 32);
+  CHECK(host->copies[1].src == bytes_of(a) && host->copies[1].dst == bytes_of(b) && host->copies[1].len == 64);
+
+  // No depth or stencil plane means no descriptor lookup.
+  using ClearDsv = void (*)(ob::This, u64, u32, f32, u8, u32, const li::Rect*);
+  const auto clear = at<ClearDsv>(list, 51);
+  clear(list, 1, 0, 1.f, 0, 0, nullptr);
+  clear(list, 2, 4, 1.f, 0, 0, nullptr);
+  clear(list, 3, 1, 1.f, 0, 0, nullptr);
+  clear(list, 4, 2, 1.f, 0, 0, nullptr);
+  CHECK(same(take(g.executed), {"0x3", "0x4"}));
+
+  const qy::Desc desc{qy::kHeapOcclusion, 4, 0};
+  ob::This heap = nullptr;
+  REQUIRE(at<CreateQueryHeap>(device(), 39)(device(), &desc, &qy::kHeapIids[0], &heap) == ob::kOk);
+  const auto resolve = at<ResolveQueries>(list, 30);
+  resolve(list, heap, qy::kOcclusion, 0, 0, b, 0);
+  resolve(list, heap, qy::kOcclusion, 4, 1, b, 0);
+  resolve(list, heap, qy::kOcclusion, 0, 1, b, 4);
+  resolve(list, heap, qy::kOcclusion, 0, 2, b, 56);
+  resolve(list, heap, qy::kOcclusion, 0, 1, b, ~u64{0} - 7);
+  resolve(list, heap, qy::kTimestamp, 0, 1, b, 4);
+  resolve(list, heap, qy::kPipelineStatistics, 0, 1, b, 0);
+  CHECK(host->writes.empty() && host->answers.empty());
+  // The last two answers exactly fit, even though the request extends
+  // beyond the heap. Their backing must survive the title releasing it.
+  resolve(list, heap, qy::kOcclusion, 2, ~u32{0}, b, 48);
+  CHECK(drop(heap) == 0);
+  REQUIRE(host->answers.size() == 1 && host->writes.size() == 2);
+  CHECK(std::get<0>(host->writes[0]) == bytes_of(b) + 48 && std::get<0>(host->writes[1]) == bytes_of(b) + 56);
+  CHECK(std::get<1>(host->writes[1]).kind == qu::Written::Kind::Answer);
+  CHECK(std::get<1>(host->writes[1]).value == host->answers[0]->answer(3));
+
+  const std::array<u32, 4> draw = {0, 0, 0, 0};
+  const ob::This signature = make_signature(16, std::span(&draw, 1));
+  const ob::This short_stride = make_signature(12, std::span(&draw, 1));
+  REQUIRE(signature != nullptr && short_stride != nullptr);
+  FakeState* const state = state_of(list);
+  (void)take(state->log);
+  const auto indirect = at<Indirect>(list, 59);
+  indirect(list, signature, 0, a, 0, nullptr, 0);
+  CHECK(state->log.empty() && li::take_indirect() == 0);
+  indirect(list, short_stride, 1, a, 0, nullptr, 0);
+  indirect(list, signature, 2, a, 36, nullptr, 0);
+  indirect(list, signature, 2, a, 2, nullptr, 0);
+  indirect(list, signature, 1, a, ~u64{0} - 3, nullptr, 0);
+  indirect(list, signature, 2, a, 32, b, 64);
+  indirect(list, signature, 2, a, 32, b, 2);
+  CHECK(state->log.empty() && li::take_indirect() == 6);
+  indirect(list, signature, 2, a, 32, b, 60);
+  const auto expected = std::format("indirect 0 16 2 {} {}", address_of(bytes_of(a) + 32) % 4096,
+                                    address_of(bytes_of(b) + 60) % 4096);
+  CHECK(same(take(state->log), {expected.c_str(), "queried true"}));
+  CHECK(li::take_indirect() == 0);
+  CHECK(drop(list) == 0 && drop(allocator) == 0);
+  CHECK(drop(short_stride) == 0 && drop(signature) == 0 && drop(a) == 0 && drop(b) == 0);
+  li::detail::reset();
+  li::set_list_hooks({});
+}
+
+TEST(gpu_list_upload_arena) {
+  li::detail::reset();
+  g = {};
+  li::set_list_hooks(standin());
+  u32 version = gpu::device::kCheckedVersion;
+  ob::This newer_device = nullptr;
+  REQUIRE(gpu::device::create(nullptr, &version, &gpu::device::kLevelIids[8], &newer_device) == ob::kOk);
+  const ob::This allocator = make_allocator();
+  REQUIRE(allocator != nullptr);
+  const ob::This list = make_list(allocator);
+  REQUIRE(list != nullptr);
+  const auto upload = at<AllocateUpload>(list, 148);
+  const auto filled = [](const u8* p, usize n, u8 byte) {
+    return std::all_of(p, p + n, [byte](u8 b) { return b == byte; });
+  };
+
+  // A half-chunk fits. Empty, oversized and over-aligned requests must leave the cursor alone.
+  u8* const first = upload(list, 32768, 4096);
+  REQUIRE(first != nullptr);
+  CHECK(address_of(first) % 4096 == 0 && filled(first, 32768, 0));
+  std::memset(first, 0x11, 32768);
+  u8* const empty = upload(list, 0, 4096);
+  u8* const other = upload(list, 0, 4096);
+  REQUIRE(empty != nullptr && other != nullptr);
+  CHECK(empty != other && address_of(empty) % 4096 == 0 && address_of(other) % 4096 == 0);
+  u8* const large = upload(list, 32769, 64);
+  u8* const wide = upload(list, 16, 8192);
+  REQUIRE(large != nullptr && wide != nullptr);
+  CHECK(address_of(large) % 64 == 0 && filled(large, 32769, 0));
+  CHECK(address_of(wide) % 8192 == 0 && filled(wide, 16, 0));
+  std::memset(large, 0x22, 32769);
+  std::memset(wide, 0x33, 16);
+  u8* const next = upload(list, 128, 4096);
+  REQUIRE(next != nullptr);
+  CHECK(address_of(next) == address_of(first) + 32768 && next != empty && next != other);
+  CHECK(filled(next, 128, 0));
+  std::memset(next, 0x44, 128);
+
+  // This crosses 64 KiB. Keep both chunks and the standalone blocks alive with the submission.
+  u8* const fresh = upload(list, 32768, 4096);
+  REQUIRE(fresh != nullptr);
+  CHECK(address_of(fresh) % 4096 == 0 && filled(fresh, 32768, 0));
+  std::memset(fresh, 0x55, 32768);
+  CHECK(same(take(state_of(list)->log),
+             {"pipeline 0x0", "block 0 32768", "block 0 0", "block 0 0", "block 0 32769",
+              "block 0 16", "block 0 128", "block 0 32768"}));
+  CHECK(at<Plain>(list, 9)(list) == ob::kOk);
+  qu::Taken taken = li::detach(std::span(&list, 1));
+  REQUIRE(li::hosts_of(taken).size() == 1);
+  CHECK(at<Reset>(list, 10)(list, allocator, nullptr) == ob::kOk);
+  u8* const again = upload(list, 128, 4096);
+  REQUIRE(again != nullptr);
+  CHECK(address_of(again) % 4096 == 0 && filled(again, 128, 0));
+  std::memset(again, 0x66, 128);
+  CHECK(filled(first, 32768, 0x11) && filled(large, 32769, 0x22) && filled(wide, 16, 0x33));
+  CHECK(filled(next, 128, 0x44) && filled(fresh, 32768, 0x55));
+  li::recycle(std::move(taken));
+  CHECK(filled(again, 128, 0x66));
+
+  CHECK(drop(list) == 0 && drop(allocator) == 0);
+  li::detail::reset();
+  li::set_list_hooks({});
+  gpu::device::detail::reset_newer();
+  drop(newer_device);
+}
+
+TEST(gpu_list_split_abandoned_tail_keeps_slots_and_uploads) {
+  gpu::device::detail::reset_newer();
+  li::detail::reset();
+  g = {};
+  li::set_list_hooks(standin());
+  u32 version = gpu::device::kCheckedVersion;
+  ob::This newer_device = nullptr;
+  REQUIRE(gpu::device::create(nullptr, &version, &gpu::device::kLevelIids[8], &newer_device) == ob::kOk);
+  const ob::This allocator = make_allocator();
+  REQUIRE(allocator != nullptr);
+  const ob::This list = make_list(allocator);
+  REQUIRE(list != nullptr);
+  FakeState* const recorded = state_of(list);
+  const auto upload = at<AllocateUpload>(list, 148);
+  u8* const bytes = upload(list, 128, 64);
+  REQUIRE(bytes != nullptr);
+  std::memset(bytes, 0x37, 128);
+  u32 value = 0;
+  for (u32 i = 1; i <= 3; ++i) {
+    at<Draw>(list, 12)(list, i, 1, 0, 0);
+    if (i < 3) at<Wait32>(list, 73)(list, address_of(&value), 3, i, 0xFFFF'FFFFu, 0);
+  }
+  CHECK(at<Plain>(list, 9)(list) == ob::kOk);
+  auto parts = li::detach_parts(std::span(&list, 1));
+  REQUIRE(parts.size() == 3);
+  CHECK(at<Reset>(list, 10)(list, allocator, nullptr) == ob::kOk);
+  CHECK(state_of(list) != recorded);
+  u8* const fresh = upload(list, 128, 64);
+  REQUIRE(fresh != nullptr);
+  std::memset(fresh, 0x69, 128);
+
+  // Two issued submissions still own the old recording when queue
+  // destruction drops the blocked tail. Only the first fence lands.
+  (void)take(recorded->log);
+  parts.back().taken = qu::Taken{};
+  REQUIRE(g.states_dropped == 0 && li::detail::spare_states() == 0);
+  li::recycle(std::move(parts.front().taken));
+  REQUIRE(g.states_dropped == 0 && li::detail::spare_states() == 0);
+  CHECK(recorded->log.empty());
+  CHECK(std::all_of(bytes, bytes + 128, [](u8 b) { return b == 0x37; }));
+  li::recycle(std::move(parts[1].taken));
+  REQUIRE(g.states_dropped == 0 && li::detail::spare_states() == 1);
+  CHECK(same(take(recorded->log), {"clear"}));
+  CHECK(fresh[0] == 0x69);
+  CHECK(drop(list) == 0 && drop(allocator) == 0);
+  li::detail::reset();
+  CHECK(g.hosts_made + g.closed_made == g.hosts_dropped && g.states_made == g.states_dropped);
+  li::set_list_hooks({});
+  gpu::device::detail::reset_newer();
+  drop(newer_device);
+}
+
+TEST(gpu_list_split_bundled_recordings_retire_independently) {
+  gpu::device::detail::reset_newer();
+  li::detail::reset();
+  g = {};
+  li::set_list_hooks(standin());
+  const ob::This allocator = make_allocator();
+  REQUIRE(allocator != nullptr);
+  const ob::This a = make_list(allocator), b = make_list(allocator);
+  REQUIRE(a != nullptr && b != nullptr);
+  u32 value = 0;
+  const ob::This pair[] = {a, b};
+  for (const auto list : pair) {
+    at<Draw>(list, 12)(list, 1, 1, 0, 0);
+    at<Wait32>(list, 71)(list, address_of(&value), 3, 1, 0xFFFF'FFFFu, 0);
+    at<Draw>(list, 12)(list, 2, 1, 0, 0);
+    CHECK(at<Plain>(list, 9)(list) == ob::kOk);
+  }
+  FakeState* const first = state_of(a);
+  FakeState* const second = state_of(b);
+  (void)take(first->log);
+  (void)take(second->log);
+  auto parts = li::detach_parts(pair);
+  REQUIRE(parts.size() == 3 && li::hosts_of(parts[1].taken).size() == 2);
+  // The middle submission holds A's tail and B's head. Releasing it
+  // early must not recycle A while its first submission is still live.
+  li::recycle(std::move(parts[1].taken));
+  REQUIRE(g.states_dropped == 0 && li::detail::spare_states() == 0);
+  li::recycle(std::move(parts[2].taken));
+  REQUIRE(g.states_dropped == 0 && li::detail::spare_states() == 1);
+  CHECK(first->log.empty() && same(take(second->log), {"clear"}));
+  parts.clear();  // A's only remaining owner is discarded, not pooled.
+  CHECK(g.states_dropped == 1 && li::detail::spare_states() == 1);
+  CHECK(drop(a) == 0 && drop(b) == 0 && drop(allocator) == 0);
+  li::detail::reset();
+  CHECK(g.hosts_made + g.closed_made == g.hosts_dropped && g.states_made == g.states_dropped);
+  li::set_list_hooks({});
+}
+
+TEST(gpu_list_split_queue_drop_races_fence_recycle) {
+  gpu::device::detail::reset_newer();
+  li::detail::reset();
+  g = {};
+  li::set_list_hooks(standin());
+  const ob::This allocator = make_allocator();
+  REQUIRE(allocator != nullptr);
+  u32 value = 0;
+  for (int i = 0; i < 16; ++i) {
+    const ob::This list = make_list(allocator);
+    REQUIRE(list != nullptr);
+    at<Draw>(list, 12)(list, 1, 1, 0, 0);
+    at<Wait32>(list, 71)(list, address_of(&value), 3, 1, 0xFFFF'FFFFu, 0);
+    at<Draw>(list, 12)(list, 2, 1, 0, 0);
+    CHECK(at<Plain>(list, 9)(list) == ob::kOk);
+    auto parts = li::detach_parts(std::span(&list, 1));
+    REQUIRE(parts.size() == 2);
+    const int before = g.states_dropped;
+    constexpr auto reuse = gpu::perf_flags::Flag::OptListReuse;
+    gpu::perf_flags::detail::force(reuse, i % 2 != 0);
+    std::barrier start(2);
+    std::thread cancel([&] {
+      start.arrive_and_wait();
+      parts[1].taken = qu::Taken{};
+    });
+    start.arrive_and_wait();
+    li::recycle(std::move(parts[0].taken));
+    cancel.join();
+    gpu::perf_flags::detail::force(reuse, std::nullopt);
+    // Whichever owner finishes last, the recording is either destroyed
+    // once or cleared and available for reuse once.
+    CHECK(g.states_dropped - before + static_cast<int>(li::detail::spare_states()) == 1);
+    CHECK(drop(list) == 0);
+    li::detail::reset();
+    CHECK(g.hosts_made + g.closed_made == g.hosts_dropped && g.states_made == g.states_dropped);
+  }
+  CHECK(drop(allocator) == 0);
+  li::set_list_hooks({});
+}
+
 TEST(gpu_list_recording_cuts_and_submissions) {
   gpu::device::detail::reset_newer();
   li::detail::reset();
@@ -798,7 +1084,7 @@ TEST(gpu_list_recording_cuts_and_submissions) {
   CHECK(host_of(list) == h1 && g.hosts_made == 2);
   at<Draw>(list, 12)(list, 1, 1, 0, 0);
   CHECK(at<Plain>(list, 9)(list) == ob::kOk && h1->closes == 1);
-  // Its tables' slots stay with it: its state goes with its last part.
+  // Its tables' slots stay with it until both submissions have finished.
   const ob::This named[3] = {list, nullptr, list};
   li::tables_done(named);
   FakeState* const state0 = state_of(list);
@@ -981,6 +1267,50 @@ TEST(gpu_list_recording_cuts_and_submissions) {
   CHECK(g.hosts_made + g.closed_made == g.hosts_dropped && g.states_made == g.states_dropped);
   li::set_list_hooks({});
   (void)li::take_indirect();
+}
+
+// What legacy aliasing and unordered access barriers name is held by the list, and by a barrier that is recorded
+// only (list::legacy_barrier; upstream larp #4011). Resources 1-4: a depth texture with a colour twin, a texture of
+// the layer's own, a title texture, one the host does not have.
+TEST(gpu_list_legacy_barriers_hold_what_they_name) {
+  const auto twin = std::make_shared<rs::Twin>();
+  const std::shared_ptr<rs::HostTexture> owned(reinterpret_cast<rs::HostTexture*>(usize{0x200}), [](rs::HostTexture*) {});
+  const auto as = [](usize n) { return reinterpret_cast<ob::This>(n); };
+  std::vector<std::shared_ptr<void>> held;
+  const auto named = [&](u32 kind, usize first, u64 second) {
+    return li::legacy_barrier(
+        li::Barrier{kind, 7, as(first), second, 9},
+        [&](ob::This r, bool prefer_twin) -> std::optional<li::LegacyNamed> {
+          const usize n = reinterpret_cast<usize>(r);
+          if (n == 1 && prefer_twin) return li::LegacyNamed{as(0x100), twin, nullptr};
+          if (n == 2) return li::LegacyNamed{as(0x200), nullptr, owned};
+          if (n == 4) return std::nullopt;
+          return li::LegacyNamed{};
+        },
+        [&](const std::shared_ptr<rs::Twin>& t) { held.push_back(t); },
+        [&](std::shared_ptr<rs::HostTexture> t) { held.push_back(std::move(t)); });
+  };
+  // Unordered access: the twin, the layer's own, every resource for a title texture's and for none.
+  auto b = named(2, 1, 0);
+  CHECK((b && b->kind == 2 && b->flags == 7 && b->last == 9 && b->first == as(0x100)));
+  CHECK((held.size() == 1 && held[0] == twin));
+  b = named(2, 2, 0);
+  CHECK((b && b->first == as(0x200) && held.size() == 2 && held[1] == owned));
+  b = named(2, 3, 0);
+  CHECK((b && b->first == nullptr && held.size() == 2));
+  b = named(2, 0, 0);
+  CHECK((b && b->first == nullptr && held.size() == 2));
+  CHECK((!named(2, 4, 0) && held.size() == 2));
+  // Aliasing: both sides, a depth texture's twin not named; nothing held where one side is refused.
+  b = named(1, 2, 2);
+  CHECK((b && b->first == as(0x200) && b->second == 0x200 && held.size() == 4));
+  b = named(1, 1, 3);
+  CHECK((b && b->first == nullptr && b->second == 0 && held.size() == 4));
+  CHECK((!named(1, 2, 4) && !named(1, 4, 2) && held.size() == 4));
+  b = named(1, 0, 0);
+  CHECK((b && b->first == nullptr && b->second == 0 && held.size() == 4));
+  // No other kind is one.
+  CHECK((!named(0, 2, 0) && !named(3, 2, 0) && held.size() == 4));
 }
 
 // ---- Through the host's d3d12.dll ----
@@ -1204,6 +1534,25 @@ TEST(gpu_list_copies_and_clears_through_host_d3d12) {
 
   FakeHost* const host = host_of(list);
   const auto copy_texture = at<CopyTexture>(list, 16);
+  {
+    // Exercise the texture guards with a real host texture. Observe the
+    // record-time uses without sending self-copies to the driver.
+    auto probe = standin();
+    probe.host_list_commands = [](const li::HostList*) -> ID3D12GraphicsCommandList* { return nullptr; };
+    probe.texture_host_written = [](ob::This) { g.executed.emplace_back("write"); };
+    li::set_list_hooks(probe);
+    const li::CopyLocation tile{target, 0, {}};
+    const std::array<u32, 6> left{0, 0, 0, 8, 8, 1};
+    at<CopyResource>(list, 17)(list, target, target);
+    copy_texture(list, &tile, 0, 0, 0, &tile, nullptr);
+    copy_texture(list, &tile, 4, 4, 0, &tile, &left);
+    CHECK(g.uses.empty() && g.executed.empty());
+    copy_texture(list, &tile, 8, 0, 0, &tile, &left);
+    CHECK(g.uses == (std::vector<Use>{{target, 0x800}, {target, 0x400}}));
+    CHECK(same(take(g.executed), {"write"}));
+    g.uses.clear();
+    li::set_list_hooks(hooks);
+  }
   // Buffer to texture: through an upload buffer of the list's, filled at the submission.
   const li::CopyLocation from_buffer{source, 1, {512, 28, 16, 16, 1, 256}};
   const li::CopyLocation to_filled{filled, 0, {}};
@@ -1426,6 +1775,77 @@ TEST(gpu_list_pix_events_follow_the_title_list) {
   CHECK(host_of(list)->log.empty());
   CHECK(drop(list) == 0 && g.discards == discards + 2 && drop(allocator) == 0);
   gpu::pix::set_pix_hooks({});
+  li::detail::reset();
+  li::set_list_hooks({});
+}
+
+// Concurrent list::state_of() reader while the owner thread actively records
+// via with_state(), plus ownership handoff across Close() -> Reset() onto a
+// second thread.
+TEST(gpu_list_state_of_concurrent_reader_and_close_reset_handoff) {
+  static std::atomic<int> in_state{0};
+  static std::atomic<int> overlaps{0};
+  in_state.store(0, std::memory_order_relaxed);
+  overlaps.store(0, std::memory_order_relaxed);
+
+  li::ListHooks hooks = standin();
+  hooks.draw_draw = [](li::RecordState* s, const li::HostList*, u32 v, u32 i, u32 fv, u32 fi) {
+    if (in_state.fetch_add(1, std::memory_order_relaxed) != 0) overlaps.fetch_add(1, std::memory_order_relaxed);
+    fs(s)->log.push_back(std::format("draw {} {} {} {}", v, i, fv, fi));
+    in_state.fetch_sub(1, std::memory_order_relaxed);
+  };
+  li::set_list_hooks(hooks);
+
+  const ob::This allocator = make_allocator();
+  const ob::This list = make_list(allocator);
+  REQUIRE(allocator != nullptr && list != nullptr);
+
+  // Rendezvous throughout both phases, so neither reader can miss a phase.
+  constexpr int kDraws = 2'000;
+  std::barrier phase(2);
+  std::atomic<bool> monotonic_ok{true};
+  const auto inspect = [&] {
+    usize prev = 0;
+    for (int i = 0; i < kDraws; ++i) {
+      if (i % 100 == 0) phase.arrive_and_wait();
+      if (std::optional<li::Recording> r = li::state_of(list)) {
+        if (in_state.fetch_add(1, std::memory_order_relaxed) != 0) overlaps.fetch_add(1, std::memory_order_relaxed);
+        const usize n = fs(r->state)->log.size();
+        if (n < prev) monotonic_ok.store(false, std::memory_order_relaxed);
+        prev = n;
+        in_state.fetch_sub(1, std::memory_order_relaxed);
+      } else {
+        monotonic_ok.store(false, std::memory_order_relaxed);
+      }
+    }
+  };
+  const auto record = [&](u32 vertices) {
+    for (int i = 0; i < kDraws; ++i) {
+      if (i % 100 == 0) phase.arrive_and_wait();
+      at<Draw>(list, 12)(list, vertices, 1, 0, 0);
+    }
+  };
+  std::thread reader(inspect);
+  record(3);
+  reader.join();
+  CHECK(state_of(list)->log.size() == static_cast<usize>(kDraws) + 1);
+  CHECK(at<Plain>(list, 9)(list) == ob::kOk);
+
+  // Reset on another thread. Its first rendezvous is after reset.
+  ob::Hresult reset_status{};
+  std::thread worker([&] {
+    reset_status = at<Reset>(list, 10)(list, allocator, nullptr);
+    record(6);
+  });
+  inspect();
+  worker.join();
+  CHECK(reset_status == ob::kOk);
+  CHECK(at<Plain>(list, 9)(list) == ob::kOk);
+  CHECK(monotonic_ok.load());
+  CHECK(overlaps.load() == 0);
+  // Previous (kDraws + 1) entries + 1 "reset 0x0" entry + kDraws draw entries.
+  CHECK(state_of(list)->log.size() == static_cast<usize>(kDraws) * 2 + 2);
+  CHECK(drop(list) == 0 && drop(allocator) == 0);
   li::detail::reset();
   li::set_list_hooks({});
 }

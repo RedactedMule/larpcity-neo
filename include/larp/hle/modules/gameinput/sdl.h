@@ -19,9 +19,12 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <expected>
 #include <memory>
+#include <span>
 #include <string>
+#include <unordered_map>
 
 #include "larp/core/base.h"
 #include "larp/hle/modules/gameinput.h"
@@ -86,6 +89,28 @@ struct Raw {
 
   friend constexpr bool operator==(const Raw&, const Raw&) = default;
 };
+
+namespace detail {
+
+/// A newly listed pad can be unavailable when SDL first tries to open it.
+/// Retry on the SDL thread with a separate delay for each device.
+class OpenRetries {
+ public:
+  void keep_listed(std::span<const u32> listed);
+  [[nodiscard]] bool ready(u32 id, Instant now) const;
+  /// Returns true on the first failure, so only that attempt is logged.
+  [[nodiscard]] bool failed(u32 id, Instant now);
+  void opened(u32 id) { pending_.erase(id); }
+
+ private:
+  struct Retry {
+    Instant next{};
+    std::chrono::milliseconds delay{250};
+  };
+  std::unordered_map<u32, Retry> pending_;
+};
+
+}  // namespace detail
 
 /// Starts SDL on a thread of its own and, once its gamepads run and the pads
 /// there are open, the source over them; why not, when it does not start.

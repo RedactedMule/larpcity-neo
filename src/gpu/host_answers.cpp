@@ -1,7 +1,7 @@
 // host.rs's Host answers asked once (mesh_shaders, format_casting, device10, depth_bounds: host.rs 7738-7803;
 // is_nvidia_blackwell, nvidia_driver_version: 17603-17654) over 5a's and 5b1's `_of` forms, and the filling of the
 // hook tables whose host entries these and host() answer: host_report's ReportHooks (host_present, removed_reason,
-// has_messages), hostmem's (host_device, host_video_memory_groups), cardmem's (host_initialized,
+// has_messages, dred_on), hostmem's (host_device, host_video_memory_groups), cardmem's (host_initialized,
 // host_video_memory), texheap's (host_device) and draw's (host_present, host_depth_bounds).
 #include <array>
 #include <mutex>
@@ -68,6 +68,9 @@ void fill_host_hooks() {
   // fail: `if let Some(host) = host()`, its device's removed reason and its debug layer's queue.
   ReportHooks& report = report_hooks();
   report.host_present = [] { return host() != nullptr; };
+  // Both fail_report and HostList::note_program check this switch. Install
+  // the same callback the device uses before any command list is recorded.
+  report.dred_on = create_calls().dred_on;
   report.removed_reason = []() -> std::optional<std::string> {
     Host* h = host();
     if (h == nullptr) return std::nullopt;

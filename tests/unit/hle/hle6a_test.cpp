@@ -111,6 +111,38 @@ TEST(hle6a_xinput_scaling_and_buttons) {
         (0x0002 | 0x0004 | 0x0008 | 0x0100 | 0x0040));
 }
 
+TEST(hle6a_sdl_open_retries_back_off_per_device_and_reset) {
+  using namespace std::chrono_literals;
+  gi::sdl::detail::OpenRetries retries;
+  gi::Instant now{};
+  const u32 both[] = {7, 8};
+  CHECK(retries.ready(7, now));
+  CHECK(retries.failed(7, now));
+  retries.keep_listed(both);
+  CHECK(!retries.ready(7, now + 249ms));
+  CHECK(retries.ready(8, now));
+  now += 250ms;
+  CHECK(retries.ready(7, now));
+  for (const auto delay : {500ms, 1000ms, 2000ms, 4000ms, 4000ms}) {
+    CHECK(!retries.failed(7, now));
+    retries.keep_listed(both);
+    CHECK(!retries.ready(7, now + delay - 1ms));
+    now += delay;
+    CHECK(retries.ready(7, now));
+  }
+
+  retries.opened(7);
+  CHECK(retries.failed(7, now));
+  CHECK(retries.ready(7, now + 250ms));
+  CHECK(retries.failed(8, now));
+  const u32 remaining[] = {8};
+  retries.keep_listed(remaining);
+  CHECK(retries.ready(7, now));
+  CHECK(!retries.ready(8, now));
+  retries.keep_listed({});
+  CHECK(retries.ready(8, now));
+}
+
 TEST(hle6a_sdl_scaling_and_buttons) {
   CHECK(gi::sdl::BUTTONS[0].button == 0 && gi::sdl::BUTTONS[0].bit == gi::A);
   CHECK(gi::sdl::BUTTONS[4].button == 4 && gi::sdl::BUTTONS[4].bit == gi::VIEW);

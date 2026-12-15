@@ -674,8 +674,8 @@ int analyses_cases(const char* path, u64 limit) {
       const auto e = lw::wave_local(p, st);
       return e ? xs(e->first) + ":" + std::string(e->second) : std::string("ok");
     });
-    constexpr const char* kReads[3] = {"lrc", "lrp", "lrv"};
-    constexpr sh::HwStage kStages[3] = {sh::HwStage::Cs, sh::HwStage::Ps, sh::HwStage::Vs};
+    static constexpr const char* kReads[3] = {"lrc", "lrp", "lrv"};
+    static constexpr sh::HwStage kStages[3] = {sh::HwStage::Cs, sh::HwStage::Ps, sh::HwStage::Vs};
     for (usize k = 0; k < 3; ++k) {
       out += part(c, kReads[k], [&] {
         const auto r = lw::lane_reads(p, kStages[k], p.wave64);
@@ -785,7 +785,7 @@ int cache_run(const char* file, const char* cache, const char* spec) {
   build.pod(heap);
   build.pod(title);
   build.pod(static_cast<u8>(em::host_uses_wave32()));
-  build.pod(static_cast<u8>(em::host_nvidia()));
+  build.pod(static_cast<u8>(em::host_vendor()));
   for (const std::string_view name : sh::kSwitches) {
     build.update(name.data(), name.size());
     build.update("=", 1);
@@ -873,6 +873,8 @@ int lower_run(int argc, char** argv) {
   // Rust harness's main does with the same variable.
   if (const char* v = std::getenv("LARP_REFDIFF_HOST_NVIDIA"); v != nullptr && std::string_view(v) == "1") {
     em::set_host_nvidia(true);
+  } else if (const char* amd = std::getenv("LARP_REFDIFF_HOST_AMD"); amd != nullptr && std::string_view(amd) == "1") {
+    em::set_host_vendor(em::HostVendor::Amd);
   }
   const std::string_view mode = argv[1];
   const auto limit = [&](int at) { return argc > at ? std::strtoull(argv[at], nullptr, 10) : ~0ull; };

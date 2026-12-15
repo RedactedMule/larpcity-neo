@@ -635,11 +635,57 @@ TEST(ziplogs_the_controls_file_is_the_one_larp_reads) {
   const std::wstring missing = (root / "missing.ini").native();
   CHECK(zl::controls_file(missing, root, bin, nullptr) == root / "controls.ini");
   CHECK(zl::controls_file(L"  ", root, bin, nullptr) == root / "controls.ini");
+  // The folder of the title's settings.ini comes after them all, as in the
+  // game's loader: a file there is the one taken when no other place has one
+  // (upstream larp #3593).
+  const Path data = root / "user-data" / "7952987A";
+  put(data / "controls.ini", "e");
+  CHECK(zl::controls_file(std::nullopt, root, bin, nullptr, &data) == root / "controls.ini");
+  for (const Path& p : {root / "controls.ini", title / "controls.ini", bin / "controls.ini"}) fs::remove(p);
+  CHECK(zl::controls_file(std::nullopt, root, bin, nullptr, &data) == data / "controls.ini");
+  CHECK(zl::controls_file(std::nullopt, root, bin, &cwd, &data) == cwd / "controls.ini");
 }
 
 // Without `LARP_DATA_DIR` larp keeps its data in the user's folder
 // (`Config`): that one is taken, and the folder beside larp too, as the
 // launchers use it. With the variable, that folder only.
+// The controls file beside the title's settings.ini, in a data folder of its own (LARP_DATA_DIR): when no
+// earlier place has one, it is the archive's controls.ini, with the same redaction as every other entry, and
+// the settings.ini beside it is the data folder's entry as before.
+TEST(ziplogs_the_controls_file_beside_the_settings_is_archived_and_redacted) {
+  const Scratch scratch("larp-zip-controls-settings-");
+  const Path& root = scratch.dir;
+  const Path data = root / "user-data";
+  const Path settings_dir = data / "7952987A";
+  put(settings_dir / "controls.ini",
+      "; from C:\\Users\\Alice\\Downloads\\layout.ini\r\nsprint = X\r\nwalk = G ; c:/users/ALICE/notes\r\n");
+  put(settings_dir / "settings.ini", "volume=80 ; D:\\Profiles\\Alice\\settings\r\n");
+  put(root / "logs" / "play.log", "log of C:\\Users\\Alice\\game");
+  zl::Places places = places_of(root);
+  places.data = zl::data_dirs(data, true, root);
+  places.controls = zl::controls_file(std::nullopt, root, places.bin_dir, nullptr, &settings_dir);
+  REQUIRE(places.controls.has_value());
+  CHECK(*places.controls == settings_dir / "controls.ini");
+  places.profile = R"(D:\Profiles\Alice)";
+  const auto archive = zl::write(places);
+  REQUIRE(archive.has_value());
+  const auto entries = read_zip(archive->path);
+  REQUIRE(entries.has_value());
+  const std::vector<std::pair<std::string, std::string>> want = {
+      {"logs/play.log", "log of C:\\Users\\<user>\\game"},
+      {"controls.ini", "; from C:\\Users\\<user>\\Downloads\\layout.ini\r\nsprint = X\r\nwalk = G ; c:/users/<user>/notes\r\n"},
+      {"data/7952987A/settings.ini", "volume=80 ; D:\\Profiles\\<user>\\settings\r\n"},
+  };
+  CHECK(*entries == want);
+  // One controls.ini only, and the data folder's own controls.ini is not taken a second time.
+  usize controls = 0;
+  for (const auto& [name, text] : *entries) controls += name.ends_with("controls.ini") ? 1 : 0;
+  CHECK(controls == 1);
+  // A controls.ini of an earlier place comes before the settings folder's.
+  put(root / "controls.ini", "jump = Space\r\n");
+  CHECK(zl::controls_file(std::nullopt, root, places.bin_dir, nullptr, &settings_dir) == root / "controls.ini");
+}
+
 TEST(ziplogs_the_data_folders_are_the_ones_larp_writes) {
   const Path root = "L:/Larp";
   const Path user = "U:/AppData/Local/larp-neo/data";

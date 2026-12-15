@@ -11,8 +11,12 @@
 #include <vector>
 
 #include "larp/core/base.h"
+#include "larp/core/log.h"
 
 namespace larp::app {
+
+// First bare level of the LARP_LOG filter, or Info if none matches.
+[[nodiscard]] Level parse_log_level(std::string_view rest) noexcept;
 
 // What unimplemented imports do when called.
 enum class Unimplemented : u8 { Trap, Zero };
